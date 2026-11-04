@@ -1,3 +1,4 @@
+pub mod genotyper;
 pub mod parser;
 pub mod pl;
 pub mod schema;
