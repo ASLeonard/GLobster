@@ -409,6 +409,23 @@ impl RegionWindowPacker {
             self.push_ref_block(synth_block);
         }
     }
+
+    /// Consumes the packer and returns `(global_window_id, PackedWindowBuffer)` for all
+    /// non-empty Micro-Windows in `[region_start, region_end]`.
+    pub fn into_non_empty_windows(self) -> Vec<(u32, PackedWindowBuffer)> {
+        let base_window_id = (self.region_start - 1) / self.window_size;
+        self.windows
+            .into_iter()
+            .enumerate()
+            .filter_map(|(w_idx, buf)| {
+                if buf.is_empty() {
+                    None
+                } else {
+                    Some((base_window_id + w_idx as u32, buf))
+                }
+            })
+            .collect()
+    }
 }
 
 /// Synthesizes a `RefBlock` covering `[record.pos + 1 ..= record.end_pos()]` for multi-base
