@@ -18,3 +18,4 @@ smallvec = { version = "1.13", features = ["union", "const_generics", "const_new
 surrealkv = "1.0.0"
 tempfile = "3.14"
 thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread"] }
