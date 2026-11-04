@@ -612,6 +612,7 @@ dependencies = [
  "surrealkv",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

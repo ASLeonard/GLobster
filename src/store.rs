@@ -115,6 +115,40 @@ impl RegionStore {
         Ok(())
     }
 
+    /// Writes a sparse list of `(window_id, PackedWindowBuffer)` pairs for `sample_id`
+    /// in a single batched `Eventual`-durability transaction.
+    pub fn put_sparse_sample_windows(
+        &self,
+        contig_id: u16,
+        sample_id: u32,
+        windows: &[(u32, PackedWindowBuffer)],
+    ) -> Result<()> {
+        if windows.is_empty() {
+            return Ok(());
+        }
+
+        let mut tx = self
+            .tree
+            .begin_with_mode(Mode::WriteOnly)
+            .map_err(|e| anyhow::anyhow!("SurrealKV begin write error: {e}"))?;
+        tx.set_durability(Durability::Eventual);
+
+        for (window_id, win_buf) in windows {
+            if win_buf.is_empty() {
+                continue;
+            }
+            let key = encode_window_key(contig_id, *window_id, sample_id);
+            let encoded = win_buf.encode();
+            tx.set(&key, encoded)
+                .map_err(|e| anyhow::anyhow!("SurrealKV set error: {e}"))?;
+        }
+
+        self.rt
+            .block_on(tx.commit())
+            .map_err(|e| anyhow::anyhow!("SurrealKV commit error: {e}"))?;
+        Ok(())
+    }
+
     /// Performs a single ordered prefix range scan over `[contig_id, window_id, 0..num_samples)`
     /// and returns a vector of `PackedWindowBuffer`s indexed by `sample_id` (`0..num_samples`).
     pub fn load_window(
