@@ -4,9 +4,77 @@ use crate::pl::{
     project_ref_block_pl_with_ploidy, project_variant_record_pl_with_ploidy,
 };
 use crate::ploidy::{EffectivePloidy, PloidyConfig};
-use crate::schema::{GenotypeAllele, PackedWindowBuffer, RefBlock, VariantRecord};
+use crate::schema::{FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock, VariantRecord};
 use crate::unifier::{UnifiedSite, unify_window_sites_with_ploidy};
 use smallvec::SmallVec;
+
+/// Site-level `FILTER` status for a merged population VCF/BCF record.
+///
+/// Encodes `PASS` (`0`) or a bitmask of one or more failing filter reasons
+/// (`RefCall`, `LowQual`, `LowDP`, `LowCallRate`), all of which are defined in the output VCF/BCF header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SiteFilter(u8);
+
+impl SiteFilter {
+    /// Site passed all variant and cohort quality filters (`PASS`).
+    pub const PASS: Self = Self(0);
+    /// Site has no called alternate alleles (`AC=0`) or all sample variant records were `RefCall`.
+    pub const REF_CALL: Self = Self(1 << 0);
+    /// Site quality (`QUAL`) is below `min_qual` or no sample variant record had `FILTER=PASS`.
+    pub const LOW_QUAL: Self = Self(1 << 1);
+    /// Combined cohort read depth (`INFO/DP`) is below `min_dp`.
+    pub const LOW_DP: Self = Self(1 << 2);
+    /// Fraction of eligible samples with called genotypes (`INFO/NS`) is below `min_call_rate`.
+    pub const LOW_CALL_RATE: Self = Self(1 << 3);
+
+    /// Returns true if the site passed all filters (`PASS`).
+    #[inline]
+    pub const fn is_pass(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns true if `self` includes all filter flags in `other`.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0 && other.0 != 0
+    }
+
+    /// Adds a failing filter reason to `self`.
+    #[inline]
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Returns a new `SiteFilter` combining `self` and `other`.
+    #[inline]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// Cohort-level quality control filter thresholds applied when populating the site `FILTER` column.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FilterConfig {
+    /// Minimum site `QUAL` score required for `PASS` (sites below this are marked `LowQual`).
+    pub min_qual: f32,
+    /// Minimum combined cohort read depth (`INFO/DP`) required for `PASS` (sites below this are marked `LowDP`).
+    pub min_dp: u32,
+    /// Minimum fraction (`0.0..=1.0`) of eligible samples with a called genotype (`INFO/NS`)
+    /// required for `PASS` (sites below this are marked `LowCallRate`).
+    pub min_call_rate: f32,
+}
+
+/// Computes the cohort allele frequency (`INFO/AF`) for an alternate allele with count `ac`
+/// out of `an` total called alleles, rounded cleanly for deterministic VCF/BCF serialization.
+#[inline]
+pub fn compute_af(ac: u32, an: u32) -> f32 {
+    if an == 0 || ac == 0 {
+        return 0.0;
+    }
+    let raw = ac as f64 / an as f64;
+    let scale = if raw < 0.001 { 1_000_000.0 } else { 10_000.0 };
+    ((raw * scale).round() / scale) as f32
+}
 
 /// Squared-off genotype and FORMAT fields for a single sample at a [`UnifiedSite`].
 #[derive(Debug, Clone, PartialEq)]
@@ -39,11 +107,17 @@ impl SampleGenotypeCall {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedSiteRecord {
     pub site: UnifiedSite,
+    /// Site-level filter status (`PASS` or one or more `<REASON>` codes).
+    pub filter: SiteFilter,
+    /// Number of samples with called genotype data at this site (`INFO/NS`).
+    pub info_ns: u32,
     /// Total number of called alleles across all samples (`INFO/AN`).
     pub info_an: u32,
     /// Alternate allele counts for each cohort ALT allele (`INFO/AC`).
     pub info_ac: SmallVec<[u32; 2]>,
-    /// Total read depth across all samples (`INFO/DP`).
+    /// Alternate allele frequencies (`AC / AN`) for each cohort ALT allele (`INFO/AF`).
+    pub info_af: SmallVec<[f32; 2]>,
+    /// Combined read depth across all samples (`INFO/DP`).
     pub info_dp: u32,
     /// Per-sample genotype calls (`len == num_samples`).
     pub samples: Vec<SampleGenotypeCall>,
@@ -283,6 +357,29 @@ pub fn genotype_window_with_ploidy<A: FormatAggregator>(
     ploidy_context: Option<(&str, &[String], &PloidyConfig)>,
     aggregator: &A,
 ) -> Vec<MergedSiteRecord> {
+    genotype_window_with_config(
+        sample_windows,
+        window_start,
+        window_end,
+        target_intervals,
+        ploidy_context,
+        &FilterConfig::default(),
+        aggregator,
+    )
+}
+
+/// Performs a two-pointer forward sweep over all samples in a Micro-Window `[window_start, window_end]`,
+/// applying optional target region filtering, sex/PAR/haploid ploidy rules (`ploidy_context`),
+/// and site-level `FILTER` / `INFO` aggregation (`filter_config`).
+pub fn genotype_window_with_config<A: FormatAggregator>(
+    sample_windows: &[PackedWindowBuffer],
+    window_start: u32,
+    window_end: u32,
+    target_intervals: Option<&[TargetInterval]>,
+    ploidy_context: Option<(&str, &[String], &PloidyConfig)>,
+    filter_config: &FilterConfig,
+    aggregator: &A,
+) -> Vec<MergedSiteRecord> {
     let unified_sites = unify_window_sites_with_ploidy(
         sample_windows,
         window_start,
@@ -297,20 +394,26 @@ pub fn genotype_window_with_ploidy<A: FormatAggregator>(
     let num_samples = sample_windows.len();
     let num_sites = unified_sites.len();
 
-    // Initialize output records
+    // Initialize output records and per-site filter tracking
     let mut merged_records: Vec<MergedSiteRecord> = unified_sites
         .into_iter()
         .map(|site| {
             let k = site.alt_alleles.len();
             MergedSiteRecord {
                 site,
+                filter: SiteFilter::PASS,
+                info_ns: 0,
                 info_an: 0,
                 info_ac: smallvec::smallvec![0; k],
+                info_af: smallvec::smallvec![0.0; k],
                 info_dp: 0,
                 samples: Vec::with_capacity(num_samples),
             }
         })
         .collect();
+
+    // Per-site filter evidence: (saw_pass_variant, saw_low_qual_variant, eligible_samples)
+    let mut site_evidence: Vec<(bool, bool, u32)> = vec![(false, false, 0); num_sites];
 
     // Sweep each sample forward across the sorted `merged_records` using two pointers
     // (`var_cursor` and `ref_cursor`), keeping Sample s's records in L1 cache.
@@ -320,7 +423,7 @@ pub fn genotype_window_with_ploidy<A: FormatAggregator>(
         let mut var_cursor = 0usize;
         let mut ref_cursor = 0usize;
 
-        for merged in &mut merged_records {
+        for (site_idx, merged) in merged_records.iter_mut().enumerate() {
             let site_pos = merged.site.pos;
             let site_end = merged.site.end_pos();
 
@@ -356,38 +459,103 @@ pub fn genotype_window_with_ploidy<A: FormatAggregator>(
                 }
             };
 
-            let call = if var_cursor < variants.len() && variants[var_cursor].pos == site_pos {
-                let var = &variants[var_cursor];
-                let ploidy = resolve_ploidy(var.is_haploid());
-                aggregator.from_variant_record_with_ploidy(&merged.site, var, ploidy)
-            } else if let Some(agg_block) =
-                aggregate_ref_blocks(&ref_blocks[ref_cursor..], site_pos, site_end)
-            {
-                let ploidy = resolve_ploidy(agg_block.is_haploid());
-                aggregator.from_ref_block_with_ploidy(&merged.site, &agg_block, ploidy)
-            } else {
-                let ploidy = resolve_ploidy(false);
-                aggregator.from_missing_with_ploidy(&merged.site, ploidy)
-            };
+            let (call, ploidy) =
+                if var_cursor < variants.len() && variants[var_cursor].pos == site_pos {
+                    let var = &variants[var_cursor];
+                    let ploidy = resolve_ploidy(var.is_haploid());
+                    if ploidy != EffectivePloidy::Zero {
+                        match var.filter {
+                            FilterStatus::Pass => site_evidence[site_idx].0 = true,
+                            FilterStatus::LowQual | FilterStatus::Other => {
+                                site_evidence[site_idx].1 = true
+                            }
+                            FilterStatus::RefCall => {}
+                        }
+                    }
+                    (
+                        aggregator.from_variant_record_with_ploidy(&merged.site, var, ploidy),
+                        ploidy,
+                    )
+                } else if let Some(agg_block) =
+                    aggregate_ref_blocks(&ref_blocks[ref_cursor..], site_pos, site_end)
+                {
+                    let ploidy = resolve_ploidy(agg_block.is_haploid());
+                    (
+                        aggregator.from_ref_block_with_ploidy(&merged.site, &agg_block, ploidy),
+                        ploidy,
+                    )
+                } else {
+                    let ploidy = resolve_ploidy(false);
+                    (aggregator.from_missing_with_ploidy(&merged.site, ploidy), ploidy)
+                };
 
-            // Update cohort INFO counters (`AN`, `AC`, `DP`)
+            if ploidy != EffectivePloidy::Zero {
+                site_evidence[site_idx].2 += 1;
+            }
+
+            // Update cohort INFO counters (`DP`, `NS`, `AN`, `AC`)
             if let Some(dp) = call.dp {
                 merged.info_dp = merged.info_dp.saturating_add(dp as u32);
             }
+            let mut sample_has_called_allele = false;
             for g in call.gt {
                 if let Some(idx) = g.index() {
+                    sample_has_called_allele = true;
                     merged.info_an += 1;
                     if idx >= 1 && (idx - 1) < merged.info_ac.len() {
                         merged.info_ac[idx - 1] += 1;
                     }
                 }
             }
+            if sample_has_called_allele {
+                merged.info_ns += 1;
+            }
 
             merged.samples.push(call);
         }
     }
 
-    let _ = num_sites;
+    // Finalize per-variant `INFO/AF` and site-level `FILTER` (`PASS` or `<REASON>`)
+    for (site_idx, merged) in merged_records.iter_mut().enumerate() {
+        for (af_slot, &ac) in merged.info_af.iter_mut().zip(merged.info_ac.iter()) {
+            *af_slot = compute_af(ac, merged.info_an);
+        }
+
+        let (saw_pass, saw_low_qual, eligible_samples) = site_evidence[site_idx];
+        let mut filter = SiteFilter::PASS;
+
+        // 1. RefCall: no alternate alleles called across the cohort (`AC=0`), or only `RefCall` records present
+        if merged.info_ac.iter().all(|&ac| ac == 0) || (!saw_pass && !saw_low_qual) {
+            filter.insert(SiteFilter::REF_CALL);
+        }
+
+        // 2. LowQual: triggered only by `LowQual`/`Other` sample records (no `PASS`), or `QUAL < min_qual`
+        if (!saw_pass && saw_low_qual)
+            || (filter_config.min_qual > 0.0 && merged.site.qual < filter_config.min_qual)
+        {
+            filter.insert(SiteFilter::LOW_QUAL);
+        }
+
+        // 3. LowDP: combined cohort read depth below `min_dp`
+        if filter_config.min_dp > 0 && merged.info_dp < filter_config.min_dp {
+            filter.insert(SiteFilter::LOW_DP);
+        }
+
+        // 4. LowCallRate: fraction of eligible samples with called genotypes below `min_call_rate`
+        if filter_config.min_call_rate > 0.0 {
+            let call_rate = if eligible_samples > 0 {
+                merged.info_ns as f32 / eligible_samples as f32
+            } else {
+                0.0
+            };
+            if call_rate + 1e-6 < filter_config.min_call_rate {
+                filter.insert(SiteFilter::LOW_CALL_RATE);
+            }
+        }
+
+        merged.filter = filter;
+    }
+
     merged_records
 }
 
@@ -445,8 +613,11 @@ mod tests {
         // Site 0: pos=1000 (C -> T)
         let m0 = &merged[0];
         assert_eq!(m0.site.pos, 1000);
+        assert_eq!(m0.filter, SiteFilter::PASS);
+        assert_eq!(m0.info_ns, 2);
         assert_eq!(m0.info_an, 4);
         assert_eq!(m0.info_ac.as_slice(), &[1]);
+        assert_eq!(m0.info_af.as_slice(), &[0.25]);
         assert_eq!(m0.info_dp, 54); // 30 + 24
         // Sample 0 is 0/1 with PL [350, 0, 320]
         assert_eq!(
@@ -463,8 +634,11 @@ mod tests {
         // Site 1: pos=1500 (A -> G)
         let m1 = &merged[1];
         assert_eq!(m1.site.pos, 1500);
+        assert_eq!(m1.filter, SiteFilter::PASS);
+        assert_eq!(m1.info_ns, 2);
         assert_eq!(m1.info_an, 4);
         assert_eq!(m1.info_ac.as_slice(), &[2]);
+        assert_eq!(m1.info_af.as_slice(), &[0.5]);
         assert_eq!(m1.info_dp, 50); // 28 + 22
         // Sample 0 is interpolated from RefBlock 1001..=2000: 0/0 with PL [0, 50, 500]
         assert_eq!(m1.samples[0].gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
@@ -475,5 +649,96 @@ mod tests {
             [GenotypeAllele::allele(1), GenotypeAllele::allele(1)]
         );
         assert_eq!(m1.samples[1].pl.as_slice(), &[600, 60, 0]);
+    }
+
+    #[test]
+    fn test_site_filter_reasons_and_cohort_thresholds() {
+        // Sample 0:
+        // - pos=100: LowQual 0/1 call (QUAL=12.0, DP=8) -> triggers LowQual & LowDP
+        // - pos=200: PASS 0/0 call (AC=0 across cohort) -> triggers RefCall
+        // - pos=300: PASS 0/1 call (QUAL=50.0, DP=25), while Sample 1 is missing -> triggers LowCallRate when min_call_rate=1.0
+        let mut s0 = PackedWindowBuffer::new();
+        s0.variants.push(VariantRecord {
+            pos: 100,
+            qual: 12.0,
+            filter: FilterStatus::LowQual,
+            ref_allele: AlleleBytes::from_slice(b"A"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 12,
+            dp: 8,
+            ad: smallvec![4, 4, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![120, 0, 100, 150, 130, 300],
+        });
+        s0.variants.push(VariantRecord {
+            pos: 200,
+            qual: 25.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"C"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::REF],
+            phased: false,
+            gq: 25,
+            dp: 20,
+            ad: smallvec![20, 0, 0],
+            vaf: smallvec![0.0, 0.0],
+            pl: smallvec![0, 25, 250, 30, 260, 300],
+        });
+        s0.variants.push(VariantRecord {
+            pos: 300,
+            qual: 50.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"G"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 45,
+            dp: 25,
+            ad: smallvec![12, 13, 0],
+            vaf: smallvec![0.52, 0.0],
+            pl: smallvec![500, 0, 480, 550, 520, 990],
+        });
+
+        // Sample 1 has a RefBlock only for 1..=250 (missing at pos=300)
+        let mut s1 = PackedWindowBuffer::new();
+        s1.ref_blocks.push(RefBlock::new(1, 250, 6, 30, 300, 30, 0));
+
+        let filter_cfg = FilterConfig {
+            min_qual: 20.0,
+            min_dp: 15,
+            min_call_rate: 1.0,
+        };
+        let merged = genotype_window_with_config(
+            &[s0, s1],
+            1,
+            1000,
+            None,
+            None,
+            &filter_cfg,
+            &DefaultDeepVariantAggregator,
+        );
+        assert_eq!(merged.len(), 3);
+
+        // pos=100: LowQual + LowDP (DP = 8 + 6 = 14 < 15, QUAL = 12 < 20, no PASS sample)
+        assert_eq!(
+            merged[0].filter,
+            SiteFilter::LOW_QUAL.with(SiteFilter::LOW_DP)
+        );
+        assert_eq!(merged[0].info_dp, 14);
+        assert_eq!(merged[0].info_ns, 2);
+
+        // pos=200: AC=0 -> RefCall (DP = 20 + 6 = 26 >= 15, QUAL = 25 >= 20)
+        assert_eq!(merged[1].filter, SiteFilter::REF_CALL);
+        assert_eq!(merged[1].info_ac.as_slice(), &[0]);
+        assert_eq!(merged[1].info_af.as_slice(), &[0.0]);
+
+        // pos=300: Sample 1 is missing -> NS=1 out of 2 samples (call_rate=0.5 < 1.0) -> LowCallRate
+        assert_eq!(merged[2].filter, SiteFilter::LOW_CALL_RATE);
+        assert_eq!(merged[2].info_ns, 1);
+        assert_eq!(merged[2].info_an, 2);
+        assert_eq!(merged[2].info_ac.as_slice(), &[1]);
+        assert_eq!(merged[2].info_af.as_slice(), &[0.5]);
     }
 }

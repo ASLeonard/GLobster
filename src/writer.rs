@@ -15,7 +15,7 @@ use noodles::csi::{
 };
 use noodles::tabix;
 
-use crate::genotyper::{MergedSiteRecord, SampleGenotypeCall};
+use crate::genotyper::{MergedSiteRecord, SampleGenotypeCall, SiteFilter};
 use crate::index::ContigInfo;
 use crate::schema::GenotypeAllele;
 
@@ -227,17 +227,31 @@ pub fn format_vcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec
     out.extend_from_slice(b"##source=GLobster\n");
     out.extend_from_slice(b"##FILTER=<ID=PASS,Description=\"All filters passed\">\n");
     out.extend_from_slice(
-        b"##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference.\">\n",
+        b"##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference or no alternate alleles are called\">\n",
     );
-    out.extend_from_slice(b"##FILTER=<ID=LowQual,Description=\"Low quality variant call.\">\n");
     out.extend_from_slice(
-        b"##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Total read depth across cohort\">\n",
+        b"##FILTER=<ID=LowQual,Description=\"Variant quality is below minimum threshold or no sample passed filter\">\n",
+    );
+    out.extend_from_slice(
+        b"##FILTER=<ID=LowDP,Description=\"Combined read depth across samples is below minimum threshold\">\n",
+    );
+    out.extend_from_slice(
+        b"##FILTER=<ID=LowCallRate,Description=\"Fraction of samples with called genotypes is below minimum threshold\">\n",
+    );
+    out.extend_from_slice(
+        b"##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Combined depth across samples\">\n",
+    );
+    out.extend_from_slice(
+        b"##INFO=<ID=NS,Number=1,Type=Integer,Description=\"Number of samples with data\">\n",
     );
     out.extend_from_slice(
         b"##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Total number of alleles in called genotypes\">\n",
     );
     out.extend_from_slice(
-        b"##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count in genotypes for each ALT allele\">\n",
+        b"##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count in genotypes, for each ALT allele, in the same order as listed\">\n",
+    );
+    out.extend_from_slice(
+        b"##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele frequency for each ALT allele in the same order as listed\">\n",
     );
     out.extend_from_slice(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
     out.extend_from_slice(
@@ -272,6 +286,51 @@ pub fn format_vcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec
     }
     out.push(b'\n');
     out
+}
+
+#[inline]
+fn round_clean_float(val: f32) -> f32 {
+    if val == 0.0 {
+        return 0.0;
+    }
+    let raw = val as f64;
+    let scale = if raw.abs() < 0.001 {
+        1_000_000.0
+    } else {
+        10_000.0
+    };
+    ((raw * scale).round() / scale) as f32
+}
+
+#[inline]
+fn format_clean_float(val: f32, ryu_buf: &mut ryu::Buffer, out: &mut Vec<u8>) {
+    let rounded = round_clean_float(val);
+    let s = ryu_buf.format_finite(rounded);
+    let s = s.strip_suffix(".0").unwrap_or(s);
+    out.extend_from_slice(s.as_bytes());
+}
+
+#[inline]
+fn format_site_filter(filter: SiteFilter, out: &mut Vec<u8>) {
+    if filter.is_pass() {
+        out.extend_from_slice(b"PASS");
+        return;
+    }
+    let mut first = true;
+    for (flag, label) in [
+        (SiteFilter::REF_CALL, &b"RefCall"[..]),
+        (SiteFilter::LOW_QUAL, &b"LowQual"[..]),
+        (SiteFilter::LOW_DP, &b"LowDP"[..]),
+        (SiteFilter::LOW_CALL_RATE, &b"LowCallRate"[..]),
+    ] {
+        if filter.contains(flag) {
+            if !first {
+                out.push(b';');
+            }
+            out.extend_from_slice(label);
+            first = false;
+        }
+    }
 }
 
 /// Appends a single `MergedSiteRecord` in VCF 4.2 text format to `out`.
@@ -313,12 +372,15 @@ pub fn format_site_record(contig_name: &str, record: &MergedSiteRecord, out: &mu
     out.extend_from_slice(itoa_buf.format(qual_tenths % 10).as_bytes());
     out.push(b'\t');
 
-    // FILTER
-    out.extend_from_slice(b"PASS\t");
+    // FILTER (`PASS` or semicolon-separated `<REASON>` codes)
+    format_site_filter(record.filter, out);
+    out.push(b'\t');
 
-    // INFO (DP;AN;AC)
+    // INFO (`DP`, `NS`, `AN`, `AC`, `AF`)
     out.extend_from_slice(b"DP=");
     out.extend_from_slice(itoa_buf.format(record.info_dp).as_bytes());
+    out.extend_from_slice(b";NS=");
+    out.extend_from_slice(itoa_buf.format(record.info_ns).as_bytes());
     out.extend_from_slice(b";AN=");
     out.extend_from_slice(itoa_buf.format(record.info_an).as_bytes());
     if !record.info_ac.is_empty() {
@@ -328,6 +390,16 @@ pub fn format_site_record(contig_name: &str, record: &MergedSiteRecord, out: &mu
                 out.push(b',');
             }
             out.extend_from_slice(itoa_buf.format(ac).as_bytes());
+        }
+    }
+    if !record.info_af.is_empty() {
+        out.extend_from_slice(b";AF=");
+        let mut ryu_buf = ryu::Buffer::new();
+        for (i, &af) in record.info_af.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            format_clean_float(af, &mut ryu_buf, out);
         }
     }
     out.push(b'\t');
@@ -389,11 +461,7 @@ fn format_sample_call(call: &SampleGenotypeCall, out: &mut Vec<u8>, itoa_buf: &m
             if i > 0 {
                 out.push(b',');
             }
-            // Format cleanly (strip trailing ".0" if exact integer like 0.0 or 1.0, or round to 4 decimals)
-            let rounded = (val * 10000.0).round() / 10000.0;
-            let s = ryu_buf.format_finite(rounded);
-            let s = s.strip_suffix(".0").unwrap_or(s);
-            out.extend_from_slice(s.as_bytes());
+            format_clean_float(val, &mut ryu_buf, out);
         }
     }
     out.push(b':');
@@ -433,17 +501,24 @@ pub fn format_window_records(contig_name: &str, records: &[MergedSiteRecord]) ->
 }
 
 /// BCF v2.2 string map dictionary indices matching the deterministic header order in [`format_vcf_header`]:
-/// `0 = PASS`, `1 = RefCall`, `2 = LowQual`, `3 = DP`, `4 = AN`, `5 = AC`,
-/// `6 = GT`, `7 = GQ`, `8 = AD`, `9 = VAF`, `10 = PL`.
+/// `0 = PASS`, `1 = RefCall`, `2 = LowQual`, `3 = LowDP`, `4 = LowCallRate`,
+/// `5 = DP`, `6 = NS`, `7 = AN`, `8 = AC`, `9 = AF`,
+/// `10 = GT`, `11 = GQ`, `12 = AD`, `13 = VAF`, `14 = PL`.
 const BCF_STR_PASS: u8 = 0;
-const BCF_STR_DP: u8 = 3;
-const BCF_STR_AN: u8 = 4;
-const BCF_STR_AC: u8 = 5;
-const BCF_STR_GT: u8 = 6;
-const BCF_STR_GQ: u8 = 7;
-const BCF_STR_AD: u8 = 8;
-const BCF_STR_VAF: u8 = 9;
-const BCF_STR_PL: u8 = 10;
+const BCF_STR_REF_CALL: u8 = 1;
+const BCF_STR_LOW_QUAL: u8 = 2;
+const BCF_STR_LOW_DP: u8 = 3;
+const BCF_STR_LOW_CALL_RATE: u8 = 4;
+const BCF_STR_DP: u8 = 5;
+const BCF_STR_NS: u8 = 6;
+const BCF_STR_AN: u8 = 7;
+const BCF_STR_AC: u8 = 8;
+const BCF_STR_AF: u8 = 9;
+const BCF_STR_GT: u8 = 10;
+const BCF_STR_GQ: u8 = 11;
+const BCF_STR_AD: u8 = 12;
+const BCF_STR_VAF: u8 = 13;
+const BCF_STR_PL: u8 = 14;
 
 const BCF_FLOAT_MISSING_BITS: u32 = 0x7f80_0001;
 const BCF_FLOAT_EOV_BITS: u32 = 0x7f80_0002;
@@ -595,7 +670,8 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
     out.extend_from_slice(&qual_rounded.to_le_bytes());
 
     // 5. n_info (u16) and n_allele (u16)
-    let n_info: u16 = if record.info_ac.is_empty() { 2 } else { 3 };
+    let n_info: u16 =
+        3 + u16::from(!record.info_ac.is_empty()) + u16::from(!record.info_af.is_empty());
     let n_allele: u16 = (1 + record.site.alt_alleles.len()) as u16;
     out.extend_from_slice(&n_info.to_le_bytes());
     out.extend_from_slice(&n_allele.to_le_bytes());
@@ -615,12 +691,33 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
         write_bcf_typed_bytes(out, alt);
     }
 
-    // 9. FILTER (PASS = index 0)
-    out.extend_from_slice(&[0x11, BCF_STR_PASS]);
+    // 9. FILTER (`PASS` = index 0, or one or more failing filter indices)
+    if record.filter.is_pass() {
+        out.extend_from_slice(&[0x11, BCF_STR_PASS]);
+    } else {
+        let mut filter_ids = [0u8; 4];
+        let mut n_filters = 0usize;
+        for (flag, bcf_idx) in [
+            (SiteFilter::REF_CALL, BCF_STR_REF_CALL),
+            (SiteFilter::LOW_QUAL, BCF_STR_LOW_QUAL),
+            (SiteFilter::LOW_DP, BCF_STR_LOW_DP),
+            (SiteFilter::LOW_CALL_RATE, BCF_STR_LOW_CALL_RATE),
+        ] {
+            if record.filter.contains(flag) {
+                filter_ids[n_filters] = bcf_idx;
+                n_filters += 1;
+            }
+        }
+        write_bcf_type_descriptor(out, 1, n_filters);
+        out.extend_from_slice(&filter_ids[..n_filters]);
+    }
 
-    // 10. INFO fields (DP, AN, AC)
+    // 10. INFO fields (`DP`, `NS`, `AN`, `AC`, `AF`)
     out.extend_from_slice(&[0x11, BCF_STR_DP]);
     write_bcf_scalar_int(out, record.info_dp as i32);
+
+    out.extend_from_slice(&[0x11, BCF_STR_NS]);
+    write_bcf_scalar_int(out, record.info_ns as i32);
 
     out.extend_from_slice(&[0x11, BCF_STR_AN]);
     write_bcf_scalar_int(out, record.info_an as i32);
@@ -628,6 +725,15 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
     if !record.info_ac.is_empty() {
         out.extend_from_slice(&[0x11, BCF_STR_AC]);
         write_bcf_u32_array(out, &record.info_ac);
+    }
+
+    if !record.info_af.is_empty() {
+        out.extend_from_slice(&[0x11, BCF_STR_AF]);
+        write_bcf_type_descriptor(out, 5, record.info_af.len());
+        for &af in &record.info_af {
+            let rounded = round_clean_float(af);
+            out.extend_from_slice(&rounded.to_le_bytes());
+        }
     }
 
     let site_end = out.len();
@@ -1078,8 +1184,11 @@ mod tests {
                     },
                 ],
                 info_dp: 58,
+                filter: SiteFilter::PASS,
+                info_ns: 2,
                 info_an: 4,
                 info_ac: smallvec![1],
+                info_af: smallvec![0.25],
             };
 
             let rec2 = MergedSiteRecord {
@@ -1110,8 +1219,11 @@ mod tests {
                     },
                 ],
                 info_dp: 40,
+                filter: SiteFilter::LOW_QUAL.with(SiteFilter::LOW_CALL_RATE),
+                info_ns: 1,
                 info_an: 2,
                 info_ac: smallvec![2],
+                info_af: smallvec![1.0],
             };
 
             // Compress two windows independently and concatenate them with on-the-fly indexing
@@ -1134,10 +1246,10 @@ mod tests {
                 "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG001\tHG002\n"
             ));
             assert!(decompressed.contains(
-                "chr1\t100\t.\tA\tG\t50.0\tPASS\tDP=58;AN=4;AC=1\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15:0.5:45,0,50\t0/0:50:28:28,0:.:0,60,600\n"
+                "chr1\t100\t.\tA\tG\t50.0\tPASS\tDP=58;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15:0.5:45,0,50\t0/0:50:28:28,0:.:0,60,600\n"
             ));
             assert!(decompressed.contains(
-                "chr1\t50000\t.\tC\tT\t80.0\tPASS\tDP=40;AN=2;AC=2\tGT:GQ:DP:AD:VAF:PL\t./.:.:.:.:.:.\t1|1:60:40:0,40:1:800,120,0\n"
+                "chr1\t50000\t.\tC\tT\t80.0\tLowQual;LowCallRate\tDP=40;NS=1;AN=2;AC=2;AF=1\tGT:GQ:DP:AD:VAF:PL\t./.:.:.:.:.:.\t1|1:60:40:0,40:1:800,120,0\n"
             ));
 
             // 2. Load the generated .tbi/.csi index via LoadedIndex and seek directly to window 2 (pos 50,000)
@@ -1207,8 +1319,11 @@ mod tests {
                 },
             ],
             info_dp: 58,
+            filter: SiteFilter::PASS,
+            info_ns: 2,
             info_an: 4,
             info_ac: smallvec![1],
+            info_af: smallvec![0.25],
         };
 
         let rec2 = MergedSiteRecord {
@@ -1239,8 +1354,11 @@ mod tests {
                 },
             ],
             info_dp: 40,
+            filter: SiteFilter::LOW_QUAL.with(SiteFilter::LOW_CALL_RATE),
+            info_ns: 1,
             info_an: 2,
             info_ac: smallvec![2],
+            info_af: smallvec![1.0],
         };
 
         let chunk1 =
