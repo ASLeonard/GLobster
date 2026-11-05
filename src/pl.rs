@@ -1,7 +1,14 @@
 use crate::schema::{
-    AlleleBytes, GenotypeAllele, REF_FLAG_MISSING_GT, RefBlock, VariantRecord,
+    AlleleBytes, GenotypeAllele, REF_FLAG_HAPLOID, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock,
+    VariantRecord,
 };
 use smallvec::SmallVec;
+
+/// Number of haploid genotypes (`Number=G`) for `num_alleles` total alleles (including `REF`).
+#[inline]
+pub const fn haploid_pl_count(num_alleles: usize) -> usize {
+    num_alleles
+}
 
 /// Number of diploid genotypes (`Number=G`) for `num_alleles` total alleles (including `REF`).
 #[inline]
@@ -82,6 +89,8 @@ pub fn aggregate_ref_blocks(
     let mut min_pl_11 = u16::MAX;
     let mut any_missing = false;
     let mut any_overlap = false;
+    let mut any_haploid = false;
+    let mut all_phased = true;
 
     for b in blocks {
         if b.end < span_start {
@@ -98,6 +107,12 @@ pub fn aggregate_ref_blocks(
         }
         if b.is_missing() {
             any_missing = true;
+        }
+        if b.is_haploid() {
+            any_haploid = true;
+        }
+        if !b.is_phased() {
+            all_phased = false;
         }
 
         min_dp = min_dp.min(b.min_dp);
@@ -119,6 +134,11 @@ pub fn aggregate_ref_blocks(
         any_missing = true;
     }
 
+    let mut flags = if any_haploid { REF_FLAG_HAPLOID } else { 0 };
+    if all_phased && !any_haploid {
+        flags |= REF_FLAG_PHASED;
+    }
+
     if any_missing {
         Some(RefBlock::new(
             span_start,
@@ -127,7 +147,7 @@ pub fn aggregate_ref_blocks(
             0,
             0,
             0,
-            REF_FLAG_MISSING_GT,
+            flags | REF_FLAG_MISSING_GT,
         ))
     } else {
         Some(RefBlock::new(
@@ -137,21 +157,65 @@ pub fn aggregate_ref_blocks(
             min_pl_01,
             min_pl_11,
             min_gq,
-            0,
+            flags,
         ))
     }
 }
 
-/// Projects a `RefBlock`'s 3 likelihoods (`[0, pl_01, pl_11]`) into a cohort site
-/// with `num_cohort_alts` concrete alternate alleles (`K`), writing `(K+1)(K+2)/2` entries.
+/// Projects a `RefBlock`'s likelihoods into a cohort site with `num_cohort_alts` concrete
+/// alternate alleles (`K`), preserving the `RefBlock`'s native ploidy (`1` if `block.is_haploid()`, else `2`).
 #[inline]
 pub fn project_ref_block_pl(
     block: &RefBlock,
     num_cohort_alts: usize,
     out_pl: &mut SmallVec<[u16; 6]>,
 ) {
+    let ploidy = if block.is_haploid() { 1 } else { 2 };
+    project_ref_block_pl_with_ploidy(block, num_cohort_alts, ploidy, out_pl);
+}
+
+/// Projects a `RefBlock`'s likelihoods into a cohort site with `num_cohort_alts` concrete
+/// alternate alleles (`K`) for the requested `target_ploidy` (`0`, `1`, or `2`).
+///
+/// - When `target_ploidy == 0`: leaves `out_pl` empty.
+/// - When `target_ploidy == 1` (haploid): writes `1 + K` entries (`[0, pl_non_ref, ..., pl_non_ref]`).
+/// - When `target_ploidy == 2` (diploid): writes `(K+1)(K+2)/2` entries.
+#[inline]
+pub fn project_ref_block_pl_with_ploidy(
+    block: &RefBlock,
+    num_cohort_alts: usize,
+    target_ploidy: u8,
+    out_pl: &mut SmallVec<[u16; 6]>,
+) {
     let total_alleles = 1 + num_cohort_alts;
     out_pl.clear();
+
+    if target_ploidy == 0 {
+        return;
+    }
+
+    if target_ploidy == 1 {
+        let len = haploid_pl_count(total_alleles);
+        out_pl.reserve(len);
+        if block.is_missing() {
+            out_pl.resize(len, 0);
+            return;
+        }
+        // In a haploid RefBlock (or diploid RefBlock coerced to haploid), use the non-REF likelihood:
+        // for a haploid block `pl_11 == pl_01`; for a diploid block coerced to haploid, `pl_11` is `<*>/<*>`
+        // (falling back to `pl_01` if `pl_11 == 0`).
+        let pl_non_ref = if block.pl_11 > 0 {
+            block.pl_11
+        } else {
+            block.pl_01
+        };
+        out_pl.push(0);
+        for _ in 1..total_alleles {
+            out_pl.push(pl_non_ref);
+        }
+        return;
+    }
+
     out_pl.reserve(diploid_pl_count(total_alleles));
 
     if block.is_missing() {
@@ -174,15 +238,40 @@ pub fn project_ref_block_pl(
 }
 
 /// Projects a sample's `VariantRecord` (`GT` and `PL`) into the unified cohort allele list
-/// `[cohort_ref, cohort_alts[0], ..., cohort_alts[K-1]]`.
-///
-/// Returns the remapped diploid `GT` in the cohort allele index space and populates `out_pl`.
+/// `[cohort_ref, cohort_alts[0], ..., cohort_alts[K-1]]`, preserving the record's native ploidy.
 pub fn project_variant_record_pl(
     var: &VariantRecord,
     cohort_ref: &[u8],
     cohort_alts: &[AlleleBytes],
     out_pl: &mut SmallVec<[u16; 6]>,
 ) -> [GenotypeAllele; 2] {
+    let ploidy = if var.is_haploid() { 1 } else { 2 };
+    project_variant_record_pl_with_ploidy(var, cohort_ref, cohort_alts, ploidy, out_pl)
+}
+
+/// Projects a sample's `VariantRecord` (`GT` and `PL`) into the unified cohort allele list
+/// `[cohort_ref, cohort_alts[0], ..., cohort_alts[K-1]]` under `target_ploidy` (`0`, `1`, or `2`).
+///
+/// Supports:
+/// - Native haploid `VariantRecord`s (`GT` = `0`, `1`, `.` and `PL` of length `1 + m_s + 1`).
+/// - Native diploid `VariantRecord`s (`GT` = `0/0`, `0/1`, `1/1`, `./.` and `PL` of length `(M)(M+1)/2`).
+/// - Coercion of diploid `VariantRecord`s to haploid (`target_ploidy == 1`), e.g. for male samples
+///   on non-PAR `chrX`/`chrY` or `chrM` that were called in diploid mode:
+///   homozygous genotypes (`a/a`) become haploid `a`, heterozygous calls (`a/b`, `a != b`) become
+///   missing `.` (`[MISSING, NONE]`), and haploid `PL`s are extracted from the homozygous diagonal
+///   `PL(a, a)` and re-normalized so the minimum `PL` is `0`.
+pub fn project_variant_record_pl_with_ploidy(
+    var: &VariantRecord,
+    cohort_ref: &[u8],
+    cohort_alts: &[AlleleBytes],
+    target_ploidy: u8,
+    out_pl: &mut SmallVec<[u16; 6]>,
+) -> [GenotypeAllele; 2] {
+    out_pl.clear();
+    if target_ploidy == 0 {
+        return [GenotypeAllele::MISSING, GenotypeAllele::NONE];
+    }
+
     let m_s = var.alt_alleles.len();
     let non_ref_idx = m_s + 1; // Index of `<*>` in the sample's gVCF PL table
     let k_cohort = cohort_alts.len();
@@ -203,7 +292,7 @@ pub fn project_variant_record_pl(
         for (s_idx, s_alt) in var.alt_alleles.iter().enumerate() {
             if allele_matches_padded(&var.ref_allele, s_alt, cohort_ref, c_alt) {
                 matched_local = Some(s_idx + 1);
-                if cohort_allele_idx < u8::MAX as usize {
+                if cohort_allele_idx < GenotypeAllele::NONE.0 as usize {
                     sample_to_cohort[s_idx + 1] = GenotypeAllele::allele(cohort_allele_idx as u8);
                 }
                 break;
@@ -212,7 +301,6 @@ pub fn project_variant_record_pl(
         cohort_to_sample.push(matched_local.unwrap_or(non_ref_idx));
     }
 
-    // 2. Remap called GT without re-calling
     let remap_gt = |g: GenotypeAllele| -> GenotypeAllele {
         match g.index() {
             None => GenotypeAllele::MISSING,
@@ -221,27 +309,90 @@ pub fn project_variant_record_pl(
             Some(_) => GenotypeAllele::MISSING,
         }
     };
-    let remapped_gt = [remap_gt(var.gt[0]), remap_gt(var.gt[1])];
 
-    // 3. Project PL table via colexicographical index lookup
-    let num_out_pl = diploid_pl_count(total_cohort_alleles);
-    out_pl.clear();
-    out_pl.reserve(num_out_pl);
+    let sample_total_gvcf_alleles = var.total_gvcf_alleles();
+    let expected_diploid_sample_pl = diploid_pl_count(sample_total_gvcf_alleles);
+    let expected_haploid_sample_pl = haploid_pl_count(sample_total_gvcf_alleles);
 
-    let expected_sample_pl = diploid_pl_count(var.total_gvcf_alleles());
-    if var.pl.len() < expected_sample_pl {
-        // Fallback if sample record had missing/truncated PL
-        out_pl.resize(num_out_pl, 0);
+    if target_ploidy == 1 {
+        let h0 = if var.is_haploid() {
+            remap_gt(var.gt[0])
+        } else {
+            let g0 = remap_gt(var.gt[0]);
+            let g1 = remap_gt(var.gt[1]);
+            if g0 == g1 {
+                g0
+            } else {
+                GenotypeAllele::MISSING
+            }
+        };
+        let remapped_gt = [h0, GenotypeAllele::NONE];
+
+        let num_out_pl = haploid_pl_count(total_cohort_alleles);
+        out_pl.reserve(num_out_pl);
+
+        if var.pl.len() == expected_haploid_sample_pl {
+            // Native haploid PL table: direct 1-to-1 allele lookup
+            for k in 0..total_cohort_alleles {
+                let sk = cohort_to_sample[k];
+                out_pl.push(var.pl[sk]);
+            }
+        } else if var.pl.len() >= expected_diploid_sample_pl {
+            // Diploid PL table coerced to haploid: extract homozygous diagonal PL(sk, sk)
+            let mut min_pl = u16::MAX;
+            for k in 0..total_cohort_alleles {
+                let sk = cohort_to_sample[k];
+                let p = var.pl[diploid_pl_index(sk, sk)];
+                min_pl = min_pl.min(p);
+                out_pl.push(p);
+            }
+            if min_pl > 0 && min_pl < u16::MAX {
+                for p in out_pl.iter_mut() {
+                    *p = p.saturating_sub(min_pl);
+                }
+            }
+        } else {
+            out_pl.resize(num_out_pl, 0);
+        }
+
         return remapped_gt;
     }
 
-    for k in 0..total_cohort_alleles {
-        let sk = cohort_to_sample[k];
-        for j in 0..=k {
-            let sj = cohort_to_sample[j];
-            let src_idx = diploid_pl_index(sj, sk);
-            out_pl.push(var.pl[src_idx]);
+    // Target ploidy == 2 (diploid)
+    let remapped_gt = if var.is_haploid() {
+        let g0 = remap_gt(var.gt[0]);
+        [g0, g0]
+    } else {
+        [remap_gt(var.gt[0]), remap_gt(var.gt[1])]
+    };
+
+    let num_out_pl = diploid_pl_count(total_cohort_alleles);
+    out_pl.reserve(num_out_pl);
+
+    if var.pl.len() >= expected_diploid_sample_pl {
+        for k in 0..total_cohort_alleles {
+            let sk = cohort_to_sample[k];
+            for j in 0..=k {
+                let sj = cohort_to_sample[j];
+                let src_idx = diploid_pl_index(sj, sk);
+                out_pl.push(var.pl[src_idx]);
+            }
         }
+    } else if var.pl.len() == expected_haploid_sample_pl {
+        // Haploid PL table projected into diploid space
+        for k in 0..total_cohort_alleles {
+            let sk = cohort_to_sample[k];
+            for j in 0..=k {
+                let sj = cohort_to_sample[j];
+                if sj == sk {
+                    out_pl.push(var.pl[sk]);
+                } else {
+                    out_pl.push(var.pl[sj].max(var.pl[sk]));
+                }
+            }
+        }
+    } else {
+        out_pl.resize(num_out_pl, 0);
     }
 
     remapped_gt

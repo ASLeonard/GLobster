@@ -345,10 +345,12 @@ pub fn format_site_record(contig_name: &str, record: &MergedSiteRecord, out: &mu
 
 #[inline]
 fn format_sample_call(call: &SampleGenotypeCall, out: &mut Vec<u8>, itoa_buf: &mut itoa::Buffer) {
-    // GT
+    // GT (haploid if gt[1] is NONE, otherwise diploid)
     format_allele(call.gt[0], out, itoa_buf);
-    out.push(if call.phased { b'|' } else { b'/' });
-    format_allele(call.gt[1], out, itoa_buf);
+    if !call.gt[1].is_none() {
+        out.push(if call.phased { b'|' } else { b'/' });
+        format_allele(call.gt[1], out, itoa_buf);
+    }
     out.push(b':');
 
     // GQ
@@ -633,19 +635,41 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
 
     // 11. Samples (FORMAT series: GT, GQ, DP, AD, VAF, PL)
     if !record.samples.is_empty() {
-        // GT (key = 6, Type::Int8(2) = 0x21)
-        out.extend_from_slice(&[0x11, BCF_STR_GT, 0x21]);
-        for call in &record.samples {
-            let a0 = match call.gt[0].index() {
-                Some(idx) => ((idx as u8).saturating_add(1)) << 1,
-                None => 0,
-            };
-            let a1_base = match call.gt[1].index() {
-                Some(idx) => ((idx as u8).saturating_add(1)) << 1,
-                None => 0,
-            };
-            let a1 = if call.phased { a1_base | 0x01 } else { a1_base };
-            out.extend_from_slice(&[a0, a1]);
+        // GT (key = 6, Type::Int8(max_ploidy))
+        let max_ploidy = record
+            .samples
+            .iter()
+            .map(|c| if c.gt[1].is_none() { 1usize } else { 2usize })
+            .max()
+            .unwrap_or(2);
+        if max_ploidy == 1 {
+            out.extend_from_slice(&[0x11, BCF_STR_GT, 0x11]);
+            for call in &record.samples {
+                let a0 = match call.gt[0].index() {
+                    Some(idx) => ((idx as u8).saturating_add(1)) << 1,
+                    None => 0,
+                };
+                out.push(a0);
+            }
+        } else {
+            out.extend_from_slice(&[0x11, BCF_STR_GT, 0x21]);
+            for call in &record.samples {
+                let a0 = match call.gt[0].index() {
+                    Some(idx) => ((idx as u8).saturating_add(1)) << 1,
+                    None => 0,
+                };
+                if call.gt[1].is_none() {
+                    // Haploid genotype in a mixed-ploidy site: pad slot 1 with Int8::EndOfVector (0x81)
+                    out.extend_from_slice(&[a0, 0x81]);
+                } else {
+                    let a1_base = match call.gt[1].index() {
+                        Some(idx) => ((idx as u8).saturating_add(1)) << 1,
+                        None => 0,
+                    };
+                    let a1 = if call.phased { a1_base | 0x01 } else { a1_base };
+                    out.extend_from_slice(&[a0, a1]);
+                }
+            }
         }
 
         // GQ (key = 7, Number=1, Integer)

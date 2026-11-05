@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 pub const REF_FLAG_MISSING_GT: u8 = 1 << 0;
 pub const REF_FLAG_PHASED: u8 = 1 << 1;
 pub const REF_FLAG_SPANNING_DEL: u8 = 1 << 2;
+pub const REF_FLAG_HAPLOID: u8 = 1 << 3;
 
 /// Compact 16-byte representation of a DeepVariant `<*>` reference-confidence block.
 ///
@@ -68,6 +69,11 @@ impl RefBlock {
     }
 
     #[inline]
+    pub const fn is_haploid(&self) -> bool {
+        (self.flags & REF_FLAG_HAPLOID) != 0
+    }
+
+    #[inline]
     pub const fn pl_array(&self) -> [u16; 3] {
         [0, self.pl_01, self.pl_11]
     }
@@ -111,13 +117,17 @@ impl FilterStatus {
     }
 }
 
-/// Encodes a single called allele in a diploid `GT` field.
-/// `u8::MAX` (`0xFF`) represents a missing allele (`.`).
+/// Encodes a single allele slot in a haploid or diploid `GT` field.
+/// - `0` represents `REF`.
+/// - `1..=253` represents a 1-based alternate allele index.
+/// - `u8::MAX - 1` (`0xFE`, [`GenotypeAllele::NONE`]) marks the unused second slot of a haploid genotype.
+/// - `u8::MAX` (`0xFF`, [`GenotypeAllele::MISSING`]) represents a missing allele (`.`).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GenotypeAllele(pub u8);
 
 impl GenotypeAllele {
+    pub const NONE: Self = Self(u8::MAX - 1);
     pub const MISSING: Self = Self(u8::MAX);
     pub const REF: Self = Self(0);
 
@@ -127,13 +137,18 @@ impl GenotypeAllele {
     }
 
     #[inline]
+    pub const fn is_none(self) -> bool {
+        self.0 == Self::NONE.0
+    }
+
+    #[inline]
     pub const fn is_missing(self) -> bool {
-        self.0 == u8::MAX
+        self.0 == Self::MISSING.0
     }
 
     #[inline]
     pub const fn index(self) -> Option<usize> {
-        if self.is_missing() {
+        if self.0 >= Self::NONE.0 {
             None
         } else {
             Some(self.0 as usize)
@@ -186,6 +201,12 @@ impl VariantRecord {
     #[inline]
     pub fn end_pos(&self) -> u32 {
         self.pos + (self.ref_allele.len() as u32).saturating_sub(1)
+    }
+
+    /// Returns true if this record carries a haploid genotype (`gt[1] == GenotypeAllele::NONE`).
+    #[inline]
+    pub const fn is_haploid(&self) -> bool {
+        self.gt[1].is_none()
     }
 
     /// Serializes this `VariantRecord` into a byte buffer.

@@ -1,6 +1,6 @@
 use crate::schema::{
-    AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_MISSING_GT,
-    REF_FLAG_PHASED, REF_FLAG_SPANNING_DEL, RefBlock, VariantRecord,
+    AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
+    REF_FLAG_MISSING_GT, REF_FLAG_PHASED, REF_FLAG_SPANNING_DEL, RefBlock, VariantRecord,
 };
 use anyhow::{Result, bail};
 use smallvec::SmallVec;
@@ -54,10 +54,22 @@ pub fn parse_f32_fast(bytes: &[u8]) -> Option<f32> {
     std::str::from_utf8(bytes).ok()?.parse::<f32>().ok()
 }
 
-/// Parses a diploid `GT` field such as `0/0`, `0/1`, `1|2`, `./.`.
+/// Parses a haploid (`0`, `1`, `.`) or diploid (`0/0`, `0/1`, `1|2`, `./.`) `GT` field.
+/// For haploid genotypes, `gt[1]` is set to [`GenotypeAllele::NONE`].
 /// Returns `([allele0, allele1], phased, is_missing)`.
 #[inline]
 pub fn parse_gt(bytes: &[u8]) -> ([GenotypeAllele; 2], bool, bool) {
+    if bytes.len() == 1 {
+        let b = bytes[0];
+        if b == b'.' {
+            return ([GenotypeAllele::MISSING, GenotypeAllele::NONE], false, true);
+        }
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            return ([GenotypeAllele(d), GenotypeAllele::NONE], false, false);
+        }
+    }
+
     if bytes.len() == 3 {
         let sep = bytes[1];
         let phased = sep == b'|';
@@ -84,7 +96,7 @@ pub fn parse_gt(bytes: &[u8]) -> ([GenotypeAllele; 2], bool, bool) {
             let a0 = parse_u8_clamped(bytes)
                 .map(GenotypeAllele)
                 .unwrap_or(GenotypeAllele::MISSING);
-            return ([a0, a0], false, a0.is_missing());
+            return ([a0, GenotypeAllele::NONE], false, a0.is_missing());
         }
     };
     let left = &bytes[..sep_pos];
@@ -175,12 +187,15 @@ fn parse_ref_block(
     if format_col == b"GT:GQ:MIN_DP:PL" {
         let mut s_iter = sample_col.split(|&b| b == b':');
         if let Some(gt_b) = s_iter.next() {
-            let (_gt, phased, is_missing) = parse_gt(gt_b);
+            let (gt, phased, is_missing) = parse_gt(gt_b);
             if is_missing {
                 flags |= REF_FLAG_MISSING_GT;
             }
             if phased {
                 flags |= REF_FLAG_PHASED;
+            }
+            if gt[1].is_none() {
+                flags |= REF_FLAG_HAPLOID;
             }
         }
         if let Some(gq_b) = s_iter.next() {
@@ -197,22 +212,28 @@ fn parse_ref_block(
             }
             if let Some(p11) = pl_iter.next() {
                 pl_11 = parse_u16_clamped(p11).unwrap_or(0);
+            } else if (flags & REF_FLAG_HAPLOID) != 0 {
+                pl_11 = pl_01;
             }
         }
     } else {
         // Fallback for arbitrary FORMAT tag order
+        let mut saw_p11 = false;
         for (k, v) in format_col
             .split(|&b| b == b':')
             .zip(sample_col.split(|&b| b == b':'))
         {
             match k {
                 b"GT" => {
-                    let (_gt, phased, is_missing) = parse_gt(v);
+                    let (gt, phased, is_missing) = parse_gt(v);
                     if is_missing {
                         flags |= REF_FLAG_MISSING_GT;
                     }
                     if phased {
                         flags |= REF_FLAG_PHASED;
+                    }
+                    if gt[1].is_none() {
+                        flags |= REF_FLAG_HAPLOID;
                     }
                 }
                 b"GQ" => gq = parse_u8_clamped(v).unwrap_or(0),
@@ -225,10 +246,14 @@ fn parse_ref_block(
                     }
                     if let Some(p11) = pl_iter.next() {
                         pl_11 = parse_u16_clamped(p11).unwrap_or(0);
+                        saw_p11 = true;
                     }
                 }
                 _ => {}
             }
+        }
+        if !saw_p11 && (flags & REF_FLAG_HAPLOID) != 0 {
+            pl_11 = pl_01;
         }
     }
 
@@ -433,17 +458,24 @@ impl RegionWindowPacker {
 fn synthesize_spanning_block_from_variant(record: &VariantRecord) -> RefBlock {
     let start = record.pos.saturating_add(1);
     let end = record.end_pos();
-    let is_hom_ref =
-        record.gt[0] == GenotypeAllele::REF && record.gt[1] == GenotypeAllele::REF;
+    let is_haploid = record.is_haploid();
+    let hap_flag = if is_haploid { REF_FLAG_HAPLOID } else { 0 };
+    let is_hom_ref = record.gt[0] == GenotypeAllele::REF
+        && (is_haploid || record.gt[1] == GenotypeAllele::REF);
     if is_hom_ref {
-        // RefCall / 0/0 multi-base record: use `<*>` likelihoods from the record
+        // RefCall / 0/0 (or haploid 0) multi-base record: use `<*>` likelihoods from the record
         let m_s = record.alt_alleles.len();
         let non_ref = m_s + 1;
-        let idx_01 = crate::pl::diploid_pl_index(0, non_ref);
-        let idx_11 = crate::pl::diploid_pl_index(non_ref, non_ref);
-        let pl_01 = record.pl.get(idx_01).copied().unwrap_or(record.gq as u16);
-        let pl_11 = record.pl.get(idx_11).copied().unwrap_or(0);
-        RefBlock::new(start, end, record.dp, pl_01, pl_11, record.gq, 0)
+        if is_haploid && record.pl.len() == record.total_gvcf_alleles() {
+            let pl_non_ref = record.pl.get(non_ref).copied().unwrap_or(record.gq as u16);
+            RefBlock::new(start, end, record.dp, pl_non_ref, pl_non_ref, record.gq, hap_flag)
+        } else {
+            let idx_01 = crate::pl::diploid_pl_index(0, non_ref);
+            let idx_11 = crate::pl::diploid_pl_index(non_ref, non_ref);
+            let pl_01 = record.pl.get(idx_01).copied().unwrap_or(record.gq as u16);
+            let pl_11 = record.pl.get(idx_11).copied().unwrap_or(0);
+            RefBlock::new(start, end, record.dp, pl_01, pl_11, record.gq, hap_flag)
+        }
     } else {
         // Called deletion spanning `[pos + 1 ..= end]`: mark with REF_FLAG_SPANNING_DEL
         RefBlock::new(
@@ -453,7 +485,7 @@ fn synthesize_spanning_block_from_variant(record: &VariantRecord) -> RefBlock {
             0,
             0,
             record.gq,
-            REF_FLAG_SPANNING_DEL | REF_FLAG_MISSING_GT,
+            REF_FLAG_SPANNING_DEL | REF_FLAG_MISSING_GT | hap_flag,
         )
     }
 }
