@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use rayon::prelude::*;
 
-use crate::genotyper::{DefaultDeepVariantAggregator, genotype_window_with_ploidy};
+use crate::genotyper::{
+    DefaultDeepVariantAggregator, FilterConfig, genotype_window_with_config,
+};
 use crate::index::{
     TargetRegions, load_cohort_metadata, plan_macro_regions_with_targets, read_sample_macro_region,
 };
@@ -41,6 +43,8 @@ pub struct MergeConfig {
     pub target_regions: Option<TargetRegions>,
     /// Ploidy, sex chromosome (`chrX`/`chrY`), PAR (`PAR1`/`PAR2`), and haploid contig configuration.
     pub ploidy_config: PloidyConfig,
+    /// Site-level `FILTER` (`PASS` / `<REASON>`) quality control thresholds.
+    pub filter_config: FilterConfig,
     /// Genomic Macro-Region size in base pairs (default: 30,000,000 bp).
     pub macro_region_size: u32,
     /// Genomic Micro-Window size in base pairs (default: 100,000 bp).
@@ -57,6 +61,7 @@ impl Default for MergeConfig {
             index_format: OutputIndexFormat::Tbi,
             target_regions: None,
             ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
             macro_region_size: 30_000_000,
             window_size: 100_000,
             max_memtable_mb: 256,
@@ -159,12 +164,13 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 let win_targets = region.window_target_intervals(win_id);
                 let sample_buffers =
                     store.load_window(region.contig_id, win_id, cohort.samples.len())?;
-                let merged_records = genotype_window_with_ploidy(
+                let merged_records = genotype_window_with_config(
                     &sample_buffers,
                     win_start,
                     win_end,
                     win_targets.as_deref(),
                     Some((&region.contig_name, &sample_names, &resolved_ploidy)),
+                    &config.filter_config,
                     &aggregator,
                 );
                 if merged_records.is_empty() {
@@ -269,6 +275,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             index_format: OutputIndexFormat::Tbi,
             target_regions: None,
             ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
             macro_region_size: 200_000,
             window_size: 100_000,
             max_memtable_mb: 32,
@@ -299,7 +306,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         // Sample 3 had RefBlock => 0/0 with multi-allelic projected PL [0, 65, 650, 65, 650, 650]
         assert!(
             data_lines[0].starts_with(
-                "chr1\t1000\t.\tAC\tGC,A\t72.0\tPASS\tDP=92;AN=6;AC=1,1\tGT:GQ:DP:AD:VAF:PL\t"
+                "chr1\t1000\t.\tAC\tGC,A\t72.0\tPASS\tDP=92;NS=3;AN=6;AC=1,1;AF=0.1667,0.1667\tGT:GQ:DP:AD:VAF:PL\t"
             ),
             "actual line 0: {}",
             data_lines[0]
@@ -314,7 +321,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         // Sample 3 covered by clamped RefBlock (MIN_DP=30, PL=[0,65,650])
         assert_eq!(
             data_lines[1],
-            "chr1\t120000\t.\tG\tT\t90.0\tPASS\tDP=94;AN=6;AC=2\tGT:GQ:DP:AD:VAF:PL\t0/0:45:24:.:.:0,45,450\t1/1:60:40:0,40:1:900,120,0\t0/0:50:30:.:.:0,65,650"
+            "chr1\t120000\t.\tG\tT\t90.0\tPASS\tDP=94;NS=3;AN=6;AC=2;AF=0.3333\tGT:GQ:DP:AD:VAF:PL\t0/0:45:24:.:.:0,45,450\t1/1:60:40:0,40:1:900,120,0\t0/0:50:30:.:.:0,65,650"
         );
 
         // Now test target region filtering (-r / -R): restrict strictly to chr1:115000-125000
@@ -328,6 +335,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             index_format: OutputIndexFormat::Tbi,
             target_regions: Some(target_regions.clone()),
             ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
             macro_region_size: 200_000,
             window_size: 100_000,
             max_memtable_mb: 32,
@@ -351,6 +359,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             index_format: OutputIndexFormat::Tbi,
             target_regions: None,
             ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
             macro_region_size: 200_000,
             window_size: 100_000,
             max_memtable_mb: 32,
@@ -384,10 +393,10 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         let bcf_as_vcf_lines: Vec<&str> = bcf_as_vcf_text.lines().collect();
         assert_eq!(bcf_as_vcf_lines.len(), 2);
         assert!(
-            bcf_as_vcf_lines[0].starts_with("chr1\t1000\t.\tAC\tGC,A\t72\tPASS\tDP=92;AN=6;AC=1,1\tGT:GQ:DP:AD:VAF:PL\t")
+            bcf_as_vcf_lines[0].starts_with("chr1\t1000\t.\tAC\tGC,A\t72\tPASS\tDP=92;NS=3;AN=6;AC=1,1;AF=0.1667,0.1667\tGT:GQ:DP:AD:VAF:PL\t")
         );
         assert!(
-            bcf_as_vcf_lines[1].starts_with("chr1\t120000\t.\tG\tT\t90\tPASS\tDP=94;AN=6;AC=2\tGT:GQ:DP:AD:VAF:PL\t")
+            bcf_as_vcf_lines[1].starts_with("chr1\t120000\t.\tG\tT\t90\tPASS\tDP=94;NS=3;AN=6;AC=2;AF=0.3333\tGT:GQ:DP:AD:VAF:PL\t")
         );
 
         Ok(())
@@ -467,6 +476,7 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0/0:40:60:0,40,400
             index_format: OutputIndexFormat::Tbi,
             target_regions: None,
             ploidy_config: ploidy_config.clone(),
+            filter_config: FilterConfig::default(),
             macro_region_size: 10_000_000,
             window_size: 1_000_000,
             max_memtable_mb: 32,
@@ -481,30 +491,30 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0/0:40:60:0,40,400
         let lines: Vec<&str> = out_text.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(lines.len(), 5);
 
-        // 1. chrX:500000 (PAR1 -> both diploid, AN=4, AC=1)
+        // 1. chrX:500000 (PAR1 -> both diploid, NS=2, AN=4, AC=1, AF=0.25)
         assert_eq!(
             lines[0],
-            "chrX\t500000\t.\tA\tG\t50.0\tPASS\tDP=58;AN=4;AC=1\tGT:GQ:DP:AD:VAF:PL\t0/1:45:28:14,14:0.5:500,0,480\t0/0:50:30:.:.:0,60,600"
+            "chrX\t500000\t.\tA\tG\t50.0\tPASS\tDP=58;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:AD:VAF:PL\t0/1:45:28:14,14:0.5:500,0,480\t0/0:50:30:.:.:0,60,600"
         );
-        // 2. chrX:5000000 (non-PAR -> Male coerced to haploid `1`, Female diploid `0/1`, AN=3, AC=2)
+        // 2. chrX:5000000 (non-PAR -> Male coerced to haploid `1`, Female diploid `0/1`, NS=2, AN=3, AC=2, AF=0.6667)
         assert_eq!(
             lines[1],
-            "chrX\t5000000\t.\tG\tA\t80.0\tPASS\tDP=55;AN=3;AC=2\tGT:GQ:DP:AD:VAF:PL\t1:60:25:0,25:1:800,0\t0/1:42:30:15,15:0.5:450,0,420"
+            "chrX\t5000000\t.\tG\tA\t80.0\tPASS\tDP=55;NS=2;AN=3;AC=2;AF=0.6667\tGT:GQ:DP:AD:VAF:PL\t1:60:25:0,25:1:800,0\t0/1:42:30:15,15:0.5:450,0,420"
         );
-        // 3. chrX:6000000 (non-PAR -> Male native haploid RefBlock `0`, Female diploid `1/1`, AN=3, AC=2)
+        // 3. chrX:6000000 (non-PAR -> Male native haploid RefBlock `0`, Female diploid `1/1`, NS=2, AN=3, AC=2, AF=0.6667)
         assert_eq!(
             lines[2],
-            "chrX\t6000000\t.\tC\tT\t70.0\tPASS\tDP=52;AN=3;AC=2\tGT:GQ:DP:AD:VAF:PL\t0:55:22:.:.:0,55\t1/1:60:30:0,30:1:700,90,0"
+            "chrX\t6000000\t.\tC\tT\t70.0\tPASS\tDP=52;NS=2;AN=3;AC=2;AF=0.6667\tGT:GQ:DP:AD:VAF:PL\t0:55:22:.:.:0,55\t1/1:60:30:0,30:1:700,90,0"
         );
-        // 4. chrY:5000000 (non-PAR -> Male haploid `1`, Female ploidy=0 missing `.`, AN=1, AC=1, DP=20)
+        // 4. chrY:5000000 (non-PAR -> Male haploid `1`, Female ploidy=0 missing `.`, NS=1, AN=1, AC=1, AF=1, DP=20)
         assert_eq!(
             lines[3],
-            "chrY\t5000000\t.\tA\tG\t60.0\tPASS\tDP=20;AN=1;AC=1\tGT:GQ:DP:AD:VAF:PL\t1:50:20:0,20:1:600,0\t.:.:.:.:.:."
+            "chrY\t5000000\t.\tA\tG\t60.0\tPASS\tDP=20;NS=1;AN=1;AC=1;AF=1\tGT:GQ:DP:AD:VAF:PL\t1:50:20:0,20:1:600,0\t.:.:.:.:.:."
         );
-        // 5. chrM:1000 (mitochondrial -> both haploid, AN=2, AC=1)
+        // 5. chrM:1000 (mitochondrial -> both haploid, NS=2, AN=2, AC=1, AF=0.5)
         assert_eq!(
             lines[4],
-            "chrM\t1000\t.\tT\tC\t50.0\tPASS\tDP=140;AN=2;AC=1\tGT:GQ:DP:AD:VAF:PL\t1:45:80:0,80:1:500,0\t0:40:60:.:.:0,400"
+            "chrM\t1000\t.\tT\tC\t50.0\tPASS\tDP=140;NS=2;AN=2;AC=1;AF=0.5\tGT:GQ:DP:AD:VAF:PL\t1:45:80:0,80:1:500,0\t0:40:60:.:.:0,400"
         );
 
         // Now verify BCF2 (.bcf) binary output for the exact same mixed-ploidy cohort!
@@ -514,6 +524,7 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0/0:40:60:0,40,400
             index_format: OutputIndexFormat::Csi,
             target_regions: None,
             ploidy_config,
+            filter_config: FilterConfig::default(),
             macro_region_size: 10_000_000,
             window_size: 1_000_000,
             max_memtable_mb: 32,
@@ -543,8 +554,108 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0/0:40:60:0,40,400
         assert_eq!(bcf_lines.len(), 5);
         assert!(bcf_lines[1].ends_with("\t1:60:25:0,25:1:800,0\t0/1:42:30:15,15:0.5:450,0,420"));
         assert!(bcf_lines[2].ends_with("\t0:55:22:.:.:0,55\t1/1:60:30:0,30:1:700,90,0"));
-        assert!(bcf_lines[3].starts_with("chrY\t5000000\t.\tA\tG\t60\tPASS\tDP=20;AN=1;AC=1\t"));
+        assert!(bcf_lines[3].starts_with("chrY\t5000000\t.\tA\tG\t60\tPASS\tDP=20;NS=1;AN=1;AC=1;AF=1\t"));
         assert!(bcf_lines[4].ends_with("\t1:45:80:0,80:1:500,0\t0:40:60:.:.:0,400"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_cohort_info_and_filter_columns_in_vcf_and_bcf() -> Result<()> {
+        let dir = tempdir()?;
+        let s1_path = dir.path().join("S1.g.vcf.gz");
+        let s2_path = dir.path().join("S2.g.vcf.gz");
+        let vcf_out_path = dir.path().join("filtered_cohort.vcf.gz");
+        let bcf_out_path = dir.path().join("filtered_cohort.bcf");
+
+        // Four sites on chr1:
+        // - pos=1000: PASS site (QUAL=60, DP=55, NS=2, AN=4, AC=1, AF=0.25) -> FILTER=PASS
+        // - pos=2000: LowQual variant call (QUAL=12, DP=10, NS=2, AN=4, AC=1, AF=0.25) -> FILTER=LowQual;LowDP
+        // - pos=3000: PASS variant record with GT=0/0 (AC=0 across cohort) -> FILTER=RefCall
+        // - pos=4000: PASS variant in S1 (QUAL=50, DP=30), S2 missing (NS=1/2 = 0.5 < 0.8) -> FILTER=LowCallRate
+        let s1_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t1000\t.\tA\tG,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0:0.5,0:600,0,580,650,620,990
+chr1\t2000\t.\tC\tT,<*>\t12.0\tLowQual\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:12:5:3,2,0:0.4,0:120,0,100,140,130,300
+chr1\t3000\t.\tG\tA,<*>\t25.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/0:25:20:20,0,0:0,0:0,25,250,30,260,300
+chr1\t4000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:500,0,480,550,520,990
+";
+
+        let s2_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=1500\tGT:GQ:MIN_DP:PL\t0/0:45:25:0,45,450
+chr1\t1501\t.\tN\t<*>\t0\t.\tEND=2500\tGT:GQ:MIN_DP:PL\t0/0:15:5:0,15,150
+chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
+";
+
+        write_indexed_gvcf_from_str(&s1_path, s1_vcf)?;
+        write_indexed_gvcf_from_str(&s2_path, s2_vcf)?;
+
+        let filter_config = FilterConfig {
+            min_qual: 20.0,
+            min_dp: 15,
+            min_call_rate: 0.8,
+        };
+
+        for out_path in [&vcf_out_path, &bcf_out_path] {
+            let cfg = MergeConfig {
+                input_gvcfs: vec![s1_path.clone(), s2_path.clone()],
+                output_vcf: out_path.clone(),
+                index_format: OutputIndexFormat::Tbi,
+                target_regions: None,
+                ploidy_config: PloidyConfig::new(),
+                filter_config,
+                macro_region_size: 10_000,
+                window_size: 10_000,
+                max_memtable_mb: 32,
+            };
+            let stats = run_merge_pipeline(&cfg)?;
+            assert_eq!(stats.total_variant_sites, 4);
+        }
+
+        // 1. Strictly parse the `.vcf.gz` output with `noodles::vcf::io::Reader` to verify zero header/record parse errors
+        let mut vcf_reader =
+            noodles::vcf::io::Reader::new(bgzf::io::Reader::new(File::open(&vcf_out_path)?));
+        let vcf_header = vcf_reader.read_header()?;
+        let mut parsed_vcf_records = Vec::new();
+        for res in vcf_reader.record_bufs(&vcf_header) {
+            let rec = res?;
+            parsed_vcf_records.push(rec);
+        }
+        assert_eq!(parsed_vcf_records.len(), 4);
+
+        // 2. Strictly parse the `.bcf` output with `noodles::bcf::io::Reader` and verify identical filters & INFO
+        let mut bcf_reader = noodles::bcf::io::Reader::new(File::open(&bcf_out_path)?);
+        let bcf_header = bcf_reader.read_header()?;
+        let mut parsed_bcf_records = Vec::new();
+        for res in bcf_reader.records() {
+            let rec = res?;
+            let rec_buf =
+                noodles::vcf::variant::RecordBuf::try_from_variant_record(&bcf_header, &rec)?;
+            parsed_bcf_records.push(rec_buf);
+        }
+        assert_eq!(parsed_bcf_records.len(), parsed_vcf_records.len());
+        for (bcf_rec, vcf_rec) in parsed_bcf_records.iter().zip(parsed_vcf_records.iter()) {
+            assert_eq!(bcf_rec.reference_sequence_name(), vcf_rec.reference_sequence_name());
+            assert_eq!(bcf_rec.variant_start(), vcf_rec.variant_start());
+            assert_eq!(bcf_rec.filters(), vcf_rec.filters());
+            assert_eq!(bcf_rec.info(), vcf_rec.info());
+        }
+
+        // 3. Check raw VCF lines for exact FILTER and INFO strings
+        let mut raw_reader = bgzf::io::Reader::new(File::open(&vcf_out_path)?);
+        let mut raw_text = String::new();
+        raw_reader.read_to_string(&mut raw_text)?;
+        let lines: Vec<&str> = raw_text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].starts_with("chr1\t1000\t.\tA\tG\t60.0\tPASS\tDP=55;NS=2;AN=4;AC=1;AF=0.25\t"));
+        assert!(lines[1].starts_with("chr1\t2000\t.\tC\tT\t12.0\tLowQual;LowDP\tDP=10;NS=2;AN=4;AC=1;AF=0.25\t"));
+        assert!(lines[2].starts_with("chr1\t3000\t.\tG\tA\t25.0\tRefCall\tDP=42;NS=2;AN=4;AC=0;AF=0\t"));
+        assert!(lines[3].starts_with("chr1\t4000\t.\tT\tC\t50.0\tLowCallRate\tDP=30;NS=1;AN=2;AC=1;AF=0.5\t"));
 
         Ok(())
     }

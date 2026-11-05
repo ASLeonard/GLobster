@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use globster::genotyper::FilterConfig;
 use globster::index::TargetRegions;
 use globster::ploidy::{GenomeBuild, PloidyConfig};
 use globster::writer::OutputIndexFormat;
@@ -48,6 +49,18 @@ struct Cli {
     /// Comma-separated list of contigs that are always haploid across all samples (default includes `chrM,MT`).
     #[arg(long = "haploid-contigs", value_name = "CONTIGS")]
     haploid_contigs: Option<String>,
+
+    /// Minimum cohort site QUAL score required for PASS (sites below this are marked LowQual in FILTER).
+    #[arg(long = "min-qual", default_value_t = 0.0, value_name = "FLOAT")]
+    min_qual: f32,
+
+    /// Minimum combined cohort read depth (INFO/DP) required for PASS (sites below this are marked LowDP in FILTER).
+    #[arg(long = "min-dp", default_value_t = 0, value_name = "INT")]
+    min_dp: u32,
+
+    /// Minimum fraction (0.0-1.0) of eligible samples with called genotypes (INFO/NS) required for PASS (marked LowCallRate).
+    #[arg(long = "min-call-rate", default_value_t = 0.0, value_name = "FLOAT")]
+    min_call_rate: f32,
 
     /// Write a CSI (`.csi`) index instead of the default Tabix (`.tbi`) index for `.vcf.gz` output.
     #[arg(long = "csi", conflicts_with = "no_index")]
@@ -126,6 +139,23 @@ fn build_ploidy_config(cli: &Cli) -> Result<PloidyConfig> {
     Ok(cfg)
 }
 
+fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
+    if cli.min_qual < 0.0 || !cli.min_qual.is_finite() {
+        bail!("--min-qual must be a non-negative finite number (got {})", cli.min_qual);
+    }
+    if !(0.0..=1.0).contains(&cli.min_call_rate) || !cli.min_call_rate.is_finite() {
+        bail!(
+            "--min-call-rate must be between 0.0 and 1.0 inclusive (got {})",
+            cli.min_call_rate
+        );
+    }
+    Ok(FilterConfig {
+        min_qual: cli.min_qual,
+        min_dp: cli.min_dp,
+        min_call_rate: cli.min_call_rate,
+    })
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -141,6 +171,7 @@ fn main() -> Result<()> {
     let input_gvcfs = collect_input_paths(&cli)?;
     let target_regions = collect_target_regions(&cli)?;
     let ploidy_config = build_ploidy_config(&cli)?;
+    let filter_config = build_filter_config(&cli)?;
     let index_format = if cli.no_index {
         OutputIndexFormat::None
     } else if cli.csi {
@@ -154,6 +185,7 @@ fn main() -> Result<()> {
         index_format,
         target_regions,
         ploidy_config,
+        filter_config,
         macro_region_size: cli.macro_region_size,
         window_size: cli.window_size,
         max_memtable_mb: cli.memtable_mb,
@@ -259,6 +291,32 @@ mod tests {
         assert_eq!(ploidy.get_sample_sex("HG002"), SampleSex::Male);
         assert!(ploidy.is_haploid_contig("chrM"));
         assert!(ploidy.is_haploid_contig("chrEBV"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_cli_filter_config_parsing() -> Result<()> {
+        let cli = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "--min-qual",
+            "25.5",
+            "--min-dp",
+            "20",
+            "--min-call-rate",
+            "0.9",
+            "-o",
+            "out.vcf.gz",
+        ]);
+        let filter_cfg = build_filter_config(&cli)?;
+        assert_eq!(
+            filter_cfg,
+            FilterConfig {
+                min_qual: 25.5,
+                min_dp: 20,
+                min_call_rate: 0.9,
+            }
+        );
         Ok(())
     }
 }
