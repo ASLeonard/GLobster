@@ -2,6 +2,7 @@ pub mod genotyper;
 pub mod index;
 pub mod parser;
 pub mod pl;
+pub mod ploidy;
 pub mod schema;
 pub mod store;
 pub mod unifier;
@@ -13,10 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use rayon::prelude::*;
 
-use crate::genotyper::{DefaultDeepVariantAggregator, genotype_window_filtered};
+use crate::genotyper::{DefaultDeepVariantAggregator, genotype_window_with_ploidy};
 use crate::index::{
     TargetRegions, load_cohort_metadata, plan_macro_regions_with_targets, read_sample_macro_region,
 };
+use crate::ploidy::PloidyConfig;
 use crate::store::RegionStore;
 use crate::writer::{
     CohortVcfWriter, EncodedWindowChunk, OutputIndexFormat,
@@ -37,6 +39,8 @@ pub struct MergeConfig {
     pub index_format: OutputIndexFormat,
     /// Optional target genomic regions (`-r` / `-R`) to restrict merging.
     pub target_regions: Option<TargetRegions>,
+    /// Ploidy, sex chromosome (`chrX`/`chrY`), PAR (`PAR1`/`PAR2`), and haploid contig configuration.
+    pub ploidy_config: PloidyConfig,
     /// Genomic Macro-Region size in base pairs (default: 30,000,000 bp).
     pub macro_region_size: u32,
     /// Genomic Micro-Window size in base pairs (default: 100,000 bp).
@@ -52,6 +56,7 @@ impl Default for MergeConfig {
             output_vcf: PathBuf::from("merged.vcf.gz"),
             index_format: OutputIndexFormat::Tbi,
             target_regions: None,
+            ploidy_config: PloidyConfig::new(),
             macro_region_size: 30_000_000,
             window_size: 100_000,
             max_memtable_mb: 256,
@@ -104,6 +109,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         effective_index_format,
     )?;
     let output_format = vcf_writer.output_format();
+    let resolved_ploidy = config.ploidy_config.resolve_with_contigs(&cohort.contigs);
     let aggregator = DefaultDeepVariantAggregator;
 
     let mut total_variant_sites = 0usize;
@@ -153,11 +159,12 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 let win_targets = region.window_target_intervals(win_id);
                 let sample_buffers =
                     store.load_window(region.contig_id, win_id, cohort.samples.len())?;
-                let merged_records = genotype_window_filtered(
+                let merged_records = genotype_window_with_ploidy(
                     &sample_buffers,
                     win_start,
                     win_end,
                     win_targets.as_deref(),
+                    Some((&region.contig_name, &sample_names, &resolved_ploidy)),
                     &aggregator,
                 );
                 if merged_records.is_empty() {
@@ -261,6 +268,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             output_vcf: out_path.clone(),
             index_format: OutputIndexFormat::Tbi,
             target_regions: None,
+            ploidy_config: PloidyConfig::new(),
             macro_region_size: 200_000,
             window_size: 100_000,
             max_memtable_mb: 32,
@@ -319,6 +327,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             output_vcf: filtered_out_path.clone(),
             index_format: OutputIndexFormat::Tbi,
             target_regions: Some(target_regions.clone()),
+            ploidy_config: PloidyConfig::new(),
             macro_region_size: 200_000,
             window_size: 100_000,
             max_memtable_mb: 32,
@@ -341,6 +350,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             output_vcf: bcf_out_path.clone(),
             index_format: OutputIndexFormat::Tbi,
             target_regions: None,
+            ploidy_config: PloidyConfig::new(),
             macro_region_size: 200_000,
             window_size: 100_000,
             max_memtable_mb: 32,
@@ -379,6 +389,162 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         assert!(
             bcf_as_vcf_lines[1].starts_with("chr1\t120000\t.\tG\tT\t90\tPASS\tDP=94;AN=6;AC=2\tGT:GQ:DP:AD:VAF:PL\t")
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_haploid_sex_chromosomes_par_and_mitochondrial_merge() -> Result<()> {
+        use crate::ploidy::{GenomeBuild, SampleSex};
+
+        let dir = tempdir()?;
+        let male_path = dir.path().join("MALE_XY.g.vcf.gz");
+        let female_path = dir.path().join("FEMALE_XX.g.vcf.gz");
+        let vcf_out_path = dir.path().join("sex_cohort.vcf.gz");
+        let bcf_out_path = dir.path().join("sex_cohort.bcf");
+
+        // Test scenarios on GRCh38:
+        // 1. chrX:500000 (inside GRCh38 PAR1 10001..=2781479):
+        //    - Male has 0/1 (diploid in PAR1)
+        //    - Female has 0/0 RefBlock (diploid in PAR1)
+        //    => Expected: AN=4, AC=1, Male=0/1 (3 PLs), Female=0/0 (3 PLs)
+        // 2. chrX:5000000 (non-PAR chrX):
+        //    - Male was called in diploid mode as 1/1 (G->A, PL=800,80,0,820,90,990) -> coerced to haploid `1` with 2 PLs (800,0)!
+        //    - Female has 0/1 (G->A, diploid) -> remains `0/1` with 3 PLs!
+        //    => Expected: AN=3, AC=2, Male=`1:...:800,0`, Female=`0/1:...:450,0,420`
+        // 3. chrX:6000000 (non-PAR chrX):
+        //    - Male has native haploid RefBlock (`0`, PL=0,55)
+        //    - Female has 1/1 (C->T)
+        //    => Expected: AN=3, AC=2, Male=`0:55:22:.:.:0,55`, Female=`1/1:60:30:0,30:1:700,90,0`
+        // 4. chrY:5000000 (non-PAR chrY):
+        //    - Male has native haploid variant `1` (A->G, PL=600,0,900 for [A, G, <*>])
+        //    - Female has a spurious RefBlock/variant at chrY:5000000 AND a female-only artifact at chrY:8000000!
+        //    => Expected:
+        //       * chrY:5000000 emitted with AN=1, AC=1, Male=`1:50:20:0,20:1:600,0`, Female=`.:.:.:.:.:.`
+        //       * chrY:8000000 (female-only artifact on chrY) is completely suppressed from cohort site discovery!
+        // 5. chrM:1000 (mitochondrial, always haploid):
+        //    - Male has haploid `1` (T->C, PL=500,0,800)
+        //    - Female has diploid RefBlock `0/0` (PL=0,40,400) -> coerced to haploid `0` with PL `0,400`!
+        //    => Expected: AN=2, AC=1, Male=`1:45:80:0,80:1:500,0`, Female=`0:40:60:.:.:0,400`
+        let male_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chrX,length=10000000>
+##contig=<ID=chrY,length=10000000>
+##contig=<ID=chrM,length=16569>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tMALE_XY
+chrX\t500000\t.\tA\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:28:14,14,0:0.5,0:500,0,480,550,520,990
+chrX\t5000000\t.\tG\tA,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:25:0,25,0:1,0:800,80,0,820,90,990
+chrX\t5000001\t.\tN\t<*>\t0\t.\tEND=7000000\tGT:GQ:MIN_DP:PL\t0:55:22:0,55
+chrY\t5000000\t.\tA\tG,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1:50:20:0,20,0:1,0:600,0,900
+chrY\t5000001\t.\tN\t<*>\t0\t.\tEND=9000000\tGT:GQ:MIN_DP:PL\t0:45:18:0,45
+chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1:45:80:0,80,0:1,0:500,0,800
+";
+
+        let female_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chrX,length=10000000>
+##contig=<ID=chrY,length=10000000>
+##contig=<ID=chrM,length=16569>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tFEMALE_XX
+chrX\t1\t.\tN\t<*>\t0\t.\tEND=1000000\tGT:GQ:MIN_DP:PL\t0/0:50:30:0,60,600
+chrX\t5000000\t.\tG\tA,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:42:30:15,15,0:0.5,0:450,0,420,500,480,990
+chrX\t6000000\t.\tC\tT,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0:700,90,0,750,110,990
+chrY\t1\t.\tN\t<*>\t0\t.\tEND=7999999\tGT:GQ:MIN_DP:PL\t0/0:20:5:0,15,150
+chrY\t8000000\t.\tC\tA,<*>\t35.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:6:3,3,0:0.5,0:350,0,300,400,380,800
+chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0/0:40:60:0,40,400
+";
+
+        write_indexed_gvcf_from_str(&male_path, male_vcf)?;
+        write_indexed_gvcf_from_str(&female_path, female_vcf)?;
+
+        let mut ploidy_config = PloidyConfig::new().with_genome_build(GenomeBuild::Grch38);
+        ploidy_config.set_sample_sex("MALE_XY", SampleSex::Male);
+        ploidy_config.set_sample_sex("FEMALE_XX", SampleSex::Female);
+
+        let vcf_config = MergeConfig {
+            input_gvcfs: vec![male_path.clone(), female_path.clone()],
+            output_vcf: vcf_out_path.clone(),
+            index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
+            ploidy_config: ploidy_config.clone(),
+            macro_region_size: 10_000_000,
+            window_size: 1_000_000,
+            max_memtable_mb: 32,
+        };
+        let vcf_stats = run_merge_pipeline(&vcf_config)?;
+        // 5 cohort sites total (chrY:8000000 female artifact is suppressed!)
+        assert_eq!(vcf_stats.total_variant_sites, 5);
+
+        let mut reader = bgzf::io::Reader::new(File::open(&vcf_out_path)?);
+        let mut out_text = String::new();
+        reader.read_to_string(&mut out_text)?;
+        let lines: Vec<&str> = out_text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(lines.len(), 5);
+
+        // 1. chrX:500000 (PAR1 -> both diploid, AN=4, AC=1)
+        assert_eq!(
+            lines[0],
+            "chrX\t500000\t.\tA\tG\t50.0\tPASS\tDP=58;AN=4;AC=1\tGT:GQ:DP:AD:VAF:PL\t0/1:45:28:14,14:0.5:500,0,480\t0/0:50:30:.:.:0,60,600"
+        );
+        // 2. chrX:5000000 (non-PAR -> Male coerced to haploid `1`, Female diploid `0/1`, AN=3, AC=2)
+        assert_eq!(
+            lines[1],
+            "chrX\t5000000\t.\tG\tA\t80.0\tPASS\tDP=55;AN=3;AC=2\tGT:GQ:DP:AD:VAF:PL\t1:60:25:0,25:1:800,0\t0/1:42:30:15,15:0.5:450,0,420"
+        );
+        // 3. chrX:6000000 (non-PAR -> Male native haploid RefBlock `0`, Female diploid `1/1`, AN=3, AC=2)
+        assert_eq!(
+            lines[2],
+            "chrX\t6000000\t.\tC\tT\t70.0\tPASS\tDP=52;AN=3;AC=2\tGT:GQ:DP:AD:VAF:PL\t0:55:22:.:.:0,55\t1/1:60:30:0,30:1:700,90,0"
+        );
+        // 4. chrY:5000000 (non-PAR -> Male haploid `1`, Female ploidy=0 missing `.`, AN=1, AC=1, DP=20)
+        assert_eq!(
+            lines[3],
+            "chrY\t5000000\t.\tA\tG\t60.0\tPASS\tDP=20;AN=1;AC=1\tGT:GQ:DP:AD:VAF:PL\t1:50:20:0,20:1:600,0\t.:.:.:.:.:."
+        );
+        // 5. chrM:1000 (mitochondrial -> both haploid, AN=2, AC=1)
+        assert_eq!(
+            lines[4],
+            "chrM\t1000\t.\tT\tC\t50.0\tPASS\tDP=140;AN=2;AC=1\tGT:GQ:DP:AD:VAF:PL\t1:45:80:0,80:1:500,0\t0:40:60:.:.:0,400"
+        );
+
+        // Now verify BCF2 (.bcf) binary output for the exact same mixed-ploidy cohort!
+        let bcf_config = MergeConfig {
+            input_gvcfs: vec![male_path, female_path],
+            output_vcf: bcf_out_path.clone(),
+            index_format: OutputIndexFormat::Csi,
+            target_regions: None,
+            ploidy_config,
+            macro_region_size: 10_000_000,
+            window_size: 1_000_000,
+            max_memtable_mb: 32,
+        };
+        let bcf_stats = run_merge_pipeline(&bcf_config)?;
+        assert_eq!(bcf_stats.total_variant_sites, 5);
+
+        let mut bcf_reader = noodles::bcf::io::Reader::new(File::open(&bcf_out_path)?);
+        let bcf_header = bcf_reader.read_header()?;
+        let bcf_records: Vec<_> = bcf_reader
+            .records()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(bcf_records.len(), 5);
+
+        use noodles::vcf::variant::io::Write as _;
+        let mut vcf_reencoded = Vec::new();
+        {
+            let mut vcf_writer = noodles::vcf::io::Writer::new(&mut vcf_reencoded);
+            for bcf_rec in &bcf_records {
+                let rec_buf =
+                    noodles::vcf::variant::RecordBuf::try_from_variant_record(&bcf_header, bcf_rec)?;
+                vcf_writer.write_variant_record(&bcf_header, &rec_buf)?;
+            }
+        }
+        let bcf_as_vcf = String::from_utf8(vcf_reencoded)?;
+        let bcf_lines: Vec<&str> = bcf_as_vcf.lines().collect();
+        assert_eq!(bcf_lines.len(), 5);
+        assert!(bcf_lines[1].ends_with("\t1:60:25:0,25:1:800,0\t0/1:42:30:15,15:0.5:450,0,420"));
+        assert!(bcf_lines[2].ends_with("\t0:55:22:.:.:0,55\t1/1:60:30:0,30:1:700,90,0"));
+        assert!(bcf_lines[3].starts_with("chrY\t5000000\t.\tA\tG\t60\tPASS\tDP=20;AN=1;AC=1\t"));
+        assert!(bcf_lines[4].ends_with("\t1:45:80:0,80:1:500,0\t0:40:60:.:.:0,400"));
 
         Ok(())
     }

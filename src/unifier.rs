@@ -1,5 +1,6 @@
 use crate::index::TargetInterval;
 use crate::pl::normalize_allele;
+use crate::ploidy::{EffectivePloidy, PloidyConfig};
 use crate::schema::{AlleleBytes, FilterStatus, PackedWindowBuffer, VariantRecord};
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
@@ -62,6 +63,19 @@ pub fn unify_window_sites_filtered(
     window_end: u32,
     target_intervals: Option<&[TargetInterval]>,
 ) -> Vec<UnifiedSite> {
+    unify_window_sites_with_ploidy(sample_windows, window_start, window_end, target_intervals, None)
+}
+
+/// Discovers and unifies cohort variant sites within `[window_start, window_end]`, optionally
+/// filtering by `target_intervals` and ignoring samples whose effective ploidy at `(contig, pos)`
+/// is [`EffectivePloidy::Zero`] (e.g. female `XX` samples on `chrY`).
+pub fn unify_window_sites_with_ploidy(
+    sample_windows: &[PackedWindowBuffer],
+    window_start: u32,
+    window_end: u32,
+    target_intervals: Option<&[TargetInterval]>,
+    ploidy_context: Option<(&str, &[String], &PloidyConfig)>,
+) -> Vec<UnifiedSite> {
     if let Some(ivs) = target_intervals {
         if ivs.is_empty() {
             return Vec::new();
@@ -71,10 +85,23 @@ pub fn unify_window_sites_filtered(
     // Map from `pos` -> list of references to qualifying `VariantRecord`s at `pos`
     let mut site_records: BTreeMap<u32, SmallVec<[&VariantRecord; 4]>> = BTreeMap::new();
 
-    for sample_buf in sample_windows {
+    for (s_idx, sample_buf) in sample_windows.iter().enumerate() {
         for var in &sample_buf.variants {
             if var.pos < window_start || var.pos > window_end {
                 continue;
+            }
+            if let Some((contig_name, sample_names, ploidy_cfg)) = ploidy_context {
+                let s_name = sample_names.get(s_idx).map_or("", String::as_str);
+                if ploidy_cfg.effective_ploidy(
+                    contig_name,
+                    var.pos,
+                    var.end_pos(),
+                    s_name,
+                    var.is_haploid(),
+                ) == EffectivePloidy::Zero
+                {
+                    continue;
+                }
             }
             if is_qualifying_variant(var) {
                 site_records.entry(var.pos).or_default().push(var);

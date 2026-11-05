@@ -1,10 +1,11 @@
 use crate::index::TargetInterval;
 use crate::pl::{
-    aggregate_ref_blocks, allele_matches_padded, diploid_pl_count, project_ref_block_pl,
-    project_variant_record_pl,
+    aggregate_ref_blocks, allele_matches_padded, diploid_pl_count, haploid_pl_count,
+    project_ref_block_pl_with_ploidy, project_variant_record_pl_with_ploidy,
 };
+use crate::ploidy::{EffectivePloidy, PloidyConfig};
 use crate::schema::{GenotypeAllele, PackedWindowBuffer, RefBlock, VariantRecord};
-use crate::unifier::{UnifiedSite, unify_window_sites_filtered};
+use crate::unifier::{UnifiedSite, unify_window_sites_with_ploidy};
 use smallvec::SmallVec;
 
 /// Squared-off genotype and FORMAT fields for a single sample at a [`UnifiedSite`].
@@ -24,6 +25,14 @@ pub struct SampleGenotypeCall {
     pub vaf: SmallVec<[f32; 2]>,
     /// Projected Phred-scaled genotype likelihoods (`FORMAT/PL`) of length `(K+1)(K+2)/2`.
     pub pl: SmallVec<[u16; 6]>,
+}
+
+impl SampleGenotypeCall {
+    /// Returns true if this genotype call is haploid (`gt[1] == GenotypeAllele::NONE`).
+    #[inline]
+    pub const fn is_haploid(&self) -> bool {
+        self.gt[1].is_none()
+    }
 }
 
 /// A fully merged, squared-off population VCF record for a single [`UnifiedSite`].
@@ -46,20 +55,73 @@ pub struct MergedSiteRecord {
 /// Isolating this logic makes it straightforward to refine `DP`/`MIN_DP`/`AD` aggregation
 /// policies without touching the storage, indexing, or `PL` projection layers.
 pub trait FormatAggregator: Sync {
-    fn from_variant_record(&self, site: &UnifiedSite, var: &VariantRecord) -> SampleGenotypeCall;
-    fn from_ref_block(&self, site: &UnifiedSite, block: &RefBlock) -> SampleGenotypeCall;
-    fn from_missing(&self, site: &UnifiedSite) -> SampleGenotypeCall;
+    fn from_variant_record(&self, site: &UnifiedSite, var: &VariantRecord) -> SampleGenotypeCall {
+        let ploidy = if var.is_haploid() {
+            EffectivePloidy::Haploid
+        } else {
+            EffectivePloidy::Diploid
+        };
+        self.from_variant_record_with_ploidy(site, var, ploidy)
+    }
+
+    fn from_ref_block(&self, site: &UnifiedSite, block: &RefBlock) -> SampleGenotypeCall {
+        let ploidy = if block.is_haploid() {
+            EffectivePloidy::Haploid
+        } else {
+            EffectivePloidy::Diploid
+        };
+        self.from_ref_block_with_ploidy(site, block, ploidy)
+    }
+
+    fn from_missing(&self, site: &UnifiedSite) -> SampleGenotypeCall {
+        self.from_missing_with_ploidy(site, EffectivePloidy::Diploid)
+    }
+
+    fn from_variant_record_with_ploidy(
+        &self,
+        site: &UnifiedSite,
+        var: &VariantRecord,
+        ploidy: EffectivePloidy,
+    ) -> SampleGenotypeCall;
+
+    fn from_ref_block_with_ploidy(
+        &self,
+        site: &UnifiedSite,
+        block: &RefBlock,
+        ploidy: EffectivePloidy,
+    ) -> SampleGenotypeCall;
+
+    fn from_missing_with_ploidy(
+        &self,
+        site: &UnifiedSite,
+        ploidy: EffectivePloidy,
+    ) -> SampleGenotypeCall;
 }
 
 /// Default DeepVariant `FORMAT` tag aggregator focused on exact `PL` projection
-/// and faithful pass-through of sample-level calls.
+/// and faithful pass-through of sample-level calls across haploid, diploid, and PAR regions.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultDeepVariantAggregator;
 
 impl FormatAggregator for DefaultDeepVariantAggregator {
-    fn from_variant_record(&self, site: &UnifiedSite, var: &VariantRecord) -> SampleGenotypeCall {
+    fn from_variant_record_with_ploidy(
+        &self,
+        site: &UnifiedSite,
+        var: &VariantRecord,
+        ploidy: EffectivePloidy,
+    ) -> SampleGenotypeCall {
+        if ploidy == EffectivePloidy::Zero {
+            return self.from_missing_with_ploidy(site, EffectivePloidy::Zero);
+        }
+
         let mut pl = SmallVec::new();
-        let gt = project_variant_record_pl(var, &site.ref_allele, &site.alt_alleles, &mut pl);
+        let gt = project_variant_record_pl_with_ploidy(
+            var,
+            &site.ref_allele,
+            &site.alt_alleles,
+            ploidy.as_u8(),
+            &mut pl,
+        );
 
         let k_cohort = site.alt_alleles.len();
         let mut ad: SmallVec<[u16; 3]> = SmallVec::new();
@@ -97,7 +159,7 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
 
         SampleGenotypeCall {
             gt,
-            phased: var.phased,
+            phased: var.phased && ploidy == EffectivePloidy::Diploid,
             gq: Some(var.gq),
             dp: Some(var.dp),
             ad,
@@ -106,14 +168,28 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
         }
     }
 
-    fn from_ref_block(&self, site: &UnifiedSite, block: &RefBlock) -> SampleGenotypeCall {
-        let mut pl = SmallVec::new();
-        project_ref_block_pl(block, site.alt_alleles.len(), &mut pl);
+    fn from_ref_block_with_ploidy(
+        &self,
+        site: &UnifiedSite,
+        block: &RefBlock,
+        ploidy: EffectivePloidy,
+    ) -> SampleGenotypeCall {
+        if ploidy == EffectivePloidy::Zero {
+            return self.from_missing_with_ploidy(site, EffectivePloidy::Zero);
+        }
 
+        let mut pl = SmallVec::new();
+        project_ref_block_pl_with_ploidy(block, site.alt_alleles.len(), ploidy.as_u8(), &mut pl);
+
+        let is_haploid = ploidy == EffectivePloidy::Haploid;
         if block.is_missing() {
             SampleGenotypeCall {
-                gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
-                phased: block.is_phased(),
+                gt: if is_haploid {
+                    [GenotypeAllele::MISSING, GenotypeAllele::NONE]
+                } else {
+                    [GenotypeAllele::MISSING, GenotypeAllele::MISSING]
+                },
+                phased: block.is_phased() && !is_haploid,
                 gq: None,
                 dp: Some(block.min_dp),
                 ad: SmallVec::new(),
@@ -122,8 +198,12 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             }
         } else {
             SampleGenotypeCall {
-                gt: [GenotypeAllele::REF, GenotypeAllele::REF],
-                phased: block.is_phased(),
+                gt: if is_haploid {
+                    [GenotypeAllele::REF, GenotypeAllele::NONE]
+                } else {
+                    [GenotypeAllele::REF, GenotypeAllele::REF]
+                },
+                phased: block.is_phased() && !is_haploid,
                 gq: Some(block.gq),
                 dp: Some(block.min_dp),
                 ad: SmallVec::new(),
@@ -133,12 +213,26 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
         }
     }
 
-    fn from_missing(&self, site: &UnifiedSite) -> SampleGenotypeCall {
+    fn from_missing_with_ploidy(
+        &self,
+        site: &UnifiedSite,
+        ploidy: EffectivePloidy,
+    ) -> SampleGenotypeCall {
         let total_alleles = 1 + site.alt_alleles.len();
         let mut pl = SmallVec::new();
-        pl.resize(diploid_pl_count(total_alleles), 0);
+        let gt = match ploidy {
+            EffectivePloidy::Zero => [GenotypeAllele::MISSING, GenotypeAllele::NONE],
+            EffectivePloidy::Haploid => {
+                pl.resize(haploid_pl_count(total_alleles), 0);
+                [GenotypeAllele::MISSING, GenotypeAllele::NONE]
+            }
+            EffectivePloidy::Diploid => {
+                pl.resize(diploid_pl_count(total_alleles), 0);
+                [GenotypeAllele::MISSING, GenotypeAllele::MISSING]
+            }
+        };
         SampleGenotypeCall {
-            gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+            gt,
             phased: false,
             gq: None,
             dp: None,
@@ -169,8 +263,33 @@ pub fn genotype_window_filtered<A: FormatAggregator>(
     target_intervals: Option<&[TargetInterval]>,
     aggregator: &A,
 ) -> Vec<MergedSiteRecord> {
-    let unified_sites =
-        unify_window_sites_filtered(sample_windows, window_start, window_end, target_intervals);
+    genotype_window_with_ploidy(
+        sample_windows,
+        window_start,
+        window_end,
+        target_intervals,
+        None,
+        aggregator,
+    )
+}
+
+/// Performs a two-pointer forward sweep over all samples in a Micro-Window `[window_start, window_end]`,
+/// applying optional target region filtering and sex/PAR/haploid ploidy rules (`ploidy_context`).
+pub fn genotype_window_with_ploidy<A: FormatAggregator>(
+    sample_windows: &[PackedWindowBuffer],
+    window_start: u32,
+    window_end: u32,
+    target_intervals: Option<&[TargetInterval]>,
+    ploidy_context: Option<(&str, &[String], &PloidyConfig)>,
+    aggregator: &A,
+) -> Vec<MergedSiteRecord> {
+    let unified_sites = unify_window_sites_with_ploidy(
+        sample_windows,
+        window_start,
+        window_end,
+        target_intervals,
+        ploidy_context,
+    );
     if unified_sites.is_empty() {
         return Vec::new();
     }
@@ -195,7 +314,7 @@ pub fn genotype_window_filtered<A: FormatAggregator>(
 
     // Sweep each sample forward across the sorted `merged_records` using two pointers
     // (`var_cursor` and `ref_cursor`), keeping Sample s's records in L1 cache.
-    for sample_buf in sample_windows {
+    for (s_idx, sample_buf) in sample_windows.iter().enumerate() {
         let variants = &sample_buf.variants;
         let ref_blocks = &sample_buf.ref_blocks;
         let mut var_cursor = 0usize;
@@ -215,14 +334,40 @@ pub fn genotype_window_filtered<A: FormatAggregator>(
                 ref_cursor += 1;
             }
 
+            let resolve_ploidy = |record_is_haploid: bool| -> EffectivePloidy {
+                match ploidy_context {
+                    Some((contig_name, sample_names, ploidy_cfg)) => {
+                        let s_name = sample_names.get(s_idx).map_or("", String::as_str);
+                        ploidy_cfg.effective_ploidy(
+                            contig_name,
+                            site_pos,
+                            site_end,
+                            s_name,
+                            record_is_haploid,
+                        )
+                    }
+                    None => {
+                        if record_is_haploid {
+                            EffectivePloidy::Haploid
+                        } else {
+                            EffectivePloidy::Diploid
+                        }
+                    }
+                }
+            };
+
             let call = if var_cursor < variants.len() && variants[var_cursor].pos == site_pos {
-                aggregator.from_variant_record(&merged.site, &variants[var_cursor])
+                let var = &variants[var_cursor];
+                let ploidy = resolve_ploidy(var.is_haploid());
+                aggregator.from_variant_record_with_ploidy(&merged.site, var, ploidy)
             } else if let Some(agg_block) =
                 aggregate_ref_blocks(&ref_blocks[ref_cursor..], site_pos, site_end)
             {
-                aggregator.from_ref_block(&merged.site, &agg_block)
+                let ploidy = resolve_ploidy(agg_block.is_haploid());
+                aggregator.from_ref_block_with_ploidy(&merged.site, &agg_block, ploidy)
             } else {
-                aggregator.from_missing(&merged.site)
+                let ploidy = resolve_ploidy(false);
+                aggregator.from_missing_with_ploidy(&merged.site, ploidy)
             };
 
             // Update cohort INFO counters (`AN`, `AC`, `DP`)

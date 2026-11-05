@@ -163,6 +163,11 @@ pub struct TargetInterval {
 
 impl TargetInterval {
     #[inline]
+    pub const fn new(start: u32, end: u32) -> Self {
+        Self { start, end }
+    }
+
+    #[inline]
     pub fn overlaps(&self, start: u32, end: u32) -> bool {
         self.start <= end && self.end >= start
     }

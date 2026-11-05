@@ -5,6 +5,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use globster::index::TargetRegions;
+use globster::ploidy::{GenomeBuild, PloidyConfig};
 use globster::writer::OutputIndexFormat;
 use globster::{MergeConfig, run_merge_pipeline};
 
@@ -31,6 +32,22 @@ struct Cli {
     /// Restrict merge to target genomic regions listed in a BED file (0-based half-open) or region list file.
     #[arg(short = 'R', long = "regions-file", value_name = "FILE")]
     regions_file: Option<PathBuf>,
+
+    /// Sample sex map file (`sample\tsex` with `M`/`F`/`1`/`2`) or 6-column PLINK `.ped`/`.fam` file for `chrX`/`chrY` ploidy.
+    #[arg(short = 'S', long = "sex-map", visible_alias = "ped", value_name = "FILE")]
+    sex_map: Option<PathBuf>,
+
+    /// Reference genome build (`GRCh38`/`hg38` or `GRCh37`/`hg19`) defining built-in `chrX`/`chrY` PAR1 and PAR2 coordinates.
+    #[arg(long = "genome-build", value_name = "BUILD")]
+    genome_build: Option<String>,
+
+    /// Custom BED file (0-based half-open) defining Pseudoautosomal Regions (`PAR1`, `PAR2`) on `chrX`/`chrY`.
+    #[arg(long = "par-bed", value_name = "FILE")]
+    par_bed: Option<PathBuf>,
+
+    /// Comma-separated list of contigs that are always haploid across all samples (default includes `chrM,MT`).
+    #[arg(long = "haploid-contigs", value_name = "CONTIGS")]
+    haploid_contigs: Option<String>,
 
     /// Write a CSI (`.csi`) index instead of the default Tabix (`.tbi`) index for `.vcf.gz` output.
     #[arg(long = "csi", conflicts_with = "no_index")]
@@ -92,6 +109,23 @@ fn collect_target_regions(cli: &Cli) -> Result<Option<TargetRegions>> {
     Ok(Some(targets))
 }
 
+fn build_ploidy_config(cli: &Cli) -> Result<PloidyConfig> {
+    let mut cfg = PloidyConfig::new();
+    if let Some(build_str) = &cli.genome_build {
+        cfg.genome_build = Some(GenomeBuild::from_name(build_str)?);
+    }
+    if let Some(par_path) = &cli.par_bed {
+        cfg.load_par_bed_file(par_path)?;
+    }
+    if let Some(sex_path) = &cli.sex_map {
+        cfg.load_sex_map_file(sex_path)?;
+    }
+    if let Some(contigs) = &cli.haploid_contigs {
+        cfg.add_haploid_contigs_str(contigs);
+    }
+    Ok(cfg)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -106,6 +140,7 @@ fn main() -> Result<()> {
 
     let input_gvcfs = collect_input_paths(&cli)?;
     let target_regions = collect_target_regions(&cli)?;
+    let ploidy_config = build_ploidy_config(&cli)?;
     let index_format = if cli.no_index {
         OutputIndexFormat::None
     } else if cli.csi {
@@ -118,6 +153,7 @@ fn main() -> Result<()> {
         output_vcf: cli.output.clone(),
         index_format,
         target_regions,
+        ploidy_config,
         macro_region_size: cli.macro_region_size,
         window_size: cli.window_size,
         max_memtable_mb: cli.memtable_mb,
@@ -194,6 +230,35 @@ mod tests {
         assert!(targets.contains_contig("chr1"));
         assert!(targets.contains_contig("chr2"));
         assert!(!targets.contains_contig("chr3"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_cli_ploidy_config_parsing() -> Result<()> {
+        use globster::ploidy::SampleSex;
+
+        let dir = tempdir()?;
+        let sex_path = dir.path().join("cohort.sex");
+        fs::write(&sex_path, "HG001\tF\nHG002\tM\n")?;
+
+        let cli = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "--sex-map",
+            sex_path.to_str().unwrap(),
+            "--genome-build",
+            "GRCh38",
+            "--haploid-contigs",
+            "chrEBV",
+            "-o",
+            "out.vcf.gz",
+        ]);
+        let ploidy = build_ploidy_config(&cli)?;
+        assert_eq!(ploidy.genome_build, Some(GenomeBuild::Grch38));
+        assert_eq!(ploidy.get_sample_sex("HG001"), SampleSex::Female);
+        assert_eq!(ploidy.get_sample_sex("HG002"), SampleSex::Male);
+        assert!(ploidy.is_haploid_contig("chrM"));
+        assert!(ploidy.is_haploid_contig("chrEBV"));
         Ok(())
     }
 }
