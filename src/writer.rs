@@ -259,6 +259,9 @@ pub fn format_vcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec
     );
     out.extend_from_slice(b"##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read depth\">\n");
     out.extend_from_slice(
+        b"##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Minimum DP observed within the GVCF block\">\n",
+    );
+    out.extend_from_slice(
         b"##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Read depth for each allele\">\n",
     );
     out.extend_from_slice(
@@ -266,6 +269,12 @@ pub fn format_vcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec
     );
     out.extend_from_slice(
         b"##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred-scaled genotype likelihoods rounded to the closest integer\">\n",
+    );
+    out.extend_from_slice(
+        b"##FORMAT=<ID=FT,Number=1,Type=String,Description=\"Sample genotype filter\">\n",
+    );
+    out.extend_from_slice(
+        b"##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set\">\n",
     );
 
     let mut itoa_buf = itoa::Buffer::new();
@@ -405,18 +414,28 @@ pub fn format_site_record(contig_name: &str, record: &MergedSiteRecord, out: &mu
     out.push(b'\t');
 
     // FORMAT
-    out.extend_from_slice(b"GT:GQ:DP:AD:VAF:PL");
+    let has_ps = record.samples.iter().any(|c| c.ps.is_some());
+    if has_ps {
+        out.extend_from_slice(b"GT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS");
+    } else {
+        out.extend_from_slice(b"GT:GQ:DP:MIN_DP:AD:VAF:PL:FT");
+    }
 
     // Sample columns
     for call in &record.samples {
         out.push(b'\t');
-        format_sample_call(call, out, &mut itoa_buf);
+        format_sample_call(call, has_ps, out, &mut itoa_buf);
     }
     out.push(b'\n');
 }
 
 #[inline]
-fn format_sample_call(call: &SampleGenotypeCall, out: &mut Vec<u8>, itoa_buf: &mut itoa::Buffer) {
+fn format_sample_call(
+    call: &SampleGenotypeCall,
+    has_ps: bool,
+    out: &mut Vec<u8>,
+    itoa_buf: &mut itoa::Buffer,
+) {
     // GT (haploid if gt[1] is NONE, otherwise diploid)
     format_allele(call.gt[0], out, itoa_buf);
     if !call.gt[1].is_none() {
@@ -435,6 +454,13 @@ fn format_sample_call(call: &SampleGenotypeCall, out: &mut Vec<u8>, itoa_buf: &m
     // DP
     match call.dp {
         Some(dp) => out.extend_from_slice(itoa_buf.format(dp).as_bytes()),
+        None => out.push(b'.'),
+    }
+    out.push(b':');
+
+    // MIN_DP
+    match call.min_dp {
+        Some(min_dp) => out.extend_from_slice(itoa_buf.format(min_dp).as_bytes()),
         None => out.push(b'.'),
     }
     out.push(b':');
@@ -477,6 +503,22 @@ fn format_sample_call(call: &SampleGenotypeCall, out: &mut Vec<u8>, itoa_buf: &m
             out.extend_from_slice(itoa_buf.format(val).as_bytes());
         }
     }
+    out.push(b':');
+
+    // FT
+    match call.ft {
+        Some(ft) => out.extend_from_slice(ft.as_bytes()),
+        None => out.push(b'.'),
+    }
+
+    // PS (included when at least one sample at this site carries a phase set)
+    if has_ps {
+        out.push(b':');
+        match call.ps {
+            Some(ps) => out.extend_from_slice(itoa_buf.format(ps).as_bytes()),
+            None => out.push(b'.'),
+        }
+    }
 }
 
 #[inline]
@@ -503,7 +545,7 @@ pub fn format_window_records(contig_name: &str, records: &[MergedSiteRecord]) ->
 /// BCF v2.2 string map dictionary indices matching the deterministic header order in [`format_vcf_header`]:
 /// `0 = PASS`, `1 = RefCall`, `2 = LowQual`, `3 = LowDP`, `4 = LowCallRate`,
 /// `5 = DP`, `6 = NS`, `7 = AN`, `8 = AC`, `9 = AF`,
-/// `10 = GT`, `11 = GQ`, `12 = AD`, `13 = VAF`, `14 = PL`.
+/// `10 = GT`, `11 = GQ`, `12 = MIN_DP`, `13 = AD`, `14 = VAF`, `15 = PL`, `16 = FT`, `17 = PS`.
 const BCF_STR_PASS: u8 = 0;
 const BCF_STR_REF_CALL: u8 = 1;
 const BCF_STR_LOW_QUAL: u8 = 2;
@@ -516,9 +558,12 @@ const BCF_STR_AC: u8 = 8;
 const BCF_STR_AF: u8 = 9;
 const BCF_STR_GT: u8 = 10;
 const BCF_STR_GQ: u8 = 11;
-const BCF_STR_AD: u8 = 12;
-const BCF_STR_VAF: u8 = 13;
-const BCF_STR_PL: u8 = 14;
+const BCF_STR_MIN_DP: u8 = 12;
+const BCF_STR_AD: u8 = 13;
+const BCF_STR_VAF: u8 = 14;
+const BCF_STR_PL: u8 = 15;
+const BCF_STR_FT: u8 = 16;
+const BCF_STR_PS: u8 = 17;
 
 const BCF_FLOAT_MISSING_BITS: u32 = 0x7f80_0001;
 const BCF_FLOAT_EOV_BITS: u32 = 0x7f80_0002;
@@ -647,6 +692,42 @@ fn write_bcf_sample_u16_vectors<F>(
     }
 }
 
+fn write_bcf_sample_opt_u32_scalars<F>(
+    out: &mut Vec<u8>,
+    key: u8,
+    samples: &[SampleGenotypeCall],
+    get_val: F,
+) where
+    F: Fn(&SampleGenotypeCall) -> Option<u32>,
+{
+    out.extend_from_slice(&[0x11, key]);
+    let max_val = samples.iter().filter_map(&get_val).max().unwrap_or(0);
+    if max_val <= 127 {
+        out.push(0x11);
+        for call in samples {
+            out.push(get_val(call).map_or(0x80, |v| v as u8));
+        }
+    } else if max_val <= 32767 {
+        out.push(0x12);
+        let missing_i16 = i16::MIN.to_le_bytes();
+        for call in samples {
+            match get_val(call) {
+                Some(v) => out.extend_from_slice(&(v as i16).to_le_bytes()),
+                None => out.extend_from_slice(&missing_i16),
+            }
+        }
+    } else {
+        out.push(0x13);
+        let missing_i32 = i32::MIN.to_le_bytes();
+        for call in samples {
+            match get_val(call) {
+                Some(v) => out.extend_from_slice(&(v as i32).to_le_bytes()),
+                None => out.extend_from_slice(&missing_i32),
+            }
+        }
+    }
+}
+
 /// Appends a single `MergedSiteRecord` in binary BCF v2.2 format to `out`.
 pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &mut Vec<u8>) {
     let header_pos = out.len();
@@ -678,7 +759,12 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
 
     // 6. n_fmt_sample (u32: upper 8 bits = n_fmt, lower 24 bits = n_sample)
     let n_sample = record.samples.len() as u32;
-    let n_fmt: u32 = if n_sample > 0 { 6 } else { 0 };
+    let has_ps = record.samples.iter().any(|c| c.ps.is_some());
+    let n_fmt: u32 = if n_sample > 0 {
+        8 + u32::from(has_ps)
+    } else {
+        0
+    };
     let n_fmt_sample: u32 = (n_fmt << 24) | (n_sample & 0x00ff_ffff);
     out.extend_from_slice(&n_fmt_sample.to_le_bytes());
 
@@ -739,9 +825,9 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
     let site_end = out.len();
     let l_shared = (site_end - site_start) as u32;
 
-    // 11. Samples (FORMAT series: GT, GQ, DP, AD, VAF, PL)
+    // 11. Samples (FORMAT series: GT, GQ, DP, MIN_DP, AD, VAF, PL, FT[, PS])
     if !record.samples.is_empty() {
-        // GT (key = 6, Type::Int8(max_ploidy))
+        // GT (Type::Int8(max_ploidy))
         let max_ploidy = record
             .samples
             .iter()
@@ -778,58 +864,26 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
             }
         }
 
-        // GQ (key = 7, Number=1, Integer)
-        out.extend_from_slice(&[0x11, BCF_STR_GQ]);
-        let max_gq = record.samples.iter().filter_map(|c| c.gq).max().unwrap_or(0);
-        if max_gq <= 127 {
-            out.push(0x11);
-            for call in &record.samples {
-                out.push(call.gq.unwrap_or(0x80));
-            }
-        } else {
-            out.push(0x12);
-            let missing_i16 = i16::MIN.to_le_bytes();
-            for call in &record.samples {
-                match call.gq {
-                    Some(gq) => out.extend_from_slice(&(gq as i16).to_le_bytes()),
-                    None => out.extend_from_slice(&missing_i16),
-                }
-            }
-        }
+        // GQ (Number=1, Integer)
+        write_bcf_sample_opt_u32_scalars(out, BCF_STR_GQ, &record.samples, |c| {
+            c.gq.map(u32::from)
+        });
 
-        // DP (key = 3, Number=1, Integer)
-        out.extend_from_slice(&[0x11, BCF_STR_DP]);
-        let max_dp = record.samples.iter().filter_map(|c| c.dp).max().unwrap_or(0);
-        if max_dp <= 127 {
-            out.push(0x11);
-            for call in &record.samples {
-                out.push(call.dp.map_or(0x80, |v| v as u8));
-            }
-        } else if max_dp <= 32767 {
-            out.push(0x12);
-            let missing_i16 = i16::MIN.to_le_bytes();
-            for call in &record.samples {
-                match call.dp {
-                    Some(dp) => out.extend_from_slice(&(dp as i16).to_le_bytes()),
-                    None => out.extend_from_slice(&missing_i16),
-                }
-            }
-        } else {
-            out.push(0x13);
-            let missing_i32 = i32::MIN.to_le_bytes();
-            for call in &record.samples {
-                match call.dp {
-                    Some(dp) => out.extend_from_slice(&(dp as i32).to_le_bytes()),
-                    None => out.extend_from_slice(&missing_i32),
-                }
-            }
-        }
+        // DP (Number=1, Integer)
+        write_bcf_sample_opt_u32_scalars(out, BCF_STR_DP, &record.samples, |c| {
+            c.dp.map(u32::from)
+        });
 
-        // AD (key = 8, Number=R, Integer)
+        // MIN_DP (Number=1, Integer)
+        write_bcf_sample_opt_u32_scalars(out, BCF_STR_MIN_DP, &record.samples, |c| {
+            c.min_dp.map(u32::from)
+        });
+
+        // AD (Number=R, Integer)
         out.extend_from_slice(&[0x11, BCF_STR_AD]);
         write_bcf_sample_u16_vectors(out, &record.samples, |c| &c.ad);
 
-        // VAF (key = 9, Number=A, Float)
+        // VAF (Number=A, Float)
         out.extend_from_slice(&[0x11, BCF_STR_VAF]);
         let max_vaf_len = record
             .samples
@@ -858,9 +912,42 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
             }
         }
 
-        // PL (key = 10, Number=G, Integer)
+        // PL (Number=G, Integer)
         out.extend_from_slice(&[0x11, BCF_STR_PL]);
         write_bcf_sample_u16_vectors(out, &record.samples, |c| &c.pl);
+
+        // FT (Number=1, Type=String / raw_ty = 7)
+        out.extend_from_slice(&[0x11, BCF_STR_FT]);
+        let max_ft_len = record
+            .samples
+            .iter()
+            .filter_map(|c| c.ft.map(|ft| ft.as_bytes().len()))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        write_bcf_type_descriptor(out, 7, max_ft_len);
+        for call in &record.samples {
+            match call.ft {
+                Some(ft) => {
+                    let bytes = ft.as_bytes();
+                    out.extend_from_slice(bytes);
+                    for _ in bytes.len()..max_ft_len {
+                        out.push(0x00);
+                    }
+                }
+                None => {
+                    out.push(b'.');
+                    for _ in 1..max_ft_len {
+                        out.push(0x00);
+                    }
+                }
+            }
+        }
+
+        // PS (Number=1, Integer; emitted when at least one sample at this site has a phase set)
+        if has_ps {
+            write_bcf_sample_opt_u32_scalars(out, BCF_STR_PS, &record.samples, |c| c.ps);
+        }
     }
 
     let samples_end = out.len();
@@ -1134,6 +1221,7 @@ impl CohortVcfWriter {
 mod tests {
     use super::*;
     use crate::index::LoadedIndex;
+    use crate::schema::FilterStatus;
     use crate::unifier::UnifiedSite;
     use smallvec::smallvec;
     use std::io::{BufRead, Read};
@@ -1167,23 +1255,29 @@ mod tests {
                     SampleGenotypeCall {
                         gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
                         phased: false,
+                        ft: Some(FilterStatus::Pass),
                         gq: Some(45),
                         dp: Some(30),
+                        min_dp: None,
                         ad: smallvec![15, 15],
                         vaf: smallvec![0.5],
                         pl: smallvec![45, 0, 50],
+                        ps: None,
                     },
                     SampleGenotypeCall {
                         gt: [GenotypeAllele::REF, GenotypeAllele::REF],
                         phased: false,
+                        ft: Some(FilterStatus::Pass),
                         gq: Some(50),
-                        dp: Some(28),
+                        dp: Some(32),
+                        min_dp: Some(28),
                         ad: smallvec![28, 0],
                         vaf: smallvec![],
                         pl: smallvec![0, 60, 600],
+                        ps: None,
                     },
                 ],
-                info_dp: 58,
+                info_dp: 62,
                 filter: SiteFilter::PASS,
                 info_ns: 2,
                 info_an: 4,
@@ -1202,20 +1296,26 @@ mod tests {
                     SampleGenotypeCall {
                         gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
                         phased: false,
+                        ft: None,
                         gq: None,
                         dp: None,
+                        min_dp: None,
                         ad: smallvec![],
                         vaf: smallvec![],
                         pl: smallvec![],
+                        ps: None,
                     },
                     SampleGenotypeCall {
                         gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
                         phased: true,
+                        ft: Some(FilterStatus::LowQual),
                         gq: Some(60),
                         dp: Some(40),
+                        min_dp: None,
                         ad: smallvec![0, 40],
                         vaf: smallvec![1.0],
                         pl: smallvec![800, 120, 0],
+                        ps: Some(50_000),
                     },
                 ],
                 info_dp: 40,
@@ -1246,10 +1346,10 @@ mod tests {
                 "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG001\tHG002\n"
             ));
             assert!(decompressed.contains(
-                "chr1\t100\t.\tA\tG\t50.0\tPASS\tDP=58;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15:0.5:45,0,50\t0/0:50:28:28,0:.:0,60,600\n"
+                "chr1\t100\t.\tA\tG\t50.0\tPASS\tDP=62;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:45:30:.:15,15:0.5:45,0,50:PASS\t0/0:50:32:28:28,0:.:0,60,600:PASS\n"
             ));
             assert!(decompressed.contains(
-                "chr1\t50000\t.\tC\tT\t80.0\tLowQual;LowCallRate\tDP=40;NS=1;AN=2;AC=2;AF=1\tGT:GQ:DP:AD:VAF:PL\t./.:.:.:.:.:.\t1|1:60:40:0,40:1:800,120,0\n"
+                "chr1\t50000\t.\tC\tT\t80.0\tLowQual;LowCallRate\tDP=40;NS=1;AN=2;AC=2;AF=1\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t./.:.:.:.:.:.:.:.:.\t1|1:60:40:.:0,40:1:800,120,0:LowQual:50000\n"
             ));
 
             // 2. Load the generated .tbi/.csi index via LoadedIndex and seek directly to window 2 (pos 50,000)
@@ -1302,23 +1402,29 @@ mod tests {
                 SampleGenotypeCall {
                     gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
                     phased: false,
+                    ft: Some(FilterStatus::Pass),
                     gq: Some(45),
                     dp: Some(30),
+                    min_dp: None,
                     ad: smallvec![15, 15],
                     vaf: smallvec![0.5],
                     pl: smallvec![45, 0, 50],
+                    ps: None,
                 },
                 SampleGenotypeCall {
                     gt: [GenotypeAllele::REF, GenotypeAllele::REF],
                     phased: false,
+                    ft: Some(FilterStatus::Pass),
                     gq: Some(50),
-                    dp: Some(28),
+                    dp: Some(32),
+                    min_dp: Some(28),
                     ad: smallvec![28, 0],
                     vaf: smallvec![],
                     pl: smallvec![0, 60, 600],
+                    ps: None,
                 },
             ],
-            info_dp: 58,
+            info_dp: 62,
             filter: SiteFilter::PASS,
             info_ns: 2,
             info_an: 4,
@@ -1337,20 +1443,26 @@ mod tests {
                 SampleGenotypeCall {
                     gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
                     phased: false,
+                    ft: None,
                     gq: None,
                     dp: None,
+                    min_dp: None,
                     ad: smallvec![],
                     vaf: smallvec![],
                     pl: smallvec![],
+                    ps: None,
                 },
                 SampleGenotypeCall {
                     gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
                     phased: true,
+                    ft: Some(FilterStatus::LowQual),
                     gq: Some(60),
                     dp: Some(40),
+                    min_dp: None,
                     ad: smallvec![0, 40],
                     vaf: smallvec![1.0],
                     pl: smallvec![800, 120, 0],
+                    ps: Some(50_000),
                 },
             ],
             info_dp: 40,

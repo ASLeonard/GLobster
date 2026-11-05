@@ -7,10 +7,11 @@ pub const REF_FLAG_MISSING_GT: u8 = 1 << 0;
 pub const REF_FLAG_PHASED: u8 = 1 << 1;
 pub const REF_FLAG_SPANNING_DEL: u8 = 1 << 2;
 pub const REF_FLAG_HAPLOID: u8 = 1 << 3;
+pub const REF_FLAG_HAS_PS: u8 = 1 << 4;
 
-/// Compact 16-byte representation of a DeepVariant `<*>` reference-confidence block.
+/// Compact 24-byte representation of a DeepVariant `<*>` reference-confidence block.
 ///
-/// Layout is strictly 16 bytes with zero padding (`#[repr(C)]`, `Pod`, `Zeroable`),
+/// Layout is strictly 24 bytes with zero padding (`#[repr(C)]`, `Pod`, `Zeroable`),
 /// allowing zero-copy casting of `&[RefBlock]` slices to/from `&[u8]`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
@@ -19,7 +20,11 @@ pub struct RefBlock {
     pub start: u32,
     /// 1-based inclusive end coordinate on the contig (`INFO/END`).
     pub end: u32,
-    /// Minimum read depth across the block (`FORMAT/MIN_DP` or `DP`).
+    /// Phase set identifier (`FORMAT/PS`) when [`REF_FLAG_HAS_PS`] is set in `flags`.
+    pub ps: u32,
+    /// Read depth across the block (`FORMAT/DP`, falling back to `MIN_DP` if `DP` is omitted).
+    pub dp: u16,
+    /// Minimum read depth across the block (`FORMAT/MIN_DP`, falling back to `DP` if `MIN_DP` is omitted).
     pub min_dp: u16,
     /// Phred-scaled likelihood for `0/<*>` (`PL[1]`).
     pub pl_01: u16,
@@ -29,6 +34,10 @@ pub struct RefBlock {
     pub gq: u8,
     /// Bitflags (`REF_FLAG_*`).
     pub flags: u8,
+    /// Per-record filter status ([`FilterStatus`] as `u8`; `0` = `Pass`).
+    pub filter: u8,
+    /// Reserved byte to maintain 24-byte `#[repr(C)]` alignment with zero implicit padding.
+    pub reserved: u8,
 }
 
 impl RefBlock {
@@ -45,11 +54,48 @@ impl RefBlock {
         Self {
             start,
             end,
+            ps: 0,
+            dp: min_dp,
             min_dp,
             pl_01,
             pl_11,
             gq,
             flags,
+            filter: FilterStatus::Pass as u8,
+            reserved: 0,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new_full(
+        start: u32,
+        end: u32,
+        dp: u16,
+        min_dp: u16,
+        pl_01: u16,
+        pl_11: u16,
+        gq: u8,
+        flags: u8,
+        filter: FilterStatus,
+        ps: Option<u32>,
+    ) -> Self {
+        let (ps_val, full_flags) = match ps {
+            Some(v) => (v, flags | REF_FLAG_HAS_PS),
+            None => (0, flags & !REF_FLAG_HAS_PS),
+        };
+        Self {
+            start,
+            end,
+            ps: ps_val,
+            dp,
+            min_dp,
+            pl_01,
+            pl_11,
+            gq,
+            flags: full_flags,
+            filter: filter as u8,
+            reserved: 0,
         }
     }
 
@@ -71,6 +117,20 @@ impl RefBlock {
     #[inline]
     pub const fn is_haploid(&self) -> bool {
         (self.flags & REF_FLAG_HAPLOID) != 0
+    }
+
+    #[inline]
+    pub const fn filter_status(&self) -> FilterStatus {
+        FilterStatus::from_u8(self.filter)
+    }
+
+    #[inline]
+    pub const fn phase_set(&self) -> Option<u32> {
+        if (self.flags & REF_FLAG_HAS_PS) != 0 {
+            Some(self.ps)
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -107,12 +167,21 @@ pub enum FilterStatus {
 
 impl FilterStatus {
     #[inline]
-    pub fn from_u8(v: u8) -> Self {
+    pub const fn from_u8(v: u8) -> Self {
         match v {
             0 => Self::Pass,
             1 => Self::RefCall,
             2 => Self::LowQual,
             _ => Self::Other,
+        }
+    }
+
+    #[inline]
+    pub const fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Pass => b"PASS",
+            Self::RefCall => b"RefCall",
+            Self::LowQual | Self::Other => b"LowQual",
         }
     }
 }
@@ -158,6 +227,10 @@ impl GenotypeAllele {
 
 pub type AlleleBytes = SmallVec<[u8; 8]>;
 
+const VAR_FLAG_PHASED: u8 = 1 << 0;
+const VAR_FLAG_HAS_MIN_DP: u8 = 1 << 1;
+const VAR_FLAG_HAS_PS: u8 = 1 << 2;
+
 /// Compact representation of a DeepVariant variant site record.
 ///
 /// Inline `SmallVec` capacities are sized for the common biallelic case
@@ -182,12 +255,16 @@ pub struct VariantRecord {
     pub gq: u8,
     /// Total read depth at site (`FORMAT/DP`).
     pub dp: u16,
+    /// Minimum read depth at site (`FORMAT/MIN_DP`), if present.
+    pub min_dp: Option<u16>,
     /// Allelic depths (`FORMAT/AD`).
     pub ad: SmallVec<[u16; 3]>,
     /// Variant allele frequencies (`FORMAT/VAF`).
     pub vaf: SmallVec<[f32; 2]>,
     /// Phred-scaled genotype likelihoods (`FORMAT/PL`), including the trailing `<*>` allele.
     pub pl: SmallVec<[u16; 6]>,
+    /// Phase set identifier (`FORMAT/PS`), if present.
+    pub ps: Option<u32>,
 }
 
 impl VariantRecord {
@@ -216,9 +293,22 @@ impl VariantRecord {
         buf.push(self.filter as u8);
         buf.push(self.gt[0].0);
         buf.push(self.gt[1].0);
-        buf.push(u8::from(self.phased));
+        let mut flags = u8::from(self.phased) * VAR_FLAG_PHASED;
+        if self.min_dp.is_some() {
+            flags |= VAR_FLAG_HAS_MIN_DP;
+        }
+        if self.ps.is_some() {
+            flags |= VAR_FLAG_HAS_PS;
+        }
+        buf.push(flags);
         buf.push(self.gq);
         buf.extend_from_slice(&self.dp.to_le_bytes());
+        if let Some(min_dp) = self.min_dp {
+            buf.extend_from_slice(&min_dp.to_le_bytes());
+        }
+        if let Some(ps) = self.ps {
+            buf.extend_from_slice(&ps.to_le_bytes());
+        }
 
         // REF allele
         let ref_len = u16::try_from(self.ref_allele.len()).expect("REF allele > 65535 bp");
@@ -296,9 +386,20 @@ impl VariantRecord {
         let filter = FilterStatus::from_u8(read_u8(cursor)?);
         let gt0 = GenotypeAllele(read_u8(cursor)?);
         let gt1 = GenotypeAllele(read_u8(cursor)?);
-        let phased = read_u8(cursor)? != 0;
+        let flags = read_u8(cursor)?;
+        let phased = (flags & VAR_FLAG_PHASED) != 0;
         let gq = read_u8(cursor)?;
         let dp = read_u16(cursor)?;
+        let min_dp = if (flags & VAR_FLAG_HAS_MIN_DP) != 0 {
+            Some(read_u16(cursor)?)
+        } else {
+            None
+        };
+        let ps = if (flags & VAR_FLAG_HAS_PS) != 0 {
+            Some(read_u32(cursor)?)
+        } else {
+            None
+        };
 
         let ref_len = read_u16(cursor)? as usize;
         if *cursor + ref_len > bytes.len() {
@@ -346,9 +447,11 @@ impl VariantRecord {
             phased,
             gq,
             dp,
+            min_dp,
             ad,
             vaf,
             pl,
+            ps,
         })
     }
 }
@@ -381,7 +484,7 @@ impl PackedWindowBuffer {
     /// Format:
     /// - `ref_block_count: u32` (little-endian)
     /// - `variant_count: u32` (little-endian)
-    /// - `ref_blocks`: `ref_block_count * 16` raw bytes (`bytemuck::cast_slice`)
+    /// - `ref_blocks`: `ref_block_count * 24` raw bytes (`bytemuck::cast_slice`)
     /// - `variants`: concatenated encoded `VariantRecord`s
     pub fn encode(&self) -> Vec<u8> {
         let ref_bytes: &[u8] = bytemuck::cast_slice(&self.ref_blocks);
@@ -438,9 +541,11 @@ mod tests {
 
     #[test]
     fn test_ref_block_size_and_clamp() {
-        assert_eq!(std::mem::size_of::<RefBlock>(), 16);
+        assert_eq!(std::mem::size_of::<RefBlock>(), 24);
         let block = RefBlock::new(95_000, 105_000, 32, 60, 900, 50, 0);
         assert!(!block.is_missing());
+        assert_eq!(block.dp, 32);
+        assert_eq!(block.min_dp, 32);
         assert_eq!(block.pl_array(), [0, 60, 900]);
 
         let clamped_w0 = block.clamp(1, 100_000).unwrap();
@@ -457,8 +562,18 @@ mod tests {
     #[test]
     fn test_packed_window_buffer_roundtrip() {
         let mut buf = PackedWindowBuffer::new();
-        buf.ref_blocks
-            .push(RefBlock::new(100, 250, 28, 45, 450, 45, 0));
+        buf.ref_blocks.push(RefBlock::new_full(
+            100,
+            250,
+            34,
+            28,
+            45,
+            450,
+            45,
+            REF_FLAG_PHASED,
+            FilterStatus::Pass,
+            Some(100),
+        ));
         buf.ref_blocks.push(RefBlock::new(
             252,
             500,
@@ -476,12 +591,14 @@ mod tests {
             ref_allele: AlleleBytes::from_slice(b"A"),
             alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
+            phased: true,
             gq: 42,
             dp: 31,
+            min_dp: Some(29),
             ad: smallvec![15, 16],
             vaf: smallvec![0.516129],
             pl: smallvec![420, 0, 390, 460, 430, 990],
+            ps: Some(100),
         });
 
         let encoded = buf.encode();

@@ -1,6 +1,6 @@
 use crate::schema::{
-    AlleleBytes, GenotypeAllele, REF_FLAG_HAPLOID, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock,
-    VariantRecord,
+    AlleleBytes, FilterStatus, GenotypeAllele, REF_FLAG_HAPLOID, REF_FLAG_MISSING_GT,
+    REF_FLAG_PHASED, RefBlock, VariantRecord,
 };
 use smallvec::SmallVec;
 
@@ -71,8 +71,8 @@ pub fn normalize_allele(
 ///
 /// - If `blocks` do not contiguously cover `[span_start, span_end]`, or any overlapping block
 ///   has a missing genotype (`./.`), returns a missing `RefBlock` (`REF_FLAG_MISSING_GT`).
-/// - Otherwise, takes the minimum `min_dp`, `gq`, `pl_01`, and `pl_11` across all blocks
-///   overlapping the span.
+/// - Otherwise, takes the minimum `dp`, `min_dp`, `gq`, `pl_01`, and `pl_11` across all blocks
+///   overlapping the span, preserving consistent phase sets (`PS`) and filter status (`FT`).
 pub fn aggregate_ref_blocks(
     blocks: &[RefBlock],
     span_start: u32,
@@ -83,6 +83,7 @@ pub fn aggregate_ref_blocks(
     }
 
     let mut expected_pos = span_start;
+    let mut agg_dp = u16::MAX;
     let mut min_dp = u16::MAX;
     let mut min_gq = u8::MAX;
     let mut min_pl_01 = u16::MAX;
@@ -91,6 +92,9 @@ pub fn aggregate_ref_blocks(
     let mut any_overlap = false;
     let mut any_haploid = false;
     let mut all_phased = true;
+    let mut agg_filter = FilterStatus::Pass;
+    let mut agg_ps: Option<u32> = None;
+    let mut ps_initialized = false;
 
     for b in blocks {
         if b.end < span_start {
@@ -115,6 +119,22 @@ pub fn aggregate_ref_blocks(
             all_phased = false;
         }
 
+        match b.filter_status() {
+            FilterStatus::LowQual | FilterStatus::Other => agg_filter = FilterStatus::LowQual,
+            FilterStatus::RefCall if agg_filter == FilterStatus::Pass => {
+                agg_filter = FilterStatus::RefCall;
+            }
+            _ => {}
+        }
+
+        if !ps_initialized {
+            agg_ps = b.phase_set();
+            ps_initialized = true;
+        } else if agg_ps != b.phase_set() {
+            agg_ps = None;
+        }
+
+        agg_dp = agg_dp.min(b.dp);
         min_dp = min_dp.min(b.min_dp);
         min_gq = min_gq.min(b.gq);
         min_pl_01 = min_pl_01.min(b.pl_01);
@@ -140,24 +160,30 @@ pub fn aggregate_ref_blocks(
     }
 
     if any_missing {
-        Some(RefBlock::new(
+        Some(RefBlock::new_full(
             span_start,
             span_end,
+            if agg_dp == u16::MAX { 0 } else { agg_dp },
             if min_dp == u16::MAX { 0 } else { min_dp },
             0,
             0,
             0,
             flags | REF_FLAG_MISSING_GT,
+            agg_filter,
+            None,
         ))
     } else {
-        Some(RefBlock::new(
+        Some(RefBlock::new_full(
             span_start,
             span_end,
+            agg_dp,
             min_dp,
             min_pl_01,
             min_pl_11,
             min_gq,
             flags,
+            agg_filter,
+            if !any_haploid { agg_ps } else { None },
         ))
     }
 }
@@ -444,9 +470,11 @@ mod tests {
             phased: false,
             gq: 30,
             dp: 25,
+            min_dp: None,
             ad: smallvec![12, 13],
             vaf: smallvec![0.52],
             pl: smallvec![300, 0, 350, 320, 340, 900],
+            ps: None,
         };
 
         // Cohort at pos=100 also has a deletion from Sample B: REF="ACGT", ALT1="GCGT" (Sample A's SNP padded), ALT2="A" (Sample B's deletion)

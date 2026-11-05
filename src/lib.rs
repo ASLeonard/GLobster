@@ -303,25 +303,25 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         // Site 1: chr1:1000 unified REF="AC", ALTs=["GC", "A"] (encounter order: Sample 1's right-padded SNP "GC", then Sample 2's deletion "A")
         // Sample 1 had A->G (allele 1 "GC") => 0/1
         // Sample 2 had AC->A (allele 2 "A") => 0/2
-        // Sample 3 had RefBlock => 0/0 with multi-allelic projected PL [0, 65, 650, 65, 650, 650]
+        // Sample 3 had RefBlock (DP=34, MIN_DP=30) => 0/0 with multi-allelic projected PL [0, 65, 650, 65, 650, 650]
         assert!(
             data_lines[0].starts_with(
-                "chr1\t1000\t.\tAC\tGC,A\t72.0\tPASS\tDP=92;NS=3;AN=6;AC=1,1;AF=0.1667,0.1667\tGT:GQ:DP:AD:VAF:PL\t"
+                "chr1\t1000\t.\tAC\tGC,A\t72.0\tPASS\tDP=96;NS=3;AN=6;AC=1,1;AF=0.1667,0.1667\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t"
             ),
             "actual line 0: {}",
             data_lines[0]
         );
-        assert!(data_lines[0].contains("\t0/1:48:32:16,16,0:0.5,0:550,0,520,600,580,990\t"));
-        assert!(data_lines[0].contains("\t0/2:50:30:15,0,15:0,0.5:720,750,990,0,710,680\t"));
-        assert!(data_lines[0].ends_with("\t0/0:50:30:.:.:0,65,650,65,650,650"));
+        assert!(data_lines[0].contains("\t0/1:48:32:.:16,16,0:0.5,0:550,0,520,600,580,990:PASS\t"));
+        assert!(data_lines[0].contains("\t0/2:50:30:.:15,0,15:0,0.5:720,750,990,0,710,680:PASS\t"));
+        assert!(data_lines[0].ends_with("\t0/0:50:34:30:.:.:0,65,650,65,650,650:PASS"));
 
         // Site 2: chr1:120000 in micro-window 1 (100001..=200000)
-        // Sample 1 covered by clamped RefBlock (MIN_DP=24, PL=[0,45,450])
-        // Sample 2 1/1 T
-        // Sample 3 covered by clamped RefBlock (MIN_DP=30, PL=[0,65,650])
+        // Sample 1 covered by clamped RefBlock (DP=28, MIN_DP=24, PL=[0,45,450])
+        // Sample 2 1/1 T (DP=40)
+        // Sample 3 covered by clamped RefBlock (DP=34, MIN_DP=30, PL=[0,65,650])
         assert_eq!(
             data_lines[1],
-            "chr1\t120000\t.\tG\tT\t90.0\tPASS\tDP=94;NS=3;AN=6;AC=2;AF=0.3333\tGT:GQ:DP:AD:VAF:PL\t0/0:45:24:.:.:0,45,450\t1/1:60:40:0,40:1:900,120,0\t0/0:50:30:.:.:0,65,650"
+            "chr1\t120000\t.\tG\tT\t90.0\tPASS\tDP=102;NS=3;AN=6;AC=2;AF=0.3333\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/0:45:28:24:.:.:0,45,450:PASS\t1/1:60:40:.:0,40:1:900,120,0:PASS\t0/0:50:34:30:.:.:0,65,650:PASS"
         );
 
         // Now test target region filtering (-r / -R): restrict strictly to chr1:115000-125000
@@ -393,10 +393,10 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         let bcf_as_vcf_lines: Vec<&str> = bcf_as_vcf_text.lines().collect();
         assert_eq!(bcf_as_vcf_lines.len(), 2);
         assert!(
-            bcf_as_vcf_lines[0].starts_with("chr1\t1000\t.\tAC\tGC,A\t72\tPASS\tDP=92;NS=3;AN=6;AC=1,1;AF=0.1667,0.1667\tGT:GQ:DP:AD:VAF:PL\t")
+            bcf_as_vcf_lines[0].starts_with("chr1\t1000\t.\tAC\tGC,A\t72\tPASS\tDP=96;NS=3;AN=6;AC=1,1;AF=0.1667,0.1667\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t")
         );
         assert!(
-            bcf_as_vcf_lines[1].starts_with("chr1\t120000\t.\tG\tT\t90\tPASS\tDP=94;NS=3;AN=6;AC=2;AF=0.3333\tGT:GQ:DP:AD:VAF:PL\t")
+            bcf_as_vcf_lines[1].starts_with("chr1\t120000\t.\tG\tT\t90\tPASS\tDP=102;NS=3;AN=6;AC=2;AF=0.3333\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t")
         );
 
         Ok(())
@@ -494,27 +494,27 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0/0:40:60:0,40,400
         // 1. chrX:500000 (PAR1 -> both diploid, NS=2, AN=4, AC=1, AF=0.25)
         assert_eq!(
             lines[0],
-            "chrX\t500000\t.\tA\tG\t50.0\tPASS\tDP=58;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:AD:VAF:PL\t0/1:45:28:14,14:0.5:500,0,480\t0/0:50:30:.:.:0,60,600"
+            "chrX\t500000\t.\tA\tG\t50.0\tPASS\tDP=58;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:45:28:.:14,14:0.5:500,0,480:PASS\t0/0:50:30:30:.:.:0,60,600:PASS"
         );
         // 2. chrX:5000000 (non-PAR -> Male coerced to haploid `1`, Female diploid `0/1`, NS=2, AN=3, AC=2, AF=0.6667)
         assert_eq!(
             lines[1],
-            "chrX\t5000000\t.\tG\tA\t80.0\tPASS\tDP=55;NS=2;AN=3;AC=2;AF=0.6667\tGT:GQ:DP:AD:VAF:PL\t1:60:25:0,25:1:800,0\t0/1:42:30:15,15:0.5:450,0,420"
+            "chrX\t5000000\t.\tG\tA\t80.0\tPASS\tDP=55;NS=2;AN=3;AC=2;AF=0.6667\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1:60:25:.:0,25:1:800,0:PASS\t0/1:42:30:.:15,15:0.5:450,0,420:PASS"
         );
         // 3. chrX:6000000 (non-PAR -> Male native haploid RefBlock `0`, Female diploid `1/1`, NS=2, AN=3, AC=2, AF=0.6667)
         assert_eq!(
             lines[2],
-            "chrX\t6000000\t.\tC\tT\t70.0\tPASS\tDP=52;NS=2;AN=3;AC=2;AF=0.6667\tGT:GQ:DP:AD:VAF:PL\t0:55:22:.:.:0,55\t1/1:60:30:0,30:1:700,90,0"
+            "chrX\t6000000\t.\tC\tT\t70.0\tPASS\tDP=52;NS=2;AN=3;AC=2;AF=0.6667\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0:55:22:22:.:.:0,55:PASS\t1/1:60:30:.:0,30:1:700,90,0:PASS"
         );
         // 4. chrY:5000000 (non-PAR -> Male haploid `1`, Female ploidy=0 missing `.`, NS=1, AN=1, AC=1, AF=1, DP=20)
         assert_eq!(
             lines[3],
-            "chrY\t5000000\t.\tA\tG\t60.0\tPASS\tDP=20;NS=1;AN=1;AC=1;AF=1\tGT:GQ:DP:AD:VAF:PL\t1:50:20:0,20:1:600,0\t.:.:.:.:.:."
+            "chrY\t5000000\t.\tA\tG\t60.0\tPASS\tDP=20;NS=1;AN=1;AC=1;AF=1\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1:50:20:.:0,20:1:600,0:PASS\t.:.:.:.:.:.:.:."
         );
         // 5. chrM:1000 (mitochondrial -> both haploid, NS=2, AN=2, AC=1, AF=0.5)
         assert_eq!(
             lines[4],
-            "chrM\t1000\t.\tT\tC\t50.0\tPASS\tDP=140;NS=2;AN=2;AC=1;AF=0.5\tGT:GQ:DP:AD:VAF:PL\t1:45:80:0,80:1:500,0\t0:40:60:.:.:0,400"
+            "chrM\t1000\t.\tT\tC\t50.0\tPASS\tDP=140;NS=2;AN=2;AC=1;AF=0.5\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1:45:80:.:0,80:1:500,0:PASS\t0:40:60:60:.:.:0,400:PASS"
         );
 
         // Now verify BCF2 (.bcf) binary output for the exact same mixed-ploidy cohort!
@@ -552,10 +552,10 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0/0:40:60:0,40,400
         let bcf_as_vcf = String::from_utf8(vcf_reencoded)?;
         let bcf_lines: Vec<&str> = bcf_as_vcf.lines().collect();
         assert_eq!(bcf_lines.len(), 5);
-        assert!(bcf_lines[1].ends_with("\t1:60:25:0,25:1:800,0\t0/1:42:30:15,15:0.5:450,0,420"));
-        assert!(bcf_lines[2].ends_with("\t0:55:22:.:.:0,55\t1/1:60:30:0,30:1:700,90,0"));
+        assert!(bcf_lines[1].ends_with("\t1:60:25:.:0,25:1:800,0:PASS\t0/1:42:30:.:15,15:0.5:450,0,420:PASS"));
+        assert!(bcf_lines[2].ends_with("\t0:55:22:22:.:.:0,55:PASS\t1/1:60:30:.:0,30:1:700,90,0:PASS"));
         assert!(bcf_lines[3].starts_with("chrY\t5000000\t.\tA\tG\t60\tPASS\tDP=20;NS=1;AN=1;AC=1;AF=1\t"));
-        assert!(bcf_lines[4].ends_with("\t1:45:80:0,80:1:500,0\t0:40:60:.:.:0,400"));
+        assert!(bcf_lines[4].ends_with("\t1:45:80:.:0,80:1:500,0:PASS\t0:40:60:60:.:.:0,400:PASS"));
 
         Ok(())
     }
@@ -569,15 +569,15 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0/0:40:60:0,40,400
         let bcf_out_path = dir.path().join("filtered_cohort.bcf");
 
         // Four sites on chr1:
-        // - pos=1000: PASS site (QUAL=60, DP=55, NS=2, AN=4, AC=1, AF=0.25) -> FILTER=PASS
-        // - pos=2000: LowQual variant call (QUAL=12, DP=10, NS=2, AN=4, AC=1, AF=0.25) -> FILTER=LowQual;LowDP
+        // - pos=1000: PASS phased site (0|1 with PS=950 in S1, RefBlock with DP=29, MIN_DP=25 in S2) -> FILTER=PASS, DP=59
+        // - pos=2000: LowQual variant call (QUAL=12, DP=10, NS=2, AN=4, AC=1, AF=0.25) -> FILTER=LowQual;LowDP, S1 FT=LowQual
         // - pos=3000: PASS variant record with GT=0/0 (AC=0 across cohort) -> FILTER=RefCall
         // - pos=4000: PASS variant in S1 (QUAL=50, DP=30), S2 missing (NS=1/2 = 0.5 < 0.8) -> FILTER=LowCallRate
         let s1_vcf = "\
 ##fileformat=VCFv4.2
 ##contig=<ID=chr1,length=10000>
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
-chr1\t1000\t.\tA\tG,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0:0.5,0:600,0,580,650,620,990
+chr1\t1000\t.\tA\tG,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL:PS\t0|1:50:30:15,15,0:0.5,0:600,0,580,650,620,990:950
 chr1\t2000\t.\tC\tT,<*>\t12.0\tLowQual\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:12:5:3,2,0:0.4,0:120,0,100,140,130,300
 chr1\t3000\t.\tG\tA,<*>\t25.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/0:25:20:20,0,0:0,0:0,25,250,30,260,300
 chr1\t4000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:500,0,480,550,520,990
@@ -587,7 +587,7 @@ chr1\t4000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.
 ##fileformat=VCFv4.2
 ##contig=<ID=chr1,length=10000>
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2
-chr1\t1\t.\tN\t<*>\t0\t.\tEND=1500\tGT:GQ:MIN_DP:PL\t0/0:45:25:0,45,450
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=1500\tGT:DP:GQ:MIN_DP:PL\t0/0:29:45:25:0,45,450
 chr1\t1501\t.\tN\t<*>\t0\t.\tEND=2500\tGT:GQ:MIN_DP:PL\t0/0:15:5:0,15,150
 chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
 ";
@@ -646,16 +646,56 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
             assert_eq!(bcf_rec.info(), vcf_rec.info());
         }
 
-        // 3. Check raw VCF lines for exact FILTER and INFO strings
+        // 3. Check raw VCF lines for exact FILTER, INFO, and FORMAT (FT, MIN_DP, PS) strings
         let mut raw_reader = bgzf::io::Reader::new(File::open(&vcf_out_path)?);
         let mut raw_text = String::new();
         raw_reader.read_to_string(&mut raw_text)?;
         let lines: Vec<&str> = raw_text.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(lines.len(), 4);
-        assert!(lines[0].starts_with("chr1\t1000\t.\tA\tG\t60.0\tPASS\tDP=55;NS=2;AN=4;AC=1;AF=0.25\t"));
-        assert!(lines[1].starts_with("chr1\t2000\t.\tC\tT\t12.0\tLowQual;LowDP\tDP=10;NS=2;AN=4;AC=1;AF=0.25\t"));
-        assert!(lines[2].starts_with("chr1\t3000\t.\tG\tA\t25.0\tRefCall\tDP=42;NS=2;AN=4;AC=0;AF=0\t"));
-        assert!(lines[3].starts_with("chr1\t4000\t.\tT\tC\t50.0\tLowCallRate\tDP=30;NS=1;AN=2;AC=1;AF=0.5\t"));
+        assert_eq!(
+            lines[0],
+            "chr1\t1000\t.\tA\tG\t60.0\tPASS\tDP=59;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t0|1:50:30:.:15,15:0.5:600,0,580:PASS:950\t0/0:45:29:25:.:.:0,45,450:PASS:."
+        );
+        assert_eq!(
+            lines[1],
+            "chr1\t2000\t.\tC\tT\t12.0\tLowQual;LowDP\tDP=10;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:12:5:.:3,2:0.4:120,0,100:LowQual\t0/0:15:5:5:.:.:0,15,150:PASS"
+        );
+        assert_eq!(
+            lines[2],
+            "chr1\t3000\t.\tG\tA\t25.0\tRefCall\tDP=42;NS=2;AN=4;AC=0;AF=0\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/0:25:20:.:20,0:0:0,25,250:PASS\t0/0:40:22:22:.:.:0,40,400:PASS"
+        );
+        assert_eq!(
+            lines[3],
+            "chr1\t4000\t.\tT\tC\t50.0\tLowCallRate\tDP=30;NS=1;AN=2;AC=1;AF=0.5\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:45:30:.:15,15:0.5:500,0,480:PASS\t./.:.:.:.:.:.:0,0,0:."
+        );
+
+        // 4. Re-serialize decoded BCF2 records to VCF text via `noodles::vcf::io::Writer` and verify `FT`, `MIN_DP`, and `PS`
+        use noodles::vcf::variant::io::Write as _;
+        let mut bcf_reencoded = Vec::new();
+        {
+            let mut vcf_writer = noodles::vcf::io::Writer::new(&mut bcf_reencoded);
+            for rec_buf in &parsed_bcf_records {
+                vcf_writer.write_variant_record(&bcf_header, rec_buf)?;
+            }
+        }
+        let bcf_as_vcf = String::from_utf8(bcf_reencoded)?;
+        let bcf_lines: Vec<&str> = bcf_as_vcf.lines().collect();
+        assert_eq!(bcf_lines.len(), 4);
+        assert!(
+            bcf_lines[0].ends_with(
+                "\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t0|1:50:30:.:15,15:0.5:600,0,580:PASS:950\t0/0:45:29:25:.:.:0,45,450:PASS:."
+            )
+        );
+        assert!(
+            bcf_lines[1].ends_with(
+                "\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:12:5:.:3,2:0.4:120,0,100:LowQual\t0/0:15:5:5:.:.:0,15,150:PASS"
+            )
+        );
+        assert!(
+            bcf_lines[3].ends_with(
+                "\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:45:30:.:15,15:0.5:500,0,480:PASS\t./.:.:.:.:.:.:0,0,0:."
+            )
+        );
 
         Ok(())
     }

@@ -275,9 +275,11 @@ mod tests {
             phased: false,
             gq: 55,
             dp: 28,
+            min_dp: None,
             ad: smallvec![14, 14],
             vaf: smallvec![0.5],
             pl: smallvec![550, 0, 520, 580, 550, 990],
+            ps: None,
         });
 
         store

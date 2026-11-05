@@ -183,9 +183,11 @@ mod tests {
             phased: false,
             gq: 40,
             dp: 30,
+            min_dp: None,
             ad: smallvec![15, 15],
             vaf: smallvec![0.5],
             pl: smallvec![400, 0, 400, 450, 450, 900],
+            ps: None,
         }
     }
 

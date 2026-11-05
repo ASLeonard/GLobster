@@ -79,20 +79,26 @@ pub fn compute_af(ac: u32, an: u32) -> f32 {
 /// Squared-off genotype and FORMAT fields for a single sample at a [`UnifiedSite`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampleGenotypeCall {
-    /// Diploid genotype indices in the cohort allele space (`0` = REF, `1..=K` = cohort ALT, `MISSING` = `.`).
+    /// Diploid or haploid genotype indices in the cohort allele space (`0` = REF, `1..=K` = cohort ALT, `MISSING` = `.`).
     pub gt: [GenotypeAllele; 2],
     /// Whether the genotype is phased (`|`).
     pub phased: bool,
+    /// Per-sample genotype filter (`FORMAT/FT`: `PASS`, `RefCall`, `LowQual`), `None` if missing (`.`).
+    pub ft: Option<FilterStatus>,
     /// Genotype quality (`FORMAT/GQ`), `None` if missing (`.`).
     pub gq: Option<u8>,
     /// Read depth (`FORMAT/DP`), `None` if missing (`.`).
     pub dp: Option<u16>,
+    /// Minimum read depth across a reference block (`FORMAT/MIN_DP`), `None` if not applicable/missing (`.`).
+    pub min_dp: Option<u16>,
     /// Allelic depths (`FORMAT/AD`) for `[REF, ALT_1, ..., ALT_K]`; empty if missing (`.`).
     pub ad: SmallVec<[u16; 3]>,
     /// Variant allele frequencies (`FORMAT/VAF`) for `[ALT_1, ..., ALT_K]`; empty if missing (`.`).
     pub vaf: SmallVec<[f32; 2]>,
-    /// Projected Phred-scaled genotype likelihoods (`FORMAT/PL`) of length `(K+1)(K+2)/2`.
+    /// Projected Phred-scaled genotype likelihoods (`FORMAT/PL`) of length `G`.
     pub pl: SmallVec<[u16; 6]>,
+    /// Phase set identifier (`FORMAT/PS`), `None` if unphased or not present (`.`).
+    pub ps: Option<u32>,
 }
 
 impl SampleGenotypeCall {
@@ -231,14 +237,28 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             }
         }
 
+        let is_called = !gt[0].is_missing() && (gt[1].is_none() || !gt[1].is_missing());
+        let ft = if is_called || var.filter != FilterStatus::Pass {
+            Some(var.filter)
+        } else {
+            None
+        };
+
         SampleGenotypeCall {
             gt,
-            phased: var.phased && ploidy == EffectivePloidy::Diploid,
+            phased: var.phased && ploidy == EffectivePloidy::Diploid && is_called,
+            ft,
             gq: Some(var.gq),
             dp: Some(var.dp),
+            min_dp: var.min_dp,
             ad,
             vaf,
             pl,
+            ps: if ploidy == EffectivePloidy::Diploid {
+                var.ps
+            } else {
+                None
+            },
         }
     }
 
@@ -263,12 +283,15 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
                 } else {
                     [GenotypeAllele::MISSING, GenotypeAllele::MISSING]
                 },
-                phased: block.is_phased() && !is_haploid,
+                phased: false,
+                ft: None,
                 gq: None,
-                dp: Some(block.min_dp),
+                dp: Some(block.dp),
+                min_dp: Some(block.min_dp),
                 ad: SmallVec::new(),
                 vaf: SmallVec::new(),
                 pl,
+                ps: None,
             }
         } else {
             SampleGenotypeCall {
@@ -278,11 +301,14 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
                     [GenotypeAllele::REF, GenotypeAllele::REF]
                 },
                 phased: block.is_phased() && !is_haploid,
+                ft: Some(block.filter_status()),
                 gq: Some(block.gq),
-                dp: Some(block.min_dp),
+                dp: Some(block.dp),
+                min_dp: Some(block.min_dp),
                 ad: SmallVec::new(),
                 vaf: SmallVec::new(),
                 pl,
+                ps: if !is_haploid { block.phase_set() } else { None },
             }
         }
     }
@@ -308,11 +334,14 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
         SampleGenotypeCall {
             gt,
             phased: false,
+            ft: None,
             gq: None,
             dp: None,
+            min_dp: None,
             ad: SmallVec::new(),
             vaf: SmallVec::new(),
             pl,
+            ps: None,
         }
     }
 }
@@ -577,21 +606,43 @@ mod tests {
             ref_allele: AlleleBytes::from_slice(b"C"),
             alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
+            phased: true,
             gq: 35,
             dp: 30,
+            min_dp: None,
             ad: smallvec![15, 15, 0],
             vaf: smallvec![0.5, 0.0],
             pl: smallvec![350, 0, 320, 400, 380, 900],
+            ps: Some(1000),
         });
-        s0.ref_blocks
-            .push(RefBlock::new(1001, 2000, 28, 50, 500, 50, 0));
+        s0.ref_blocks.push(RefBlock::new_full(
+            1001,
+            2000,
+            32,
+            28,
+            50,
+            500,
+            50,
+            0,
+            FilterStatus::Pass,
+            None,
+        ));
 
-        // Sample 1: RefBlock covering 900..=1499 (MIN_DP=24, GQ=40, PL=[0, 40, 400])
+        // Sample 1: RefBlock covering 900..=1499 (DP=26, MIN_DP=24, GQ=40, PL=[0, 40, 400])
         //           Variant at pos=1500 (A -> G, 1/1, DP=22, PL=[600, 60, 0, 620, 80, 900])
         let mut s1 = PackedWindowBuffer::new();
-        s1.ref_blocks
-            .push(RefBlock::new(900, 1499, 24, 40, 400, 40, 0));
+        s1.ref_blocks.push(RefBlock::new_full(
+            900,
+            1499,
+            26,
+            24,
+            40,
+            400,
+            40,
+            0,
+            FilterStatus::Pass,
+            None,
+        ));
         s1.variants.push(VariantRecord {
             pos: 1500,
             qual: 60.0,
@@ -602,9 +653,11 @@ mod tests {
             phased: false,
             gq: 60,
             dp: 22,
+            min_dp: None,
             ad: smallvec![0, 22, 0],
             vaf: smallvec![1.0, 0.0],
             pl: smallvec![600, 60, 0, 620, 80, 900],
+            ps: None,
         });
 
         let merged = genotype_window(&[s0, s1], 1, 2000, &DefaultDeepVariantAggregator);
@@ -618,18 +671,24 @@ mod tests {
         assert_eq!(m0.info_an, 4);
         assert_eq!(m0.info_ac.as_slice(), &[1]);
         assert_eq!(m0.info_af.as_slice(), &[0.25]);
-        assert_eq!(m0.info_dp, 54); // 30 + 24
-        // Sample 0 is 0/1 with PL [350, 0, 320]
+        assert_eq!(m0.info_dp, 56); // 30 (variant DP) + 26 (RefBlock DP, not MIN_DP=24!)
+        // Sample 0 is 0|1 with PS=1000, FT=PASS, PL [350, 0, 320]
         assert_eq!(
             m0.samples[0].gt,
             [GenotypeAllele::REF, GenotypeAllele::allele(1)]
         );
+        assert!(m0.samples[0].phased);
+        assert_eq!(m0.samples[0].ft, Some(FilterStatus::Pass));
+        assert_eq!(m0.samples[0].ps, Some(1000));
+        assert_eq!(m0.samples[0].min_dp, None);
         assert_eq!(m0.samples[0].pl.as_slice(), &[350, 0, 320]);
         assert_eq!(m0.samples[0].ad.as_slice(), &[15, 15]);
-        // Sample 1 is interpolated from RefBlock 900..=1499: 0/0 with PL [0, 40, 400]
+        // Sample 1 is interpolated from RefBlock 900..=1499: 0/0 with DP=26, MIN_DP=24, FT=PASS, PL [0, 40, 400]
         assert_eq!(m0.samples[1].gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
+        assert_eq!(m0.samples[1].ft, Some(FilterStatus::Pass));
         assert_eq!(m0.samples[1].pl.as_slice(), &[0, 40, 400]);
-        assert_eq!(m0.samples[1].dp, Some(24));
+        assert_eq!(m0.samples[1].dp, Some(26));
+        assert_eq!(m0.samples[1].min_dp, Some(24));
 
         // Site 1: pos=1500 (A -> G)
         let m1 = &merged[1];
@@ -639,9 +698,11 @@ mod tests {
         assert_eq!(m1.info_an, 4);
         assert_eq!(m1.info_ac.as_slice(), &[2]);
         assert_eq!(m1.info_af.as_slice(), &[0.5]);
-        assert_eq!(m1.info_dp, 50); // 28 + 22
-        // Sample 0 is interpolated from RefBlock 1001..=2000: 0/0 with PL [0, 50, 500]
+        assert_eq!(m1.info_dp, 54); // 32 (RefBlock DP) + 22 (variant DP)
+        // Sample 0 is interpolated from RefBlock 1001..=2000: 0/0 with DP=32, MIN_DP=28, PL [0, 50, 500]
         assert_eq!(m1.samples[0].gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
+        assert_eq!(m1.samples[0].dp, Some(32));
+        assert_eq!(m1.samples[0].min_dp, Some(28));
         assert_eq!(m1.samples[0].pl.as_slice(), &[0, 50, 500]);
         // Sample 1 is 1/1 with PL [600, 60, 0]
         assert_eq!(
@@ -668,9 +729,11 @@ mod tests {
             phased: false,
             gq: 12,
             dp: 8,
+            min_dp: None,
             ad: smallvec![4, 4, 0],
             vaf: smallvec![0.5, 0.0],
             pl: smallvec![120, 0, 100, 150, 130, 300],
+            ps: None,
         });
         s0.variants.push(VariantRecord {
             pos: 200,
@@ -682,9 +745,11 @@ mod tests {
             phased: false,
             gq: 25,
             dp: 20,
+            min_dp: None,
             ad: smallvec![20, 0, 0],
             vaf: smallvec![0.0, 0.0],
             pl: smallvec![0, 25, 250, 30, 260, 300],
+            ps: None,
         });
         s0.variants.push(VariantRecord {
             pos: 300,
@@ -696,9 +761,11 @@ mod tests {
             phased: false,
             gq: 45,
             dp: 25,
+            min_dp: None,
             ad: smallvec![12, 13, 0],
             vaf: smallvec![0.52, 0.0],
             pl: smallvec![500, 0, 480, 550, 520, 990],
+            ps: None,
         });
 
         // Sample 1 has a RefBlock only for 1..=250 (missing at pos=300)
