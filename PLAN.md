@@ -72,9 +72,9 @@ Within each 100 kb Micro-Window:
    - Populate cohort `PL` for every diploid pair $0 \le j \le k \le K$ at index $\text{idx}(j, k) = \frac{k(k+1)}{2} + j$:
      $$\text{PL}^{\text{cohort}}_s(\text{idx}(j, k)) = \text{PL}^{(s)}\!\left(\frac{v(v+1)}{2} + u\right), \quad u = \min(\text{map}_s[j], \text{map}_s[k]),\; v = \max(\text{map}_s[j], \text{map}_s[k])$$
 
-### Pillar 5: Parallel BGZF Compression & Zero-Copy Concatenation
-- Worker threads format their assigned 100 kb Micro-Window into VCF text (using fast `itoa` integer formatting and precomputed templates for common `0/0` cells) or binary BCF2, and compress the buffer into valid RFC 1952 BGZF blocks on the worker thread.
-- The ordered writer thread receives compressed `Vec<u8>` BGZF chunks in window sequence and appends them directly to the output file with `write_all()` (zero re-compression on the main thread).
+### Pillar 5: Parallel BGZF Compression, Zero-Copy Concatenation & On-the-Fly Indexing
+- Worker threads format their assigned 100 kb Micro-Window into VCF text (using fast `itoa` integer formatting and a reusable single-record buffer), compress the buffer into valid RFC 1952 BGZF blocks on the worker thread, and record each site's worker-local BGZF `VirtualPosition` span.
+- The ordered writer thread receives compressed `EncodedWindowChunk`s in window sequence, shifts each site's local virtual position by the running compressed file byte offset (`shift_virtual_position`), feeds the global `Chunk` into a Tabix (`.tbi`) or CSI (`.csi`) indexer on the fly, and appends the pre-compressed bytes directly to the output file with `write_all()`.
 
 ---
 

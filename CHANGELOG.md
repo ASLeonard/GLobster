@@ -39,9 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **In-Memory Tabix/CSI Index Loader & Virtual-Offset Reader (`src/index.rs`)**:
   - Automatic `.tbi` and `.csi` index loading (`LoadedIndex`) into memory to avoid file-descriptor exhaustion on 1,000+ sample cohorts.
   - Coalesced BGZF virtual-offset chunk querying and Macro-Region scheduling (`plan_macro_regions`, `read_sample_macro_region`).
-- **Fast VCF Serializer & Parallel BGZF Block Compressor (`src/writer.rs`)**:
+- **Fast VCF Serializer, Parallel BGZF Block Compressor & On-the-Fly Indexer (`src/writer.rs`)**:
   - Zero-allocation integer (`itoa`) and float (`ryu`) VCF record formatting (`format_site_record`).
-  - Worker-thread BGZF frame compression (`compress_bgzf_chunk`) and sequential block concatenation (`CohortVcfWriter`).
+  - Worker-thread BGZF frame compression (`encode_indexed_window_records`) capturing per-record local BGZF `VirtualPosition` spans.
+  - Sequential block concatenation (`CohortVcfWriter`) with on-the-fly `.tbi` (Tabix) and `.csi` (CSI) index generation via virtual-offset shifting (`shift_virtual_position`), plus automatic `.tbi` $\to$ `.csi` promotion for contigs $> 2^{29}$ bp.
 - **Parallel Pipeline Coordinator & CLI (`src/lib.rs`, `src/main.rs`)**:
   - End-to-end Rayon-parallel Macro-Region pipeline (`run_merge_pipeline`) with sparse empty-window skipping.
-  - Command-line interface (`globster`) supporting positional `.g.vcf.gz` inputs, `--file-list` (`-L`), `--output` (`-o`), `--threads` (`-t`), `--macro-region-size`, `--window-size`, and `--memtable-mb`.
+  - Command-line interface (`globster`) supporting positional `.g.vcf.gz` inputs, `--file-list` (`-L`), `--output` (`-o`), `--csi`, `--no-index`, `--threads` (`-t`), `--macro-region-size`, `--window-size`, and `--memtable-mb`.

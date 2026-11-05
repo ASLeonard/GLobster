@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use globster::writer::OutputIndexFormat;
 use globster::{MergeConfig, run_merge_pipeline};
 
 /// GLobster: High-performance, low-memory DeepVariant gVCF to population VCF merger.
@@ -21,6 +22,14 @@ struct Cli {
     /// Output population VCF file path (`.vcf.gz` / `.bgz` for BGZF-compressed, `.vcf` for uncompressed).
     #[arg(short = 'o', long = "output", value_name = "PATH")]
     output: PathBuf,
+
+    /// Write a CSI (`.csi`) index instead of the default Tabix (`.tbi`) index for `.vcf.gz` output.
+    #[arg(long = "csi", conflicts_with = "no_index")]
+    csi: bool,
+
+    /// Disable on-the-fly `.tbi`/`.csi` index generation for `.vcf.gz` output.
+    #[arg(long = "no-index")]
+    no_index: bool,
 
     /// Number of worker threads for parallel sample ingest, genotyping, and BGZF compression (default: all logical cores).
     #[arg(short = 't', long = "threads", value_name = "N")]
@@ -70,9 +79,17 @@ fn main() -> Result<()> {
     }
 
     let input_gvcfs = collect_input_paths(&cli)?;
+    let index_format = if cli.no_index {
+        OutputIndexFormat::None
+    } else if cli.csi {
+        OutputIndexFormat::Csi
+    } else {
+        OutputIndexFormat::Tbi
+    };
     let config = MergeConfig {
         input_gvcfs,
         output_vcf: cli.output.clone(),
+        index_format,
         macro_region_size: cli.macro_region_size,
         window_size: cli.window_size,
         max_memtable_mb: cli.memtable_mb,
@@ -82,13 +99,18 @@ fn main() -> Result<()> {
     let stats = run_merge_pipeline(&config)?;
     let elapsed = start.elapsed();
 
+    let index_note = match &stats.output_index_path {
+        Some(idx) => format!(" (index: {})", idx.display()),
+        None => String::new(),
+    };
     eprintln!(
-        "[globster] Merged {} samples across {} contigs ({} macro-regions, {} variant sites) into {} in {:.2}s",
+        "[globster] Merged {} samples across {} contigs ({} macro-regions, {} variant sites) into {}{} in {:.2}s",
         stats.num_samples,
         stats.num_contigs,
         stats.num_macro_regions,
         stats.total_variant_sites,
         cli.output.display(),
+        index_note,
         elapsed.as_secs_f64()
     );
 

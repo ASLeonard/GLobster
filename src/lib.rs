@@ -16,7 +16,12 @@ use rayon::prelude::*;
 use crate::genotyper::{DefaultDeepVariantAggregator, genotype_window};
 use crate::index::{load_cohort_metadata, plan_macro_regions, read_sample_macro_region};
 use crate::store::RegionStore;
-use crate::writer::{CohortVcfWriter, encode_window_records};
+use crate::writer::{
+    CohortVcfWriter, EncodedWindowChunk, OutputIndexFormat, encode_indexed_window_records,
+};
+
+/// Maximum coordinate supported by the Tabix (`.tbi`) linear/binning index ($2^{29}$ bp).
+pub const TABIX_MAX_CONTIG_LEN: u32 = 1 << 29;
 
 /// Configuration for the `GLobster` DeepVariant gVCF-to-pVCF merge pipeline.
 #[derive(Debug, Clone)]
@@ -25,6 +30,8 @@ pub struct MergeConfig {
     pub input_gvcfs: Vec<PathBuf>,
     /// Output population VCF path (`.vcf.gz` / `.bgz` for BGZF-compressed, or `.vcf` for plain text).
     pub output_vcf: PathBuf,
+    /// On-the-fly index format to write alongside `.vcf.gz` output (default: `Tbi`).
+    pub index_format: OutputIndexFormat,
     /// Genomic Macro-Region size in base pairs (default: 30,000,000 bp).
     pub macro_region_size: u32,
     /// Genomic Micro-Window size in base pairs (default: 100,000 bp).
@@ -38,6 +45,7 @@ impl Default for MergeConfig {
         Self {
             input_gvcfs: Vec::new(),
             output_vcf: PathBuf::from("merged.vcf.gz"),
+            index_format: OutputIndexFormat::Tbi,
             macro_region_size: 30_000_000,
             window_size: 100_000,
             max_memtable_mb: 256,
@@ -52,6 +60,7 @@ pub struct MergeStats {
     pub num_contigs: usize,
     pub num_macro_regions: usize,
     pub total_variant_sites: usize,
+    pub output_index_path: Option<PathBuf>,
 }
 
 /// Executes the end-to-end `GLobster` parallel Macro-Region gVCF merge pipeline.
@@ -68,8 +77,25 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         .iter()
         .map(|s| s.sample_name.clone())
         .collect();
-    let mut vcf_writer =
-        CohortVcfWriter::create(&config.output_vcf, &cohort.contigs, &sample_names)?;
+
+    // Automatically upgrade Tbi -> Csi if any contig exceeds Tabix's 2^29 bp limit
+    let effective_index_format = if config.index_format == OutputIndexFormat::Tbi
+        && cohort
+            .contigs
+            .iter()
+            .any(|c| c.length.unwrap_or(0) > TABIX_MAX_CONTIG_LEN)
+    {
+        OutputIndexFormat::Csi
+    } else {
+        config.index_format
+    };
+
+    let mut vcf_writer = CohortVcfWriter::create_with_index(
+        &config.output_vcf,
+        &cohort.contigs,
+        &sample_names,
+        effective_index_format,
+    )?;
     let bgzf_compress = vcf_writer.is_bgzf_compressed();
     let aggregator = DefaultDeepVariantAggregator;
 
@@ -106,12 +132,12 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
 
         // Phase 2: Parallel 100 kb Micro-Window prefix scan, allele unification, PL projection & BGZF compression
         let window_ids: Vec<u32> = (start_win..=end_win).collect();
-        let encoded_windows: Vec<(usize, Vec<u8>)> = window_ids
+        let encoded_windows: Vec<(usize, EncodedWindowChunk)> = window_ids
             .into_par_iter()
-            .map(|win_id| -> Result<(usize, Vec<u8>)> {
+            .map(|win_id| -> Result<(usize, EncodedWindowChunk)> {
                 let offset = (win_id - start_win) as usize;
                 if !window_has_variants[offset].load(Ordering::Relaxed) {
-                    return Ok((0, Vec::new()));
+                    return Ok((0, EncodedWindowChunk::default()));
                 }
 
                 let (win_start, win_end) = region.window_bounds(win_id);
@@ -120,29 +146,33 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 let merged_records =
                     genotype_window(&sample_buffers, win_start, win_end, &aggregator);
                 if merged_records.is_empty() {
-                    return Ok((0, Vec::new()));
+                    return Ok((0, EncodedWindowChunk::default()));
                 }
                 let site_count = merged_records.len();
-                let encoded =
-                    encode_window_records(&region.contig_name, &merged_records, bgzf_compress)?;
+                let encoded = encode_indexed_window_records(
+                    &region.contig_name,
+                    &merged_records,
+                    bgzf_compress,
+                )?;
                 Ok((site_count, encoded))
             })
             .collect::<Result<Vec<_>>>()?;
 
-        // Phase 3: Ordered BGZF block concatenation & automatic teardown of `store`
+        // Phase 3: Ordered BGZF block concatenation, on-the-fly index update & teardown of `store`
         for (site_count, chunk) in encoded_windows {
             total_variant_sites += site_count;
-            vcf_writer.write_window_chunk(&chunk)?;
+            vcf_writer.write_encoded_window(&region.contig_name, &chunk)?;
         }
     }
 
-    vcf_writer.finish()?;
+    let output_index_path = vcf_writer.finish_with_index()?;
 
     Ok(MergeStats {
         num_samples: cohort.samples.len(),
         num_contigs: cohort.contigs.len(),
         num_macro_regions: macro_regions.len(),
         total_variant_sites,
+        output_index_path,
     })
 }
 
@@ -213,6 +243,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         let config = MergeConfig {
             input_gvcfs: vec![s1_path, s2_path, s3_path],
             output_vcf: out_path.clone(),
+            index_format: OutputIndexFormat::Tbi,
             macro_region_size: 200_000,
             window_size: 100_000,
             max_memtable_mb: 32,
@@ -222,6 +253,13 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         assert_eq!(stats.num_samples, 3);
         assert_eq!(stats.num_contigs, 2);
         assert_eq!(stats.total_variant_sites, 2); // chr1:1000 and chr1:120000 (chr2:5000 RefCall suppressed)
+        let idx_path = stats.output_index_path.expect("expected .tbi index");
+        assert!(idx_path.exists());
+
+        // Verify the on-the-fly index can seek directly to window 1 (chr1:120000)
+        let out_index = crate::index::LoadedIndex::load_for_vcf(&out_path)?;
+        let chunks = out_index.query_chunks("chr1", 119_000, 121_000)?;
+        assert_eq!(chunks.len(), 1);
 
         let mut reader = bgzf::io::Reader::new(File::open(&out_path)?);
         let mut out_text = String::new();

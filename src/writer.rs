@@ -1,13 +1,179 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use noodles::bgzf;
+use noodles::core::Position;
+use noodles::csi::{
+    self,
+    binning_index::index::{
+        Header as IndexHeader,
+        header::{Builder as IndexHeaderBuilder, ReferenceSequenceNames},
+        reference_sequence::{bin::Chunk, index::BinnedIndex},
+    },
+};
+use noodles::tabix;
 
 use crate::genotyper::{MergedSiteRecord, SampleGenotypeCall};
 use crate::index::ContigInfo;
 use crate::schema::GenotypeAllele;
+
+/// Format for on-the-fly population VCF index generation alongside `.vcf.gz` / `.bgz` output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputIndexFormat {
+    /// Generate a Tabix (`.tbi`) index alongside `.vcf.gz` output (default).
+    #[default]
+    Tbi,
+    /// Generate a Coordinate-Sorted Index (`.csi`) alongside `.vcf.gz` output (supports contigs > 512 Mb).
+    Csi,
+    /// Do not generate an index file.
+    None,
+}
+
+/// Per-record coordinate and worker-local BGZF virtual-offset span within an encoded Micro-Window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowIndexEntry {
+    /// 1-based inclusive start coordinate on the contig (`POS`).
+    pub start_pos: u32,
+    /// 1-based inclusive end coordinate on the contig (`POS + REF.len() - 1`).
+    pub end_pos: u32,
+    /// Virtual position at the start of the record relative to the window's BGZF buffer (`0`).
+    pub local_start_vpos: bgzf::VirtualPosition,
+    /// Virtual position immediately after the record relative to the window's BGZF buffer (`0`).
+    pub local_end_vpos: bgzf::VirtualPosition,
+}
+
+/// Pre-encoded (and optionally BGZF-compressed) Micro-Window buffer plus worker-local index entries.
+#[derive(Debug, Clone, Default)]
+pub struct EncodedWindowChunk {
+    pub bytes: Vec<u8>,
+    pub index_entries: Vec<WindowIndexEntry>,
+}
+
+/// Shifts a worker-local BGZF `VirtualPosition` by `base_compressed_offset` (the byte offset
+/// in the final `.vcf.gz` file where the worker's compressed window chunk is concatenated).
+#[inline]
+pub fn shift_virtual_position(
+    local_vpos: bgzf::VirtualPosition,
+    base_compressed_offset: u64,
+) -> Result<bgzf::VirtualPosition> {
+    let global_compressed = base_compressed_offset
+        .checked_add(local_vpos.compressed())
+        .context("BGZF compressed offset overflow")?;
+    bgzf::VirtualPosition::try_from((global_compressed, local_vpos.uncompressed()))
+        .context("BGZF virtual position overflow (> 256 TiB)")
+}
+
+enum OnTheFlyIndexer {
+    Tbi {
+        path: PathBuf,
+        indexer: tabix::index::Indexer,
+    },
+    Csi {
+        path: PathBuf,
+        header: IndexHeader,
+        reference_sequence_names: ReferenceSequenceNames,
+        indexer: csi::binning_index::Indexer<BinnedIndex>,
+    },
+}
+
+impl OnTheFlyIndexer {
+    fn new(output_vcf_path: &Path, format: OutputIndexFormat) -> Option<Self> {
+        match format {
+            OutputIndexFormat::None => None,
+            OutputIndexFormat::Tbi => {
+                let mut os = output_vcf_path.as_os_str().to_os_string();
+                os.push(".tbi");
+                let mut indexer = tabix::index::Indexer::default();
+                indexer.set_header(IndexHeaderBuilder::vcf().build());
+                Some(Self::Tbi {
+                    path: PathBuf::from(os),
+                    indexer,
+                })
+            }
+            OutputIndexFormat::Csi => {
+                let mut os = output_vcf_path.as_os_str().to_os_string();
+                os.push(".csi");
+                Some(Self::Csi {
+                    path: PathBuf::from(os),
+                    header: IndexHeaderBuilder::vcf().build(),
+                    reference_sequence_names: ReferenceSequenceNames::new(),
+                    indexer: csi::binning_index::Indexer::<BinnedIndex>::default(),
+                })
+            }
+        }
+    }
+
+    fn add_record(
+        &mut self,
+        contig_name: &str,
+        start_1based: u32,
+        end_1based: u32,
+        chunk: Chunk,
+    ) -> Result<()> {
+        let start = Position::try_from(start_1based.max(1) as usize)
+            .map_err(|e| anyhow!("invalid index start position {}: {}", start_1based, e))?;
+        let end = Position::try_from(end_1based.max(start_1based.max(1)) as usize)
+            .map_err(|e| anyhow!("invalid index end position {}: {}", end_1based, e))?;
+
+        match self {
+            Self::Tbi { indexer, .. } => {
+                indexer
+                    .add_record(contig_name, start, end, chunk)
+                    .with_context(|| {
+                        format!(
+                            "failed adding record {}:{}..={} to Tabix indexer",
+                            contig_name, start_1based, end_1based
+                        )
+                    })?;
+            }
+            Self::Csi {
+                reference_sequence_names,
+                indexer,
+                ..
+            } => {
+                let (ref_seq_id, _) = reference_sequence_names
+                    .insert_full(contig_name.as_bytes().to_vec().into());
+                indexer
+                    .add_record(Some((ref_seq_id, start, end, true)), chunk)
+                    .with_context(|| {
+                        format!(
+                            "failed adding record {}:{}..={} to CSI indexer",
+                            contig_name, start_1based, end_1based
+                        )
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<PathBuf> {
+        match self {
+            Self::Tbi { path, indexer } => {
+                let index = indexer.build();
+                tabix::fs::write(&path, &index).with_context(|| {
+                    format!("failed to write on-the-fly Tabix index {}", path.display())
+                })?;
+                Ok(path)
+            }
+            Self::Csi {
+                path,
+                mut header,
+                reference_sequence_names,
+                indexer,
+            } => {
+                let ref_count = reference_sequence_names.len();
+                *header.reference_sequence_names_mut() = reference_sequence_names;
+                let index = indexer.set_header(header).build(ref_count);
+                csi::fs::write(&path, &index).with_context(|| {
+                    format!("failed to write on-the-fly CSI index {}", path.display())
+                })?;
+                Ok(path)
+            }
+        }
+    }
+}
 
 /// Standard 28-byte empty BGZF block marking End-Of-File per SAM/BAM/BGZF specification (§ 4.1.2).
 pub const BGZF_EOF_BLOCK: [u8; 28] = [
@@ -237,34 +403,90 @@ pub fn compress_bgzf_chunk(uncompressed: &[u8]) -> Result<Vec<u8>> {
     Ok(writer.into_inner())
 }
 
+/// Formats and optionally BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a worker thread,
+/// capturing each record's local BGZF virtual-position span for on-the-fly `.tbi`/`.csi` indexing.
+pub fn encode_indexed_window_records(
+    contig_name: &str,
+    records: &[MergedSiteRecord],
+    bgzf_compress: bool,
+) -> Result<EncodedWindowChunk> {
+    if records.is_empty() {
+        return Ok(EncodedWindowChunk::default());
+    }
+
+    if !bgzf_compress {
+        let bytes = format_window_records(contig_name, records);
+        return Ok(EncodedWindowChunk {
+            bytes,
+            index_entries: Vec::new(),
+        });
+    }
+
+    let approx_line_len = 64 + records[0].samples.len() * 28;
+    let mut writer =
+        bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_line_len / 2 + 64));
+    let mut line_buf = Vec::with_capacity(approx_line_len);
+    let mut index_entries = Vec::with_capacity(records.len());
+
+    for rec in records {
+        let local_start_vpos = writer.virtual_position();
+        line_buf.clear();
+        format_site_record(contig_name, rec, &mut line_buf);
+        writer.write_all(&line_buf)?;
+        let local_end_vpos = writer.virtual_position();
+
+        index_entries.push(WindowIndexEntry {
+            start_pos: rec.site.pos,
+            end_pos: rec.site.end_pos(),
+            local_start_vpos,
+            local_end_vpos,
+        });
+    }
+
+    writer.flush()?;
+    let bytes = writer.into_inner();
+    Ok(EncodedWindowChunk {
+        bytes,
+        index_entries,
+    })
+}
+
 /// Formats and optionally BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a worker thread.
 pub fn encode_window_records(
     contig_name: &str,
     records: &[MergedSiteRecord],
     bgzf_compress: bool,
 ) -> Result<Vec<u8>> {
-    let raw = format_window_records(contig_name, records);
-    if bgzf_compress {
-        compress_bgzf_chunk(&raw)
-    } else {
-        Ok(raw)
-    }
+    Ok(encode_indexed_window_records(contig_name, records, bgzf_compress)?.bytes)
 }
 
 /// Sequential output writer that accepts pre-encoded (and optionally pre-compressed BGZF)
-/// Micro-Window byte buffers in genomic order.
+/// Micro-Window byte buffers in genomic order and builds a `.tbi` or `.csi` index on the fly.
 pub struct CohortVcfWriter {
     inner: BufWriter<File>,
     bgzf_compressed: bool,
+    compressed_offset: u64,
+    indexer: Option<OnTheFlyIndexer>,
 }
 
 impl CohortVcfWriter {
-    /// Creates a new output VCF (`.vcf`) or BGZF-compressed VCF (`.vcf.gz` / `.bgz`) file and
-    /// immediately writes the cohort VCF header.
+    /// Creates a new output VCF (`.vcf`) or BGZF-compressed VCF (`.vcf.gz` / `.bgz`) file with
+    /// default on-the-fly Tabix (`.tbi`) indexing enabled for BGZF outputs.
     pub fn create(
         output_path: &Path,
         contigs: &[ContigInfo],
         sample_names: &[String],
+    ) -> Result<Self> {
+        Self::create_with_index(output_path, contigs, sample_names, OutputIndexFormat::Tbi)
+    }
+
+    /// Creates a new output VCF (`.vcf`) or BGZF-compressed VCF (`.vcf.gz` / `.bgz`) file and
+    /// immediately writes the cohort VCF header, configuring on-the-fly index generation.
+    pub fn create_with_index(
+        output_path: &Path,
+        contigs: &[ContigInfo],
+        sample_names: &[String],
+        index_format: OutputIndexFormat,
     ) -> Result<Self> {
         let path_str = output_path.to_string_lossy();
         let bgzf_compressed = path_str.ends_with(".gz") || path_str.ends_with(".bgz");
@@ -274,16 +496,26 @@ impl CohortVcfWriter {
         let mut inner = BufWriter::with_capacity(4 * 1024 * 1024, file);
 
         let header_bytes = format_vcf_header(contigs, sample_names);
-        if bgzf_compressed {
+        let compressed_offset = if bgzf_compressed {
             let compressed_header = compress_bgzf_chunk(&header_bytes)?;
             inner.write_all(&compressed_header)?;
+            compressed_header.len() as u64
         } else {
             inner.write_all(&header_bytes)?;
-        }
+            header_bytes.len() as u64
+        };
+
+        let indexer = if bgzf_compressed {
+            OnTheFlyIndexer::new(output_path, index_format)
+        } else {
+            None
+        };
 
         Ok(Self {
             inner,
             bgzf_compressed,
+            compressed_offset,
+            indexer,
         })
     }
 
@@ -293,20 +525,60 @@ impl CohortVcfWriter {
         self.bgzf_compressed
     }
 
-    /// Appends a pre-encoded (or pre-compressed BGZF) window buffer to the output stream.
+    /// Appends a pre-encoded `EncodedWindowChunk` to the output stream and updates the on-the-fly
+    /// `.tbi` or `.csi` index by shifting each record's local virtual position by `self.compressed_offset`.
+    pub fn write_encoded_window(
+        &mut self,
+        contig_name: &str,
+        chunk: &EncodedWindowChunk,
+    ) -> Result<()> {
+        if chunk.bytes.is_empty() {
+            return Ok(());
+        }
+        let base_offset = self.compressed_offset;
+        if let Some(indexer) = &mut self.indexer {
+            for entry in &chunk.index_entries {
+                let global_start = shift_virtual_position(entry.local_start_vpos, base_offset)?;
+                let global_end = shift_virtual_position(entry.local_end_vpos, base_offset)?;
+                indexer.add_record(
+                    contig_name,
+                    entry.start_pos,
+                    entry.end_pos,
+                    Chunk::new(global_start, global_end),
+                )?;
+            }
+        }
+        self.inner.write_all(&chunk.bytes)?;
+        self.compressed_offset += chunk.bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Appends a raw pre-encoded (or pre-compressed BGZF) window byte slice to the output stream.
     pub fn write_window_chunk(&mut self, chunk: &[u8]) -> Result<()> {
         if !chunk.is_empty() {
             self.inner.write_all(chunk)?;
+            self.compressed_offset += chunk.len() as u64;
         }
         Ok(())
     }
 
-    /// Appends the final 28-byte BGZF EOF marker (if BGZF-compressed) and flushes the file.
-    pub fn finish(mut self) -> Result<()> {
+    /// Appends the final 28-byte BGZF EOF marker (if BGZF-compressed), flushes the VCF file,
+    /// and writes the on-the-fly `.tbi` or `.csi` index file if enabled.
+    pub fn finish_with_index(mut self) -> Result<Option<PathBuf>> {
         if self.bgzf_compressed {
             self.inner.write_all(&BGZF_EOF_BLOCK)?;
         }
         self.inner.flush()?;
+        match self.indexer {
+            Some(indexer) => Ok(Some(indexer.finish()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Appends the final 28-byte BGZF EOF marker (if BGZF-compressed), flushes the file,
+    /// and writes any configured index file.
+    pub fn finish(self) -> Result<()> {
+        let _ = self.finish_with_index()?;
         Ok(())
     }
 }
@@ -314,112 +586,134 @@ impl CohortVcfWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::LoadedIndex;
     use crate::unifier::UnifiedSite;
     use smallvec::smallvec;
-    use std::io::Read;
+    use std::io::{BufRead, Read};
     use tempfile::tempdir;
 
     #[test]
-    fn test_parallel_bgzf_window_concatenation_and_decompression() -> Result<()> {
-        let dir = tempdir()?;
-        let out_path = dir.path().join("merged.vcf.gz");
+    fn test_parallel_bgzf_window_concatenation_and_on_the_fly_indexing() -> Result<()> {
+        for index_format in [OutputIndexFormat::Tbi, OutputIndexFormat::Csi] {
+            let dir = tempdir()?;
+            let out_path = dir.path().join("merged.vcf.gz");
 
-        let contigs = vec![ContigInfo {
-            id: 0,
-            name: "chr1".to_string(),
-            length: Some(100_000),
-        }];
-        let samples = vec!["HG001".to_string(), "HG002".to_string()];
+            let contigs = vec![ContigInfo {
+                id: 0,
+                name: "chr1".to_string(),
+                length: Some(100_000),
+            }];
+            let samples = vec!["HG001".to_string(), "HG002".to_string()];
 
-        let mut writer = CohortVcfWriter::create(&out_path, &contigs, &samples)?;
-        assert!(writer.is_bgzf_compressed());
+            let mut writer =
+                CohortVcfWriter::create_with_index(&out_path, &contigs, &samples, index_format)?;
+            assert!(writer.is_bgzf_compressed());
 
-        let rec1 = MergedSiteRecord {
-            site: UnifiedSite {
-                pos: 100,
-                ref_allele: smallvec![b'A'],
-                alt_alleles: smallvec![smallvec![b'G']],
-                qual: 50.0,
-            },
-            samples: vec![
-                SampleGenotypeCall {
-                    gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-                    phased: false,
-                    gq: Some(45),
-                    dp: Some(30),
-                    ad: smallvec![15, 15],
-                    vaf: smallvec![0.5],
-                    pl: smallvec![45, 0, 50],
+            let rec1 = MergedSiteRecord {
+                site: UnifiedSite {
+                    pos: 100,
+                    ref_allele: smallvec![b'A'],
+                    alt_alleles: smallvec![smallvec![b'G']],
+                    qual: 50.0,
                 },
-                SampleGenotypeCall {
-                    gt: [GenotypeAllele::REF, GenotypeAllele::REF],
-                    phased: false,
-                    gq: Some(50),
-                    dp: Some(28),
-                    ad: smallvec![28, 0],
-                    vaf: smallvec![],
-                    pl: smallvec![0, 60, 600],
+                samples: vec![
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+                        phased: false,
+                        gq: Some(45),
+                        dp: Some(30),
+                        ad: smallvec![15, 15],
+                        vaf: smallvec![0.5],
+                        pl: smallvec![45, 0, 50],
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::REF],
+                        phased: false,
+                        gq: Some(50),
+                        dp: Some(28),
+                        ad: smallvec![28, 0],
+                        vaf: smallvec![],
+                        pl: smallvec![0, 60, 600],
+                    },
+                ],
+                info_dp: 58,
+                info_an: 4,
+                info_ac: smallvec![1],
+            };
+
+            let rec2 = MergedSiteRecord {
+                site: UnifiedSite {
+                    pos: 50_000,
+                    ref_allele: smallvec![b'C'],
+                    alt_alleles: smallvec![smallvec![b'T']],
+                    qual: 80.0,
                 },
-            ],
-            info_dp: 58,
-            info_an: 4,
-            info_ac: smallvec![1],
-        };
+                samples: vec![
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+                        phased: false,
+                        gq: None,
+                        dp: None,
+                        ad: smallvec![],
+                        vaf: smallvec![],
+                        pl: smallvec![],
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+                        phased: true,
+                        gq: Some(60),
+                        dp: Some(40),
+                        ad: smallvec![0, 40],
+                        vaf: smallvec![1.0],
+                        pl: smallvec![800, 120, 0],
+                    },
+                ],
+                info_dp: 40,
+                info_an: 2,
+                info_ac: smallvec![2],
+            };
 
-        let rec2 = MergedSiteRecord {
-            site: UnifiedSite {
-                pos: 200,
-                ref_allele: smallvec![b'C'],
-                alt_alleles: smallvec![smallvec![b'T']],
-                qual: 80.0,
-            },
-            samples: vec![
-                SampleGenotypeCall {
-                    gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
-                    phased: false,
-                    gq: None,
-                    dp: None,
-                    ad: smallvec![],
-                    vaf: smallvec![],
-                    pl: smallvec![],
-                },
-                SampleGenotypeCall {
-                    gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-                    phased: true,
-                    gq: Some(60),
-                    dp: Some(40),
-                    ad: smallvec![0, 40],
-                    vaf: smallvec![1.0],
-                    pl: smallvec![800, 120, 0],
-                },
-            ],
-            info_dp: 40,
-            info_an: 2,
-            info_ac: smallvec![2],
-        };
+            // Compress two windows independently and concatenate them with on-the-fly indexing
+            let chunk1 = encode_indexed_window_records("chr1", &[rec1], true)?;
+            let chunk2 = encode_indexed_window_records("chr1", &[rec2], true)?;
 
-        // Compress two windows independently and concatenate them
-        let chunk1 = encode_window_records("chr1", &[rec1], true)?;
-        let chunk2 = encode_window_records("chr1", &[rec2], true)?;
+            writer.write_encoded_window("chr1", &chunk1)?;
+            writer.write_encoded_window("chr1", &chunk2)?;
+            let idx_path = writer.finish_with_index()?.expect("expected index path");
+            assert!(idx_path.exists());
 
-        writer.write_window_chunk(&chunk1)?;
-        writer.write_window_chunk(&chunk2)?;
-        writer.finish()?;
+            // 1. Decompress the entire concatenated BGZF file
+            let mut reader = bgzf::io::Reader::new(File::open(&out_path)?);
+            let mut decompressed = String::new();
+            reader.read_to_string(&mut decompressed)?;
 
-        // Now decompress the concatenated BGZF file with noodles::bgzf::io::Reader
-        let mut reader = bgzf::io::Reader::new(File::open(&out_path)?);
-        let mut decompressed = String::new();
-        reader.read_to_string(&mut decompressed)?;
+            assert!(decompressed.contains("##fileformat=VCFv4.2\n"));
+            assert!(decompressed.contains("##contig=<ID=chr1,length=100000>\n"));
+            assert!(decompressed.contains(
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG001\tHG002\n"
+            ));
+            assert!(decompressed.contains(
+                "chr1\t100\t.\tA\tG\t50.0\tPASS\tDP=58;AN=4;AC=1\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15:0.5:45,0,50\t0/0:50:28:28,0:.:0,60,600\n"
+            ));
+            assert!(decompressed.contains(
+                "chr1\t50000\t.\tC\tT\t80.0\tPASS\tDP=40;AN=2;AC=2\tGT:GQ:DP:AD:VAF:PL\t./.:.:.:.:.:.\t1|1:60:40:0,40:1:800,120,0\n"
+            ));
 
-        assert!(decompressed.contains("##fileformat=VCFv4.2\n"));
-        assert!(decompressed.contains("##contig=<ID=chr1,length=100000>\n"));
-        assert!(decompressed.contains("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG001\tHG002\n"));
-        assert!(decompressed.contains(
-            "chr1\t100\t.\tA\tG\t50.0\tPASS\tDP=58;AN=4;AC=1\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15:0.5:45,0,50\t0/0:50:28:28,0:.:0,60,600\n"
-        ));
-        assert!(decompressed.contains(
-            "chr1\t200\t.\tC\tT\t80.0\tPASS\tDP=40;AN=2;AC=2\tGT:GQ:DP:AD:VAF:PL\t./.:.:.:.:.:.\t1|1:60:40:0,40:1:800,120,0\n"
-        ));
+            // 2. Load the generated .tbi/.csi index via LoadedIndex and seek directly to window 2 (pos 50,000)
+            let loaded_idx = LoadedIndex::load_for_vcf(&out_path)?;
+            let chunks = loaded_idx.query_chunks("chr1", 49_000, 51_000)?;
+            assert!(!chunks.is_empty());
+
+            let mut seek_reader = bgzf::io::Reader::new(File::open(&out_path)?);
+            seek_reader.seek(chunks[0].start())?;
+            let mut line = String::new();
+            seek_reader.read_line(&mut line)?;
+            assert!(
+                line.starts_with("chr1\t50000\t.\tC\tT\t"),
+                "expected to seek directly to chr1:50000, got: {}",
+                line
+            );
+        }
 
         Ok(())
     }
