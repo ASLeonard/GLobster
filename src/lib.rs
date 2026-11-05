@@ -13,11 +13,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use rayon::prelude::*;
 
-use crate::genotyper::{DefaultDeepVariantAggregator, genotype_window};
-use crate::index::{load_cohort_metadata, plan_macro_regions, read_sample_macro_region};
+use crate::genotyper::{DefaultDeepVariantAggregator, genotype_window_filtered};
+use crate::index::{
+    TargetRegions, load_cohort_metadata, plan_macro_regions_with_targets, read_sample_macro_region,
+};
 use crate::store::RegionStore;
 use crate::writer::{
-    CohortVcfWriter, EncodedWindowChunk, OutputIndexFormat, encode_indexed_window_records,
+    CohortVcfWriter, EncodedWindowChunk, OutputIndexFormat,
+    encode_indexed_window_records_for_format,
 };
 
 /// Maximum coordinate supported by the Tabix (`.tbi`) linear/binning index ($2^{29}$ bp).
@@ -32,6 +35,8 @@ pub struct MergeConfig {
     pub output_vcf: PathBuf,
     /// On-the-fly index format to write alongside `.vcf.gz` output (default: `Tbi`).
     pub index_format: OutputIndexFormat,
+    /// Optional target genomic regions (`-r` / `-R`) to restrict merging.
+    pub target_regions: Option<TargetRegions>,
     /// Genomic Macro-Region size in base pairs (default: 30,000,000 bp).
     pub macro_region_size: u32,
     /// Genomic Micro-Window size in base pairs (default: 100,000 bp).
@@ -46,6 +51,7 @@ impl Default for MergeConfig {
             input_gvcfs: Vec::new(),
             output_vcf: PathBuf::from("merged.vcf.gz"),
             index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
             macro_region_size: 30_000_000,
             window_size: 100_000,
             max_memtable_mb: 256,
@@ -66,10 +72,11 @@ pub struct MergeStats {
 /// Executes the end-to-end `GLobster` parallel Macro-Region gVCF merge pipeline.
 pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let cohort = load_cohort_metadata(&config.input_gvcfs)?;
-    let macro_regions = plan_macro_regions(
+    let macro_regions = plan_macro_regions_with_targets(
         &cohort.contigs,
         config.macro_region_size,
         config.window_size,
+        config.target_regions.as_ref(),
     );
 
     let sample_names: Vec<String> = cohort
@@ -96,7 +103,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         &sample_names,
         effective_index_format,
     )?;
-    let bgzf_compress = vcf_writer.is_bgzf_compressed();
+    let output_format = vcf_writer.output_format();
     let aggregator = DefaultDeepVariantAggregator;
 
     let mut total_variant_sites = 0usize;
@@ -136,23 +143,32 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             .into_par_iter()
             .map(|win_id| -> Result<(usize, EncodedWindowChunk)> {
                 let offset = (win_id - start_win) as usize;
-                if !window_has_variants[offset].load(Ordering::Relaxed) {
+                if !window_has_variants[offset].load(Ordering::Relaxed)
+                    || !region.window_overlaps_targets(win_id)
+                {
                     return Ok((0, EncodedWindowChunk::default()));
                 }
 
                 let (win_start, win_end) = region.window_bounds(win_id);
+                let win_targets = region.window_target_intervals(win_id);
                 let sample_buffers =
                     store.load_window(region.contig_id, win_id, cohort.samples.len())?;
-                let merged_records =
-                    genotype_window(&sample_buffers, win_start, win_end, &aggregator);
+                let merged_records = genotype_window_filtered(
+                    &sample_buffers,
+                    win_start,
+                    win_end,
+                    win_targets.as_deref(),
+                    &aggregator,
+                );
                 if merged_records.is_empty() {
                     return Ok((0, EncodedWindowChunk::default()));
                 }
                 let site_count = merged_records.len();
-                let encoded = encode_indexed_window_records(
+                let encoded = encode_indexed_window_records_for_format(
+                    region.contig_id,
                     &region.contig_name,
                     &merged_records,
-                    bgzf_compress,
+                    output_format,
                 )?;
                 Ok((site_count, encoded))
             })
@@ -241,9 +257,10 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         write_indexed_gvcf_from_str(&s3_path, s3_vcf)?;
 
         let config = MergeConfig {
-            input_gvcfs: vec![s1_path, s2_path, s3_path],
+            input_gvcfs: vec![s1_path.clone(), s2_path.clone(), s3_path.clone()],
             output_vcf: out_path.clone(),
             index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
             macro_region_size: 200_000,
             window_size: 100_000,
             max_memtable_mb: 32,
@@ -290,6 +307,77 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         assert_eq!(
             data_lines[1],
             "chr1\t120000\t.\tG\tT\t90.0\tPASS\tDP=94;AN=6;AC=2\tGT:GQ:DP:AD:VAF:PL\t0/0:45:24:.:.:0,45,450\t1/1:60:40:0,40:1:900,120,0\t0/0:50:30:.:.:0,65,650"
+        );
+
+        // Now test target region filtering (-r / -R): restrict strictly to chr1:115000-125000
+        let filtered_out_path = dir.path().join("cohort.filtered.vcf.gz");
+        let mut target_regions = TargetRegions::new();
+        target_regions.add_region_str("chr1:115000-125000")?;
+
+        let filtered_config = MergeConfig {
+            input_gvcfs: vec![s1_path.clone(), s2_path.clone(), s3_path.clone()],
+            output_vcf: filtered_out_path.clone(),
+            index_format: OutputIndexFormat::Tbi,
+            target_regions: Some(target_regions.clone()),
+            macro_region_size: 200_000,
+            window_size: 100_000,
+            max_memtable_mb: 32,
+        };
+        let filtered_stats = run_merge_pipeline(&filtered_config)?;
+        assert_eq!(filtered_stats.num_macro_regions, 1); // chr2 skipped completely
+        assert_eq!(filtered_stats.total_variant_sites, 1); // only chr1:120000 emitted
+
+        let mut f_reader = bgzf::io::Reader::new(File::open(&filtered_out_path)?);
+        let mut f_text = String::new();
+        f_reader.read_to_string(&mut f_text)?;
+        let f_lines: Vec<&str> = f_text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(f_lines.len(), 1);
+        assert_eq!(f_lines[0], data_lines[1]);
+
+        // Also test BCF2 (.bcf) end-to-end output + on-the-fly .bcf.csi index
+        let bcf_out_path = dir.path().join("cohort.bcf");
+        let bcf_config = MergeConfig {
+            input_gvcfs: vec![s1_path, s2_path, s3_path],
+            output_vcf: bcf_out_path.clone(),
+            index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
+            macro_region_size: 200_000,
+            window_size: 100_000,
+            max_memtable_mb: 32,
+        };
+        let bcf_stats = run_merge_pipeline(&bcf_config)?;
+        assert_eq!(bcf_stats.total_variant_sites, 2);
+        let bcf_idx = bcf_stats.output_index_path.expect("expected .bcf.csi index");
+        assert!(bcf_idx.exists());
+        assert!(bcf_idx.to_string_lossy().ends_with(".bcf.csi"));
+
+        let mut bcf_reader = noodles::bcf::io::Reader::new(File::open(&bcf_out_path)?);
+        let bcf_header = bcf_reader.read_header()?;
+        assert_eq!(bcf_header.sample_names().len(), 3);
+        let bcf_records: Vec<_> = bcf_reader
+            .records()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(bcf_records.len(), 2);
+
+        // Convert decoded BCF2 records back to VCF text via noodles::vcf::io::Writer and verify exact match
+        use noodles::vcf::variant::io::Write as _;
+        let mut vcf_reencoded = Vec::new();
+        {
+            let mut vcf_writer = noodles::vcf::io::Writer::new(&mut vcf_reencoded);
+            for bcf_rec in &bcf_records {
+                let rec_buf =
+                    noodles::vcf::variant::RecordBuf::try_from_variant_record(&bcf_header, bcf_rec)?;
+                vcf_writer.write_variant_record(&bcf_header, &rec_buf)?;
+            }
+        }
+        let bcf_as_vcf_text = String::from_utf8(vcf_reencoded)?;
+        let bcf_as_vcf_lines: Vec<&str> = bcf_as_vcf_text.lines().collect();
+        assert_eq!(bcf_as_vcf_lines.len(), 2);
+        assert!(
+            bcf_as_vcf_lines[0].starts_with("chr1\t1000\t.\tAC\tGC,A\t72\tPASS\tDP=92;AN=6;AC=1,1\tGT:GQ:DP:AD:VAF:PL\t")
+        );
+        assert!(
+            bcf_as_vcf_lines[1].starts_with("chr1\t120000\t.\tG\tT\t90\tPASS\tDP=94;AN=6;AC=2\tGT:GQ:DP:AD:VAF:PL\t")
         );
 
         Ok(())

@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use globster::index::TargetRegions;
 use globster::writer::OutputIndexFormat;
 use globster::{MergeConfig, run_merge_pipeline};
 
@@ -19,15 +20,23 @@ struct Cli {
     #[arg(short = 'L', long = "file-list", value_name = "FILE")]
     file_list: Option<PathBuf>,
 
-    /// Output population VCF file path (`.vcf.gz` / `.bgz` for BGZF-compressed, `.vcf` for uncompressed).
+    /// Output population VCF/BCF file path (`.vcf.gz` / `.bgz` for BGZF-compressed VCF, `.bcf` for BCF2, `.vcf` for uncompressed).
     #[arg(short = 'o', long = "output", value_name = "PATH")]
     output: PathBuf,
+
+    /// Restrict merge to comma-separated target genomic regions (e.g., `chr1`, `chr1:1000-2000`, `chr1:1000,chr2:500-900`).
+    #[arg(short = 'r', long = "regions", value_name = "REGIONS")]
+    regions: Option<String>,
+
+    /// Restrict merge to target genomic regions listed in a BED file (0-based half-open) or region list file.
+    #[arg(short = 'R', long = "regions-file", value_name = "FILE")]
+    regions_file: Option<PathBuf>,
 
     /// Write a CSI (`.csi`) index instead of the default Tabix (`.tbi`) index for `.vcf.gz` output.
     #[arg(long = "csi", conflicts_with = "no_index")]
     csi: bool,
 
-    /// Disable on-the-fly `.tbi`/`.csi` index generation for `.vcf.gz` output.
+    /// Disable on-the-fly `.tbi`/`.csi` index generation for `.vcf.gz` / `.bcf` output.
     #[arg(long = "no-index")]
     no_index: bool,
 
@@ -66,6 +75,23 @@ fn collect_input_paths(cli: &Cli) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+fn collect_target_regions(cli: &Cli) -> Result<Option<TargetRegions>> {
+    if cli.regions.is_none() && cli.regions_file.is_none() {
+        return Ok(None);
+    }
+    let mut targets = TargetRegions::new();
+    if let Some(specs) = &cli.regions {
+        targets.add_region_str(specs)?;
+    }
+    if let Some(path) = &cli.regions_file {
+        targets.add_bed_file(path)?;
+    }
+    if targets.is_empty() {
+        bail!("no valid target intervals found in --regions / --regions-file");
+    }
+    Ok(Some(targets))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -79,6 +105,7 @@ fn main() -> Result<()> {
     }
 
     let input_gvcfs = collect_input_paths(&cli)?;
+    let target_regions = collect_target_regions(&cli)?;
     let index_format = if cli.no_index {
         OutputIndexFormat::None
     } else if cli.csi {
@@ -90,6 +117,7 @@ fn main() -> Result<()> {
         input_gvcfs,
         output_vcf: cli.output.clone(),
         index_format,
+        target_regions,
         macro_region_size: cli.macro_region_size,
         window_size: cli.window_size,
         max_memtable_mb: cli.memtable_mb,
@@ -143,6 +171,29 @@ mod tests {
                 PathBuf::from("/tmp/b.g.vcf.gz")
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_cli_target_regions_parsing() -> Result<()> {
+        let dir = tempdir()?;
+        let bed_path = dir.path().join("targets.bed");
+        fs::write(&bed_path, "chr1\t999\t2000\n")?;
+
+        let cli = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-r",
+            "chr2:5000-6000",
+            "-R",
+            bed_path.to_str().unwrap(),
+            "-o",
+            "out.bcf",
+        ]);
+        let targets = collect_target_regions(&cli)?.expect("expected targets");
+        assert!(targets.contains_contig("chr1"));
+        assert!(targets.contains_contig("chr2"));
+        assert!(!targets.contains_contig("chr3"));
         Ok(())
     }
 }

@@ -73,8 +73,9 @@ Within each 100 kb Micro-Window:
      $$\text{PL}^{\text{cohort}}_s(\text{idx}(j, k)) = \text{PL}^{(s)}\!\left(\frac{v(v+1)}{2} + u\right), \quad u = \min(\text{map}_s[j], \text{map}_s[k]),\; v = \max(\text{map}_s[j], \text{map}_s[k])$$
 
 ### Pillar 5: Parallel BGZF Compression, Zero-Copy Concatenation & On-the-Fly Indexing
-- Worker threads format their assigned 100 kb Micro-Window into VCF text (using fast `itoa` integer formatting and a reusable single-record buffer), compress the buffer into valid RFC 1952 BGZF blocks on the worker thread, and record each site's worker-local BGZF `VirtualPosition` span.
-- The ordered writer thread receives compressed `EncodedWindowChunk`s in window sequence, shifts each site's local virtual position by the running compressed file byte offset (`shift_virtual_position`), feeds the global `Chunk` into a Tabix (`.tbi`) or CSI (`.csi`) indexer on the fly, and appends the pre-compressed bytes directly to the output file with `write_all()`.
+- Worker threads encode their assigned 100 kb Micro-Window into either VCF v4.2 text (`.vcf.gz` / `.vcf`) or binary BCF v2.2 records (`.bcf`), compress the buffer into valid RFC 1952 BGZF blocks on the worker thread, and record each site's worker-local BGZF `VirtualPosition` span.
+- Output format (`OutputFormat::VcfText`, `OutputFormat::VcfBgzf`, `OutputFormat::Bcf`) is automatically detected by `CohortVcfWriter` from the output path extension (`.bcf` vs `.vcf.gz`/`.bgz` vs `.vcf`).
+- The ordered writer thread receives compressed `EncodedWindowChunk`s in window sequence, shifts each site's local virtual position by the running compressed file byte offset (`shift_virtual_position`), feeds the global `Chunk` into a Tabix (`.tbi`) or CSI (`.csi`) indexer on the fly (automatically using `.bcf.csi` for `.bcf`), and appends the pre-compressed bytes directly to the output file with `write_all()`.
 
 ---
 

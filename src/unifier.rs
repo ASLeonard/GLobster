@@ -1,3 +1,4 @@
+use crate::index::TargetInterval;
 use crate::pl::normalize_allele;
 use crate::schema::{AlleleBytes, FilterStatus, PackedWindowBuffer, VariantRecord};
 use smallvec::SmallVec;
@@ -49,6 +50,24 @@ pub fn unify_window_sites(
     window_start: u32,
     window_end: u32,
 ) -> Vec<UnifiedSite> {
+    unify_window_sites_filtered(sample_windows, window_start, window_end, None)
+}
+
+/// Discovers and unifies cohort variant sites within `[window_start, window_end]`, optionally
+/// filtering emitted sites to those whose reference span `[pos, end_pos()]` overlaps at least
+/// one interval in `target_intervals`.
+pub fn unify_window_sites_filtered(
+    sample_windows: &[PackedWindowBuffer],
+    window_start: u32,
+    window_end: u32,
+    target_intervals: Option<&[TargetInterval]>,
+) -> Vec<UnifiedSite> {
+    if let Some(ivs) = target_intervals {
+        if ivs.is_empty() {
+            return Vec::new();
+        }
+    }
+
     // Map from `pos` -> list of references to qualifying `VariantRecord`s at `pos`
     let mut site_records: BTreeMap<u32, SmallVec<[&VariantRecord; 4]>> = BTreeMap::new();
 
@@ -77,6 +96,13 @@ pub fn unify_window_sites(
                 max_qual = r.qual;
             }
         }
+        let site_end = pos + (longest_ref.len() as u32).saturating_sub(1);
+        if let Some(ivs) = target_intervals {
+            if !ivs.iter().any(|iv| iv.overlaps(pos, site_end)) {
+                continue;
+            }
+        }
+
         let cohort_ref = AlleleBytes::from_slice(longest_ref);
 
         // 2. Normalize (right-pad) and deduplicate concrete ALT alleles

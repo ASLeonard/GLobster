@@ -36,13 +36,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Two-Pointer Sample Sweep Genotyper & Modular `FormatAggregator` (`src/genotyper.rs`)**:
   - Cache-local two-pointer forward sweep (`genotype_window`) over each sample's sorted variants and reference blocks.
   - Pluggable `FormatAggregator` trait (`DefaultDeepVariantAggregator`) isolating `GT`, `GQ`, `DP`/`MIN_DP`, `AD`, `VAF`, and `PL` population rules.
-- **In-Memory Tabix/CSI Index Loader & Virtual-Offset Reader (`src/index.rs`)**:
+- **In-Memory Tabix/CSI Index Loader, Virtual-Offset Reader & Target Region Filtering (`src/index.rs`)**:
   - Automatic `.tbi` and `.csi` index loading (`LoadedIndex`) into memory to avoid file-descriptor exhaustion on 1,000+ sample cohorts.
-  - Coalesced BGZF virtual-offset chunk querying and Macro-Region scheduling (`plan_macro_regions`, `read_sample_macro_region`).
-- **Fast VCF Serializer, Parallel BGZF Block Compressor & On-the-Fly Indexer (`src/writer.rs`)**:
-  - Zero-allocation integer (`itoa`) and float (`ryu`) VCF record formatting (`format_site_record`).
-  - Worker-thread BGZF frame compression (`encode_indexed_window_records`) capturing per-record local BGZF `VirtualPosition` spans.
-  - Sequential block concatenation (`CohortVcfWriter`) with on-the-fly `.tbi` (Tabix) and `.csi` (CSI) index generation via virtual-offset shifting (`shift_virtual_position`), plus automatic `.tbi` $\to$ `.csi` promotion for contigs $> 2^{29}$ bp.
+  - Coalesced BGZF virtual-offset chunk querying and Macro-Region scheduling (`plan_macro_regions`, `plan_macro_regions_with_targets`, `read_sample_macro_region`).
+  - Target genomic interval and BED file filtering (`TargetRegions`, `TargetInterval`) supporting `-r` / `--regions` (`chr1`, `chr1:1000-2000`, `chr1:1000`, `chr1:1000-`) and `-R` / `--regions-file` (0-based half-open `.bed` files), skipping off-target contigs, macro-regions, micro-windows, and BGZF chunks.
+- **Fast VCF/BCF2 Serializer, Parallel BGZF Block Compressor & On-the-Fly Indexer (`src/writer.rs`)**:
+  - Automatic output format detection (`OutputFormat::from_path`) for `.bcf` (binary BCF v2.2), `.vcf.gz` / `.bgz` (BGZF-compressed VCF v4.2), and `.vcf` (uncompressed VCF v4.2).
+  - Zero-allocation integer (`itoa`) and float (`ryu`) VCF record formatting (`format_site_record`) and direct binary BCF v2.2 record encoding (`format_bcf_header`, `format_bcf_site_record`).
+  - Worker-thread BGZF frame compression (`encode_indexed_window_records_for_format`) capturing per-record local BGZF `VirtualPosition` spans for both `.vcf.gz` and `.bcf`.
+  - Sequential block concatenation (`CohortVcfWriter`) with on-the-fly `.tbi` (Tabix) and `.csi` (CSI) index generation via virtual-offset shifting (`shift_virtual_position`), automatic `.bcf.csi` indexing for `.bcf` outputs, and automatic `.tbi` $\to$ `.csi` promotion for contigs $> 2^{29}$ bp.
 - **Parallel Pipeline Coordinator & CLI (`src/lib.rs`, `src/main.rs`)**:
-  - End-to-end Rayon-parallel Macro-Region pipeline (`run_merge_pipeline`) with sparse empty-window skipping.
-  - Command-line interface (`globster`) supporting positional `.g.vcf.gz` inputs, `--file-list` (`-L`), `--output` (`-o`), `--csi`, `--no-index`, `--threads` (`-t`), `--macro-region-size`, `--window-size`, and `--memtable-mb`.
+  - End-to-end Rayon-parallel Macro-Region pipeline (`run_merge_pipeline`) with sparse empty-window and target-region skipping.
+  - Command-line interface (`globster`) supporting positional `.g.vcf.gz` inputs, `--file-list` (`-L`), `--output` (`-o`), `--regions` (`-r`), `--regions-file` (`-R`), `--csi`, `--no-index`, `--threads` (`-t`), `--macro-region-size`, `--window-size`, and `--memtable-mb`.

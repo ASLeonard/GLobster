@@ -1,9 +1,10 @@
+use crate::index::TargetInterval;
 use crate::pl::{
     aggregate_ref_blocks, allele_matches_padded, diploid_pl_count, project_ref_block_pl,
     project_variant_record_pl,
 };
 use crate::schema::{GenotypeAllele, PackedWindowBuffer, RefBlock, VariantRecord};
-use crate::unifier::{UnifiedSite, unify_window_sites};
+use crate::unifier::{UnifiedSite, unify_window_sites_filtered};
 use smallvec::SmallVec;
 
 /// Squared-off genotype and FORMAT fields for a single sample at a [`UnifiedSite`].
@@ -156,7 +157,20 @@ pub fn genotype_window<A: FormatAggregator>(
     window_end: u32,
     aggregator: &A,
 ) -> Vec<MergedSiteRecord> {
-    let unified_sites = unify_window_sites(sample_windows, window_start, window_end);
+    genotype_window_filtered(sample_windows, window_start, window_end, None, aggregator)
+}
+
+/// Performs a two-pointer forward sweep over all samples in a Micro-Window `[window_start, window_end]`,
+/// optionally restricting emitted cohort sites to those overlapping `target_intervals`.
+pub fn genotype_window_filtered<A: FormatAggregator>(
+    sample_windows: &[PackedWindowBuffer],
+    window_start: u32,
+    window_end: u32,
+    target_intervals: Option<&[TargetInterval]>,
+    aggregator: &A,
+) -> Vec<MergedSiteRecord> {
+    let unified_sites =
+        unify_window_sites_filtered(sample_windows, window_start, window_end, target_intervals);
     if unified_sites.is_empty() {
         return Vec::new();
     }

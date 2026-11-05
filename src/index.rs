@@ -154,6 +154,219 @@ pub struct CohortMetadata {
     pub contigs: Vec<ContigInfo>,
 }
 
+/// A 1-based closed genomic interval `[start, end]` on a single contig.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TargetInterval {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl TargetInterval {
+    #[inline]
+    pub fn overlaps(&self, start: u32, end: u32) -> bool {
+        self.start <= end && self.end >= start
+    }
+}
+
+/// Target genomic regions grouped by contig name, with intervals sorted and coalesced
+/// (non-overlapping and non-adjacent) per contig.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetRegions {
+    by_contig: HashMap<String, Vec<TargetInterval>>,
+}
+
+impl TargetRegions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_contig.is_empty()
+    }
+
+    pub fn contains_contig(&self, contig_name: &str) -> bool {
+        self.by_contig
+            .get(contig_name)
+            .is_some_and(|ivs| !ivs.is_empty())
+    }
+
+    pub fn contig_intervals(&self, contig_name: &str) -> Option<&[TargetInterval]> {
+        self.by_contig.get(contig_name).map(|v| v.as_slice())
+    }
+
+    /// Inserts a 1-based closed interval `[start, end]` on `contig` and coalesces overlapping
+    /// or adjacent intervals on that contig.
+    pub fn add_interval(&mut self, contig: impl Into<String>, start: u32, end: u32) -> Result<()> {
+        let contig = contig.into();
+        if contig.is_empty() {
+            bail!("target region contig name cannot be empty");
+        }
+        if start == 0 {
+            bail!(
+                "target region start coordinate must be >= 1 (1-based closed) on contig '{}'",
+                contig
+            );
+        }
+        if end < start {
+            bail!(
+                "target region end ({}) is less than start ({}) on contig '{}'",
+                end,
+                start,
+                contig
+            );
+        }
+
+        let list = self.by_contig.entry(contig).or_default();
+        list.push(TargetInterval { start, end });
+        Self::coalesce_in_place(list);
+        Ok(())
+    }
+
+    /// Parses one or more comma-separated 1-based region specifications:
+    /// - `chr1` (entire contig `1..=u32::MAX`)
+    /// - `chr1:1000-2000` (1-based closed interval `1000..=2000`)
+    /// - `chr1:1000` (single 1-based locus `1000..=1000`)
+    /// - `chr1:1000-` (open-ended interval `1000..=u32::MAX`)
+    pub fn add_region_str(&mut self, specs: &str) -> Result<()> {
+        for raw_token in specs.split(',') {
+            let token = raw_token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if let Some((contig_part, coord_part)) = token.rsplit_once(':') {
+                let clean_coord = coord_part.replace('_', "");
+                if let Some((start_s, end_s)) = clean_coord.split_once('-') {
+                    if let Ok(start) = start_s.parse::<u32>() {
+                        let end = if end_s.is_empty() {
+                            u32::MAX
+                        } else {
+                            end_s.parse::<u32>().with_context(|| {
+                                format!("invalid end coordinate in region '{}'", token)
+                            })?
+                        };
+                        self.add_interval(contig_part, start, end)?;
+                        continue;
+                    }
+                } else if let Ok(pos) = clean_coord.parse::<u32>() {
+                    self.add_interval(contig_part, pos, pos)?;
+                    continue;
+                }
+                bail!("invalid genomic region specification '{}'", token);
+            } else {
+                self.add_interval(token, 1, u32::MAX)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads target intervals from a BED file (0-based half-open `chrom\tstart\tend`) or
+    /// line-based region file (`chr1:1000-2000`).
+    pub fn add_bed_file(&mut self, path: &Path) -> Result<()> {
+        let file = File::open(path)
+            .with_context(|| format!("failed to open regions file {}", path.display()))?;
+        self.add_bed_reader(BufReader::new(file))
+            .with_context(|| format!("failed parsing regions file {}", path.display()))
+    }
+
+    /// Reads target intervals from a buffered reader in BED format (0-based half-open
+    /// `chrom\tstart\tend`) or 1-column region strings (`chr1:1000-2000`).
+    pub fn add_bed_reader<R: BufRead>(&mut self, reader: R) -> Result<()> {
+        for (line_idx, line_res) in reader.lines().enumerate() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("track ")
+                || trimmed.starts_with("track\t")
+                || trimmed.starts_with("browser ")
+                || trimmed.starts_with("browser\t")
+            {
+                continue;
+            }
+            let fields: Vec<&str> = trimmed.split_whitespace().collect();
+            if fields.len() == 1 {
+                self.add_region_str(fields[0])
+                    .with_context(|| format!("line {}", line_idx + 1))?;
+            } else if fields.len() >= 3 {
+                let chrom = fields[0];
+                let start_0: u32 = fields[1].parse().with_context(|| {
+                    format!(
+                        "invalid 0-based BED start '{}' at line {}",
+                        fields[1],
+                        line_idx + 1
+                    )
+                })?;
+                let end_0: u32 = fields[2].parse().with_context(|| {
+                    format!(
+                        "invalid 0-based BED end '{}' at line {}",
+                        fields[2],
+                        line_idx + 1
+                    )
+                })?;
+                if end_0 <= start_0 {
+                    bail!(
+                        "invalid BED interval {}:{}-{} at line {} (end must be > start)",
+                        chrom,
+                        start_0,
+                        end_0,
+                        line_idx + 1
+                    );
+                }
+                let start_1 = start_0.saturating_add(1);
+                let end_1 = end_0;
+                self.add_interval(chrom, start_1, end_1)?;
+            } else {
+                bail!(
+                    "expected BED line with >= 3 columns or region spec at line {}: '{}'",
+                    line_idx + 1,
+                    trimmed
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns all target intervals on `contig_name` overlapping `[start, end]`, clamped to `[start, end]`.
+    pub fn clipped_intervals(
+        &self,
+        contig_name: &str,
+        start: u32,
+        end: u32,
+    ) -> Vec<TargetInterval> {
+        let Some(intervals) = self.by_contig.get(contig_name) else {
+            return Vec::new();
+        };
+        intervals
+            .iter()
+            .filter(|iv| iv.overlaps(start, end))
+            .map(|iv| TargetInterval {
+                start: iv.start.max(start),
+                end: iv.end.min(end),
+            })
+            .collect()
+    }
+
+    fn coalesce_in_place(intervals: &mut Vec<TargetInterval>) {
+        if intervals.len() <= 1 {
+            return;
+        }
+        intervals.sort_unstable();
+        let mut write_idx = 0usize;
+        for read_idx in 1..intervals.len() {
+            let next = intervals[read_idx];
+            if next.start <= intervals[write_idx].end.saturating_add(1) {
+                if next.end > intervals[write_idx].end {
+                    intervals[write_idx].end = next.end;
+                }
+            } else {
+                write_idx += 1;
+                intervals[write_idx] = next;
+            }
+        }
+        intervals.truncate(write_idx + 1);
+    }
+}
+
 /// A scheduled genomic Macro-Region (e.g., 30 Mb on a single contig) processed as an independent batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacroRegion {
@@ -162,6 +375,9 @@ pub struct MacroRegion {
     pub start: u32,
     pub end: u32,
     pub window_size: u32,
+    /// Optional sorted, coalesced 1-based closed target intervals clipped to `[self.start, self.end]`.
+    /// When `None`, the entire `[self.start, self.end]` macro-region is targeted.
+    pub target_intervals: Option<Vec<TargetInterval>>,
 }
 
 impl MacroRegion {
@@ -180,6 +396,32 @@ impl MacroRegion {
         let win_start = (window_id * self.window_size + 1).max(self.start);
         let win_end = ((window_id + 1) * self.window_size).min(self.end);
         (win_start, win_end)
+    }
+
+    /// Returns true if `window_id` overlaps at least one target interval (or if no target filter is active).
+    #[inline]
+    pub fn window_overlaps_targets(&self, window_id: u32) -> bool {
+        let Some(targets) = &self.target_intervals else {
+            return true;
+        };
+        let (win_start, win_end) = self.window_bounds(window_id);
+        targets.iter().any(|iv| iv.overlaps(win_start, win_end))
+    }
+
+    /// Returns the target intervals clipped to `window_id`'s bounds, or `None` if no target filter is active.
+    pub fn window_target_intervals(&self, window_id: u32) -> Option<Vec<TargetInterval>> {
+        let targets = self.target_intervals.as_ref()?;
+        let (win_start, win_end) = self.window_bounds(window_id);
+        Some(
+            targets
+                .iter()
+                .filter(|iv| iv.overlaps(win_start, win_end))
+                .map(|iv| TargetInterval {
+                    start: iv.start.max(win_start),
+                    end: iv.end.min(win_end),
+                })
+                .collect(),
+        )
     }
 }
 
@@ -327,6 +569,17 @@ pub fn plan_macro_regions(
     macro_region_size: u32,
     window_size: u32,
 ) -> Vec<MacroRegion> {
+    plan_macro_regions_with_targets(contigs, macro_region_size, window_size, None)
+}
+
+/// Plans non-overlapping `MacroRegion`s across contigs, optionally restricting scheduled
+/// macro-regions to those overlapping `targets`.
+pub fn plan_macro_regions_with_targets(
+    contigs: &[ContigInfo],
+    macro_region_size: u32,
+    window_size: u32,
+    targets: Option<&TargetRegions>,
+) -> Vec<MacroRegion> {
     assert!(window_size > 0, "window_size must be > 0");
     // Ensure macro_region_size is an exact multiple of window_size
     let aligned_macro_size = ((macro_region_size.max(window_size) + window_size - 1) / window_size)
@@ -334,6 +587,12 @@ pub fn plan_macro_regions(
 
     let mut regions = Vec::new();
     for contig in contigs {
+        if let Some(target_regions) = targets {
+            if !target_regions.contains_contig(&contig.name) {
+                continue;
+            }
+        }
+
         // Default to 250 Mb if contig length was not declared in ##contig=<ID=...,length=...>
         let total_len = contig.length.unwrap_or(250_000_000).max(1);
         let mut start = 1u32;
@@ -341,12 +600,28 @@ pub fn plan_macro_regions(
             let end = start
                 .saturating_add(aligned_macro_size - 1)
                 .min(total_len);
+            let target_intervals = match targets {
+                Some(target_regions) => {
+                    let clipped = target_regions.clipped_intervals(&contig.name, start, end);
+                    if clipped.is_empty() {
+                        if end == total_len {
+                            break;
+                        }
+                        start = end + 1;
+                        continue;
+                    }
+                    Some(clipped)
+                }
+                None => None,
+            };
+
             regions.push(MacroRegion {
                 contig_id: contig.id,
                 contig_name: contig.name.clone(),
                 start,
                 end,
                 window_size,
+                target_intervals,
             });
             if end == total_len {
                 break;
@@ -364,12 +639,30 @@ pub fn read_sample_macro_region(
     sample: &SampleDataset,
     region: &MacroRegion,
 ) -> Result<Vec<(u32, PackedWindowBuffer)>> {
-    let chunks = sample
-        .index
-        .query_chunks(&region.contig_name, region.start, region.end)?;
+    let chunks = match &region.target_intervals {
+        None => sample
+            .index
+            .query_chunks(&region.contig_name, region.start, region.end)?,
+        Some(intervals) => {
+            let mut all_chunks = Vec::new();
+            for iv in intervals {
+                let sub = sample
+                    .index
+                    .query_chunks(&region.contig_name, iv.start, iv.end)?;
+                all_chunks.extend(sub);
+            }
+            coalesce_chunks(&mut all_chunks)
+        }
+    };
     if chunks.is_empty() {
         return Ok(Vec::new());
     }
+    let effective_end = region
+        .target_intervals
+        .as_ref()
+        .and_then(|ivs| ivs.last().map(|iv| iv.end))
+        .unwrap_or(region.end)
+        .min(region.end);
 
     let file = File::open(&sample.vcf_path)
         .with_context(|| format!("failed to open {}", sample.vcf_path.display()))?;
@@ -418,14 +711,14 @@ pub fn read_sample_macro_region(
 
             match parse_gvcf_line(line_slice)? {
                 Some(ParsedGvcfRecord::RefBlock { block: rb, .. }) => {
-                    if rb.start > region.end {
+                    if rb.start > effective_end {
                         // Coordinate-sorted within contig: can stop reading this chunk
                         break;
                     }
                     packer.push_ref_block(rb);
                 }
                 Some(ParsedGvcfRecord::Variant { record: var, .. }) => {
-                    if var.pos > region.end {
+                    if var.pos > effective_end {
                         break;
                     }
                     packer.push_variant(var);
@@ -541,6 +834,70 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         assert_eq!(windows[1].1.ref_blocks.len(), 1);
         assert_eq!(windows[1].1.ref_blocks[0].start, 100_001);
         assert_eq!(windows[1].1.ref_blocks[0].end, 150_000);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_target_regions_parsing_coalescing_and_planning() -> Result<()> {
+        let mut targets = TargetRegions::new();
+        targets.add_region_str("chr1:1000-2000,chr1:1800-3000,chr1:3001,chr2:500_001-")?;
+
+        let bed_data = b"# comment\ntrack name=test\nchr1\t99\t200\nchr3\t0\t500\n";
+        targets.add_bed_reader(&bed_data[..])?;
+
+        // chr1 intervals: BED 0-based [99, 200) -> 1-based [100, 200]; [1000, 2000] + [1800, 3000] + [3001, 3001] -> [1000, 3001]
+        assert_eq!(
+            targets.contig_intervals("chr1"),
+            Some(&[
+                TargetInterval {
+                    start: 100,
+                    end: 200
+                },
+                TargetInterval {
+                    start: 1000,
+                    end: 3001
+                }
+            ][..])
+        );
+        assert_eq!(
+            targets.contig_intervals("chr3"),
+            Some(&[TargetInterval { start: 1, end: 500 }][..])
+        );
+
+        let contigs = vec![
+            ContigInfo {
+                id: 0,
+                name: "chr1".to_string(),
+                length: Some(500_000),
+            },
+            ContigInfo {
+                id: 1,
+                name: "chr2".to_string(),
+                length: Some(600_000),
+            },
+            ContigInfo {
+                id: 2,
+                name: "chr4".to_string(),
+                length: Some(100_000),
+            },
+        ];
+
+        // With 200kb macro-regions:
+        // - chr1 only overlaps macro-region 1..=200000 (skips 200001..=400000 and 400001..=500000)
+        // - chr2 only overlaps macro-region 400001..=600000 (since target starts at 500_000)
+        // - chr4 is skipped completely
+        let planned = plan_macro_regions_with_targets(&contigs, 200_000, 100_000, Some(&targets));
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].contig_name, "chr1");
+        assert_eq!((planned[0].start, planned[0].end), (1, 200_000));
+        assert!(planned[0].window_overlaps_targets(0));
+        assert!(!planned[0].window_overlaps_targets(1));
+
+        assert_eq!(planned[1].contig_name, "chr2");
+        assert_eq!((planned[1].start, planned[1].end), (400_001, 600_000));
+        assert!(!planned[1].window_overlaps_targets(4)); // 400001..=500000 overlaps at 500000! Wait: 400001..=500000 includes 500_000!
+        assert!(planned[1].window_overlaps_targets(5));
 
         Ok(())
     }
