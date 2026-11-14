@@ -253,6 +253,9 @@ pub fn format_vcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec
     out.extend_from_slice(
         b"##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele frequency for each ALT allele in the same order as listed\">\n",
     );
+    out.extend_from_slice(
+        b"##INFO=<ID=UNCALLED,Number=.,Type=String,Description=\"Uncalled candidate alternate alleles pruned from ALT\">\n",
+    );
     out.extend_from_slice(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
     out.extend_from_slice(
         b"##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Conditional genotype quality\">\n",
@@ -411,6 +414,15 @@ pub fn format_site_record(contig_name: &str, record: &MergedSiteRecord, out: &mu
             format_clean_float(af, &mut ryu_buf, out);
         }
     }
+    if !record.site.uncalled_alts.is_empty() {
+        out.extend_from_slice(b";UNCALLED=");
+        for (i, alt) in record.site.uncalled_alts.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(alt);
+        }
+    }
     out.push(b'\t');
 
     // FORMAT
@@ -544,8 +556,8 @@ pub fn format_window_records(contig_name: &str, records: &[MergedSiteRecord]) ->
 
 /// BCF v2.2 string map dictionary indices matching the deterministic header order in [`format_vcf_header`]:
 /// `0 = PASS`, `1 = RefCall`, `2 = LowQual`, `3 = LowDP`, `4 = LowCallRate`,
-/// `5 = DP`, `6 = NS`, `7 = AN`, `8 = AC`, `9 = AF`,
-/// `10 = GT`, `11 = GQ`, `12 = MIN_DP`, `13 = AD`, `14 = VAF`, `15 = PL`, `16 = FT`, `17 = PS`.
+/// `5 = DP`, `6 = NS`, `7 = AN`, `8 = AC`, `9 = AF`, `10 = UNCALLED`,
+/// `11 = GT`, `12 = GQ`, `13 = MIN_DP`, `14 = AD`, `15 = VAF`, `16 = PL`, `17 = FT`, `18 = PS`.
 const BCF_STR_PASS: u8 = 0;
 const BCF_STR_REF_CALL: u8 = 1;
 const BCF_STR_LOW_QUAL: u8 = 2;
@@ -556,14 +568,15 @@ const BCF_STR_NS: u8 = 6;
 const BCF_STR_AN: u8 = 7;
 const BCF_STR_AC: u8 = 8;
 const BCF_STR_AF: u8 = 9;
-const BCF_STR_GT: u8 = 10;
-const BCF_STR_GQ: u8 = 11;
-const BCF_STR_MIN_DP: u8 = 12;
-const BCF_STR_AD: u8 = 13;
-const BCF_STR_VAF: u8 = 14;
-const BCF_STR_PL: u8 = 15;
-const BCF_STR_FT: u8 = 16;
-const BCF_STR_PS: u8 = 17;
+const BCF_STR_UNCALLED: u8 = 10;
+const BCF_STR_GT: u8 = 11;
+const BCF_STR_GQ: u8 = 12;
+const BCF_STR_MIN_DP: u8 = 13;
+const BCF_STR_AD: u8 = 14;
+const BCF_STR_VAF: u8 = 15;
+const BCF_STR_PL: u8 = 16;
+const BCF_STR_FT: u8 = 17;
+const BCF_STR_PS: u8 = 18;
 
 const BCF_FLOAT_MISSING_BITS: u32 = 0x7f80_0001;
 const BCF_FLOAT_EOV_BITS: u32 = 0x7f80_0002;
@@ -751,8 +764,10 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
     out.extend_from_slice(&qual_rounded.to_le_bytes());
 
     // 5. n_info (u16) and n_allele (u16)
-    let n_info: u16 =
-        3 + u16::from(!record.info_ac.is_empty()) + u16::from(!record.info_af.is_empty());
+    let n_info: u16 = 3
+        + u16::from(!record.info_ac.is_empty())
+        + u16::from(!record.info_af.is_empty())
+        + u16::from(!record.site.uncalled_alts.is_empty());
     let n_allele: u16 = (1 + record.site.alt_alleles.len()) as u16;
     out.extend_from_slice(&n_info.to_le_bytes());
     out.extend_from_slice(&n_allele.to_le_bytes());
@@ -819,6 +834,24 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
         for &af in &record.info_af {
             let rounded = round_clean_float(af);
             out.extend_from_slice(&rounded.to_le_bytes());
+        }
+    }
+
+    if !record.site.uncalled_alts.is_empty() {
+        out.extend_from_slice(&[0x11, BCF_STR_UNCALLED]);
+        let total_len: usize = record
+            .site
+            .uncalled_alts
+            .iter()
+            .map(|a| a.len())
+            .sum::<usize>()
+            + record.site.uncalled_alts.len().saturating_sub(1);
+        write_bcf_type_descriptor(out, 7, total_len);
+        for (i, alt) in record.site.uncalled_alts.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(alt);
         }
     }
 
@@ -1249,6 +1282,7 @@ mod tests {
                     pos: 100,
                     ref_allele: smallvec![b'A'],
                     alt_alleles: smallvec![smallvec![b'G']],
+                    uncalled_alts: smallvec![],
                     qual: 50.0,
                 },
                 samples: vec![
@@ -1290,6 +1324,7 @@ mod tests {
                     pos: 50_000,
                     ref_allele: smallvec![b'C'],
                     alt_alleles: smallvec![smallvec![b'T']],
+                    uncalled_alts: smallvec![smallvec![b'A']],
                     qual: 80.0,
                 },
                 samples: vec![
@@ -1349,7 +1384,7 @@ mod tests {
                 "chr1\t100\t.\tA\tG\t50.0\tPASS\tDP=62;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:45:30:.:15,15:0.5:45,0,50:PASS\t0/0:50:32:28:28,0:.:0,60,600:PASS\n"
             ));
             assert!(decompressed.contains(
-                "chr1\t50000\t.\tC\tT\t80.0\tLowQual;LowCallRate\tDP=40;NS=1;AN=2;AC=2;AF=1\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t./.:.:.:.:.:.:.:.:.\t1|1:60:40:.:0,40:1:800,120,0:LowQual:50000\n"
+                "chr1\t50000\t.\tC\tT\t80.0\tLowQual;LowCallRate\tDP=40;NS=1;AN=2;AC=2;AF=1;UNCALLED=A\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t./.:.:.:.:.:.:.:.:.\t1|1:60:40:.:0,40:1:800,120,0:LowQual:50000\n"
             ));
 
             // 2. Load the generated .tbi/.csi index via LoadedIndex and seek directly to window 2 (pos 50,000)
@@ -1396,6 +1431,7 @@ mod tests {
                 pos: 100,
                 ref_allele: smallvec![b'A'],
                 alt_alleles: smallvec![smallvec![b'G']],
+                uncalled_alts: smallvec![],
                 qual: 50.0,
             },
             samples: vec![
@@ -1437,6 +1473,7 @@ mod tests {
                 pos: 50_000,
                 ref_allele: smallvec![b'C'],
                 alt_alleles: smallvec![smallvec![b'T']],
+                uncalled_alts: smallvec![smallvec![b'A']],
                 qual: 80.0,
             },
             samples: vec![

@@ -24,7 +24,7 @@ pub const fn diploid_pl_index(a: usize, b: usize) -> usize {
 }
 
 /// Checks whether a sample's local allele (`sample_alt` with `sample_ref`), when right-padded
-/// to match `cohort_ref`, is identical to `cohort_alt` without allocating.
+/// or right-trimmed to match `cohort_ref`, is identical to `cohort_alt` without allocating.
 #[inline]
 pub fn allele_matches_padded(
     sample_ref: &[u8],
@@ -32,22 +32,85 @@ pub fn allele_matches_padded(
     cohort_ref: &[u8],
     cohort_alt: &[u8],
 ) -> bool {
-    if sample_ref.len() > cohort_ref.len() {
-        return false;
-    }
-    // Symbolic alleles like `<*>` or `*` do not get right-padded with reference bases.
+    // Symbolic alleles like `<*>` or `*` do not get right-padded or right-trimmed with reference bases.
     if sample_alt.starts_with(b"<") || sample_alt == b"*" {
         return sample_alt == cohort_alt;
     }
-    let pad_len = cohort_ref.len() - sample_ref.len();
-    if cohort_alt.len() != sample_alt.len() + pad_len {
-        return false;
+    if sample_ref.len() <= cohort_ref.len() {
+        if !cohort_ref.starts_with(sample_ref) {
+            return false;
+        }
+        let pad_len = cohort_ref.len() - sample_ref.len();
+        if cohort_alt.len() != sample_alt.len() + pad_len {
+            return false;
+        }
+        if !cohort_alt.starts_with(sample_alt) {
+            return false;
+        }
+        let ref_suffix = &cohort_ref[sample_ref.len()..];
+        &cohort_alt[sample_alt.len()..] == ref_suffix
+    } else {
+        // `sample_ref` is longer than `cohort_ref` (e.g. after pruning an uncalled longer
+        // deletion from the sample record and right-trimming `cohort_ref`).
+        if !sample_ref.starts_with(cohort_ref) {
+            return false;
+        }
+        let trim_len = sample_ref.len() - cohort_ref.len();
+        if sample_alt.len() != cohort_alt.len() + trim_len {
+            return false;
+        }
+        if !sample_alt.starts_with(cohort_alt) {
+            return false;
+        }
+        let ref_suffix = &sample_ref[cohort_ref.len()..];
+        &sample_alt[cohort_alt.len()..] == ref_suffix
     }
-    if !cohort_alt.starts_with(sample_alt) {
-        return false;
+}
+
+/// Strips redundant trailing bases shared across `cohort_ref` and all `cohort_alts`
+/// while preserving at least 1 base in every allele (VCF 4.3 parsimony).
+///
+/// Does not trim if `cohort_alts` is empty or contains any symbolic allele (`<...>` or `*`).
+#[inline]
+pub fn trim_common_allele_suffix(cohort_ref: &mut AlleleBytes, cohort_alts: &mut [AlleleBytes]) {
+    if cohort_alts.is_empty() {
+        return;
     }
-    let ref_suffix = &cohort_ref[sample_ref.len()..];
-    &cohort_alt[sample_alt.len()..] == ref_suffix
+    if cohort_alts
+        .iter()
+        .any(|a| a.starts_with(b"<") || a.as_slice() == b"*")
+    {
+        return;
+    }
+
+    let mut min_len = cohort_ref.len();
+    for alt in cohort_alts.iter() {
+        min_len = min_len.min(alt.len());
+    }
+    if min_len <= 1 {
+        return;
+    }
+
+    let max_trim = min_len - 1;
+    let mut trim_len = 0;
+    while trim_len < max_trim {
+        let ref_byte = cohort_ref[cohort_ref.len() - 1 - trim_len];
+        if cohort_alts
+            .iter()
+            .all(|alt| alt[alt.len() - 1 - trim_len] == ref_byte)
+        {
+            trim_len += 1;
+        } else {
+            break;
+        }
+    }
+
+    if trim_len > 0 {
+        cohort_ref.truncate(cohort_ref.len() - trim_len);
+        for alt in cohort_alts.iter_mut() {
+            alt.truncate(alt.len() - trim_len);
+        }
+    }
 }
 
 /// Right-pads a sample's alternate allele with trailing reference bases from `cohort_ref`.

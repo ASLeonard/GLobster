@@ -808,4 +808,71 @@ mod tests {
         assert_eq!(merged[2].info_ac.as_slice(), &[1]);
         assert_eq!(merged[2].info_af.as_slice(), &[0.5]);
     }
+
+    #[test]
+    fn test_pruned_and_trimmed_allele_projects_gt_ad_vaf_pl() {
+        // Sample 0 at pos=500 has REF="ACGT", ALT=["GCGT", "A"] (plus implicit `<*>`),
+        // with GT=0/1 calling the SNP "GCGT" while the 3bp deletion "A" is uncalled.
+        // In its gVCF, alleles are 0="ACGT", 1="GCGT", 2="A", 3="<*>" (10 diploid PLs):
+        //   (0,0)=400, (0,1)=0, (1,1)=380,
+        //   (0,2)=410, (1,2)=420, (2,2)=800,
+        //   (0,3)=430, (1,3)=440, (2,3)=850, (3,3)=990
+        let mut s0 = PackedWindowBuffer::new();
+        s0.variants.push(VariantRecord {
+            pos: 500,
+            qual: 48.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"ACGT"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"GCGT"), AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 48,
+            dp: 30,
+            min_dp: None,
+            ad: smallvec![14, 15, 1, 0],
+            vaf: smallvec![0.5, 0.0333, 0.0],
+            pl: smallvec![400, 0, 380, 410, 420, 800, 430, 440, 850, 990],
+            ps: None,
+        });
+
+        // Sample 1 has a RefBlock covering ONLY 500..=500 (followed by a gap at 501..=503!).
+        // Because the uncalled 3bp deletion "A" is pruned and REF is right-trimmed from "ACGT"
+        // to "A" (span 500..=500), Sample 1 is cleanly called 0/0 instead of missing!
+        let mut s1 = PackedWindowBuffer::new();
+        s1.ref_blocks.push(RefBlock::new_full(
+            500,
+            500,
+            25,
+            25,
+            40,
+            400,
+            40,
+            0,
+            FilterStatus::Pass,
+            None,
+        ));
+
+        let merged = genotype_window(&[s0, s1], 1, 1000, &DefaultDeepVariantAggregator);
+        assert_eq!(merged.len(), 1);
+        let m = &merged[0];
+        assert_eq!(m.site.pos, 500);
+        assert_eq!(m.site.ref_allele.as_slice(), b"A");
+        assert_eq!(m.site.alt_alleles.len(), 1);
+        assert_eq!(m.site.alt_alleles[0].as_slice(), b"G");
+        assert_eq!(m.info_ac.as_slice(), &[1]);
+        assert_eq!(m.info_an, 4);
+
+        // Sample 0's "GCGT" (with sample_ref="ACGT") matches cohort_alt="G" (with cohort_ref="A")
+        assert_eq!(
+            m.samples[0].gt,
+            [GenotypeAllele::REF, GenotypeAllele::allele(1)]
+        );
+        assert_eq!(m.samples[0].ad.as_slice(), &[14, 15]);
+        assert_eq!(m.samples[0].vaf.as_slice(), &[0.5]);
+        assert_eq!(m.samples[0].pl.as_slice(), &[400, 0, 380]);
+
+        // Sample 1 is 0/0 with 3 biallelic PLs (not 6!)
+        assert_eq!(m.samples[1].gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
+        assert_eq!(m.samples[1].pl.as_slice(), &[0, 40, 400]);
+    }
 }

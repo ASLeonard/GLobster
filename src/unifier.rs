@@ -1,5 +1,5 @@
 use crate::index::TargetInterval;
-use crate::pl::normalize_allele;
+use crate::pl::{allele_matches_padded, normalize_allele, trim_common_allele_suffix};
 use crate::ploidy::{EffectivePloidy, PloidyConfig};
 use crate::schema::{AlleleBytes, FilterStatus, PackedWindowBuffer, VariantRecord};
 use smallvec::SmallVec;
@@ -10,10 +10,13 @@ use std::collections::BTreeMap;
 pub struct UnifiedSite {
     /// 1-based genomic coordinate on the contig.
     pub pos: u32,
-    /// Longest reference allele across all qualifying variant records at `pos`.
+    /// Minimally right-trimmed reference allele across all called alleles at `pos`.
     pub ref_allele: AlleleBytes,
-    /// Deduplicated concrete alternate alleles, right-padded to match `ref_allele.len()`.
+    /// Deduplicated concrete alternate alleles, normalized and minimally right-trimmed to `ref_allele`.
     pub alt_alleles: SmallVec<[AlleleBytes; 2]>,
+    /// Deduplicated uncalled candidate alternate alleles observed at `pos` that were pruned from
+    /// `alt_alleles` and recorded in `INFO/UNCALLED`.
+    pub uncalled_alts: SmallVec<[AlleleBytes; 1]>,
     /// Cohort-level `QUAL` (maximum `QUAL` observed across qualifying sample variant records at `pos`).
     pub qual: f32,
 }
@@ -38,14 +41,43 @@ pub fn is_qualifying_variant(var: &VariantRecord) -> bool {
         .any(|g| matches!(g.index(), Some(idx) if idx >= 1))
 }
 
+/// Returns true if the 1-based alternate allele index `local_idx` (`1..=var.alt_alleles.len()`)
+/// is called in `var.gt` under the sample's `eff_ploidy` at this site.
+#[inline]
+pub fn is_local_allele_called(
+    var: &VariantRecord,
+    local_idx: usize,
+    eff_ploidy: EffectivePloidy,
+) -> bool {
+    match eff_ploidy {
+        EffectivePloidy::Zero => false,
+        EffectivePloidy::Haploid => {
+            if var.is_haploid() {
+                var.gt[0].index() == Some(local_idx)
+            } else {
+                // Diploid record coerced to haploid: only homozygous calls `a/a` survive coercion
+                var.gt[0] == var.gt[1] && var.gt[0].index() == Some(local_idx)
+            }
+        }
+        EffectivePloidy::Diploid => {
+            if var.is_haploid() {
+                var.gt[0].index() == Some(local_idx)
+            } else {
+                var.gt[0].index() == Some(local_idx) || var.gt[1].index() == Some(local_idx)
+            }
+        }
+    }
+}
+
 /// Discovers and unifies all cohort variant sites within `[window_start, window_end]`
 /// across `sample_windows`.
 ///
 /// - Only positions with at least one qualifying `VariantRecord` (`PASS` or non-`0/0` call)
 ///   become `UnifiedSite`s; positions where all samples have `RefBlock`s or `0/0` `RefCall`s
 ///   are skipped.
-/// - At positions where SNPs and indels co-occur, `ref_allele` is set to the longest local `REF`
-///   and shorter alternate alleles are right-padded with the trailing reference bases.
+/// - Uncalled candidate `ALT` alleles (`AC=0`) are pruned when at least one alternate allele
+///   is called at `pos`, and shared trailing reference bases across `REF` and `ALT` are
+///   right-trimmed to their minimal VCF 4.3 representation.
 pub fn unify_window_sites(
     sample_windows: &[PackedWindowBuffer],
     window_start: u32,
@@ -82,29 +114,34 @@ pub fn unify_window_sites_with_ploidy(
         }
     }
 
-    // Map from `pos` -> list of references to qualifying `VariantRecord`s at `pos`
-    let mut site_records: BTreeMap<u32, SmallVec<[&VariantRecord; 4]>> = BTreeMap::new();
+    // Map from `pos` -> list of `(VariantRecord, EffectivePloidy)` at `pos`
+    let mut site_records: BTreeMap<u32, SmallVec<[(&VariantRecord, EffectivePloidy); 4]>> =
+        BTreeMap::new();
 
     for (s_idx, sample_buf) in sample_windows.iter().enumerate() {
         for var in &sample_buf.variants {
             if var.pos < window_start || var.pos > window_end {
                 continue;
             }
-            if let Some((contig_name, sample_names, ploidy_cfg)) = ploidy_context {
+            let eff_ploidy = if let Some((contig_name, sample_names, ploidy_cfg)) = ploidy_context {
                 let s_name = sample_names.get(s_idx).map_or("", String::as_str);
-                if ploidy_cfg.effective_ploidy(
+                ploidy_cfg.effective_ploidy(
                     contig_name,
                     var.pos,
                     var.end_pos(),
                     s_name,
                     var.is_haploid(),
-                ) == EffectivePloidy::Zero
-                {
-                    continue;
-                }
+                )
+            } else if var.is_haploid() {
+                EffectivePloidy::Haploid
+            } else {
+                EffectivePloidy::Diploid
+            };
+            if eff_ploidy == EffectivePloidy::Zero {
+                continue;
             }
             if is_qualifying_variant(var) {
-                site_records.entry(var.pos).or_default().push(var);
+                site_records.entry(var.pos).or_default().push((var, eff_ploidy));
             }
         }
     }
@@ -113,9 +150,9 @@ pub fn unify_window_sites_with_ploidy(
 
     for (pos, records) in site_records {
         // 1. Find the longest REF allele at `pos` and max QUAL
-        let mut longest_ref: &[u8] = &records[0].ref_allele;
+        let mut longest_ref: &[u8] = &records[0].0.ref_allele;
         let mut max_qual: f32 = 0.0;
-        for r in &records {
+        for &(r, _) in &records {
             if r.ref_allele.len() > longest_ref.len() {
                 longest_ref = &r.ref_allele;
             }
@@ -123,19 +160,16 @@ pub fn unify_window_sites_with_ploidy(
                 max_qual = r.qual;
             }
         }
-        let site_end = pos + (longest_ref.len() as u32).saturating_sub(1);
-        if let Some(ivs) = target_intervals {
-            if !ivs.iter().any(|iv| iv.overlaps(pos, site_end)) {
-                continue;
-            }
-        }
 
-        let cohort_ref = AlleleBytes::from_slice(longest_ref);
+        let mut cohort_ref = AlleleBytes::from_slice(longest_ref);
 
-        // 2. Normalize (right-pad) and deduplicate concrete ALT alleles
+        // 2. Collect called concrete ALT alleles (pruning uncalled candidate alleles)
         let mut cohort_alts: SmallVec<[AlleleBytes; 2]> = SmallVec::new();
-        for r in &records {
-            for alt in &r.alt_alleles {
+        for &(r, eff_ploidy) in &records {
+            for (alt_idx, alt) in r.alt_alleles.iter().enumerate() {
+                if !is_local_allele_called(r, alt_idx + 1, eff_ploidy) {
+                    continue;
+                }
                 let norm_alt = normalize_allele(&r.ref_allele, alt, &cohort_ref);
                 if norm_alt.as_slice() == cohort_ref.as_slice() {
                     continue;
@@ -146,14 +180,102 @@ pub fn unify_window_sites_with_ploidy(
             }
         }
 
-        if !cohort_alts.is_empty() {
-            unified_sites.push(UnifiedSite {
-                pos,
-                ref_allele: cohort_ref,
-                alt_alleles: cohort_alts,
-                qual: max_qual,
-            });
+        // Fallback for `FILTER=PASS` records with `GT=0/0` where no alternate allele was called
+        // across any sample at `pos` (emitted downstream with `FILTER=RefCall` and `AC=0`).
+        let mut used_uncalled_fallback = false;
+        if cohort_alts.is_empty() {
+            used_uncalled_fallback = true;
+            for &(r, _) in &records {
+                if r.filter != FilterStatus::Pass {
+                    continue;
+                }
+                for alt in &r.alt_alleles {
+                    let norm_alt = normalize_allele(&r.ref_allele, alt, &cohort_ref);
+                    if norm_alt.as_slice() == cohort_ref.as_slice() {
+                        continue;
+                    }
+                    if !cohort_alts.contains(&norm_alt) {
+                        cohort_alts.push(norm_alt);
+                    }
+                }
+            }
         }
+
+        if cohort_alts.is_empty() {
+            continue;
+        }
+
+        // 3. Minimally right-trim shared trailing bases across `cohort_ref` and `cohort_alts`
+        trim_common_allele_suffix(&mut cohort_ref, &mut cohort_alts);
+
+        // 4. Record any pruned uncalled candidate ALT alleles for `INFO/UNCALLED`
+        let mut uncalled_alts: SmallVec<[AlleleBytes; 1]> = SmallVec::new();
+        if !used_uncalled_fallback {
+            for &(r, eff_ploidy) in &records {
+                for (alt_idx, alt) in r.alt_alleles.iter().enumerate() {
+                    if is_local_allele_called(r, alt_idx + 1, eff_ploidy) {
+                        continue;
+                    }
+                    if alt.as_slice() == r.ref_allele.as_slice() {
+                        continue;
+                    }
+                    if cohort_alts
+                        .iter()
+                        .any(|c_alt| allele_matches_padded(&r.ref_allele, alt, &cohort_ref, c_alt))
+                    {
+                        continue;
+                    }
+
+                    // Minimally right-trim `(r.ref_allele, alt)` before formatting for `INFO/UNCALLED`
+                    let s_ref = r.ref_allele.as_slice();
+                    let s_alt = alt.as_slice();
+                    let formatted_uncalled =
+                        if s_alt.starts_with(b"<") || s_alt == b"*" {
+                            AlleleBytes::from_slice(s_alt)
+                        } else {
+                            let min_len = s_ref.len().min(s_alt.len());
+                            let mut trim = 0;
+                            while trim + 1 < min_len
+                                && s_ref[s_ref.len() - 1 - trim] == s_alt[s_alt.len() - 1 - trim]
+                            {
+                                trim += 1;
+                            }
+                            let min_ref = &s_ref[..s_ref.len() - trim];
+                            let min_alt = &s_alt[..s_alt.len() - trim];
+                            if min_ref.len() <= cohort_ref.len() {
+                                normalize_allele(min_ref, min_alt, &cohort_ref)
+                            } else {
+                                // Uncalled deletion spanning beyond the trimmed `cohort_ref`
+                                let mut desc =
+                                    AlleleBytes::with_capacity(min_ref.len() + 1 + min_alt.len());
+                                desc.extend_from_slice(min_ref);
+                                desc.push(b'>');
+                                desc.extend_from_slice(min_alt);
+                                desc
+                            }
+                        };
+
+                    if !uncalled_alts.contains(&formatted_uncalled) {
+                        uncalled_alts.push(formatted_uncalled);
+                    }
+                }
+            }
+        }
+
+        let site_end = pos + (cohort_ref.len() as u32).saturating_sub(1);
+        if let Some(ivs) = target_intervals {
+            if !ivs.iter().any(|iv| iv.overlaps(pos, site_end)) {
+                continue;
+            }
+        }
+
+        unified_sites.push(UnifiedSite {
+            pos,
+            ref_allele: cohort_ref,
+            alt_alleles: cohort_alts,
+            uncalled_alts,
+            qual: max_qual,
+        });
     }
 
     unified_sites
@@ -252,5 +374,81 @@ mod tests {
         // Sample 0's A->G padded to ACGT->GCGT, and Sample 1's deletion ACGT->A
         assert_eq!(site.alt_alleles[0].as_slice(), b"GCGT");
         assert_eq!(site.alt_alleles[1].as_slice(), b"A");
+    }
+
+    #[test]
+    fn test_prune_uncalled_alt_alleles_and_trim_common_suffix() {
+        // 1. Pos 600: Sample 0 has multi-allelic candidates REF=A, ALT=[G, T] with GT=0/1.
+        //    Candidate T (allele 2) is uncalled and must be pruned.
+        // 2. Pos 700: Sample 0 has REF=ACGT, ALT=[GCGT, A] with GT=0/1 (calls SNP GCGT,
+        //    while 3bp deletion A is uncalled).
+        //    After pruning A, REF=ACGT and ALT=GCGT must be right-trimmed to REF=A, ALT=G!
+        // 3. Pos 800: Sample 0 has REF=ACGT, ALT=[GCGT, A] with GT=0/1 (calls SNP GCGT; 3bp deletion A uncalled),
+        //    and Sample 1 has REF=AC, ALT=[A] with GT=0/1 (calls 1bp deletion A).
+        //    After pruning the uncalled 3bp deletion, unified REF=ACGT, ALTs=[GCGT, AGT] share
+        //    trailing suffix "GT" and must be right-trimmed to REF=AC, ALTs=[GC, A]!
+        let mut s0 = PackedWindowBuffer::new();
+        s0.variants.push(make_var(
+            600,
+            42.0,
+            FilterStatus::Pass,
+            b"A",
+            &[b"G", b"T"],
+            [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+        ));
+        s0.variants.push(make_var(
+            700,
+            55.0,
+            FilterStatus::Pass,
+            b"ACGT",
+            &[b"GCGT", b"A"],
+            [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+        ));
+        s0.variants.push(make_var(
+            800,
+            50.0,
+            FilterStatus::Pass,
+            b"ACGT",
+            &[b"GCGT", b"A"],
+            [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+        ));
+
+        let mut s1 = PackedWindowBuffer::new();
+        s1.variants.push(make_var(
+            800,
+            65.0,
+            FilterStatus::Pass,
+            b"AC",
+            &[b"A"],
+            [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+        ));
+
+        let sites = unify_window_sites(&[s0, s1], 1, 100_000);
+        assert_eq!(sites.len(), 3);
+
+        // Pos 600: T pruned -> REF=A, ALT=[G], UNCALLED=[T]
+        assert_eq!(sites[0].pos, 600);
+        assert_eq!(sites[0].ref_allele.as_slice(), b"A");
+        assert_eq!(sites[0].alt_alleles.len(), 1);
+        assert_eq!(sites[0].alt_alleles[0].as_slice(), b"G");
+        assert_eq!(sites[0].uncalled_alts.len(), 1);
+        assert_eq!(sites[0].uncalled_alts[0].as_slice(), b"T");
+
+        // Pos 700: uncalled 3bp deletion A pruned, then ACGT->GCGT right-trimmed to A->G, UNCALLED=[ACGT>A]
+        assert_eq!(sites[1].pos, 700);
+        assert_eq!(sites[1].ref_allele.as_slice(), b"A");
+        assert_eq!(sites[1].alt_alleles.len(), 1);
+        assert_eq!(sites[1].alt_alleles[0].as_slice(), b"G");
+        assert_eq!(sites[1].uncalled_alts.len(), 1);
+        assert_eq!(sites[1].uncalled_alts[0].as_slice(), b"ACGT>A");
+
+        // Pos 800: uncalled 3bp deletion pruned, leaving SNP + 1bp deletion right-trimmed to AC -> [GC, A], UNCALLED=[ACGT>A]
+        assert_eq!(sites[2].pos, 800);
+        assert_eq!(sites[2].ref_allele.as_slice(), b"AC");
+        assert_eq!(sites[2].alt_alleles.len(), 2);
+        assert_eq!(sites[2].alt_alleles[0].as_slice(), b"GC");
+        assert_eq!(sites[2].alt_alleles[1].as_slice(), b"A");
+        assert_eq!(sites[2].uncalled_alts.len(), 1);
+        assert_eq!(sites[2].uncalled_alts[0].as_slice(), b"ACGT>A");
     }
 }
