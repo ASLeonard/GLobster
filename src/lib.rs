@@ -82,8 +82,9 @@ pub struct MergeStats {
 /// Executes the end-to-end `GLobster` parallel Macro-Region gVCF merge pipeline.
 pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let cohort = load_cohort_metadata(&config.input_gvcfs)?;
+    let active_contigs = cohort.active_contigs();
     let macro_regions = plan_macro_regions_with_targets(
-        &cohort.contigs,
+        &active_contigs,
         config.macro_region_size,
         config.window_size,
         config.target_regions.as_ref(),
@@ -306,7 +307,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         // Sample 3 had RefBlock (DP=34, MIN_DP=30) => 0/0 with multi-allelic projected PL [0, 65, 650, 65, 650, 650]
         assert!(
             data_lines[0].starts_with(
-                "chr1\t1000\t.\tAC\tGC,A\t72.0\tPASS\tDP=96;NS=3;AN=6;AC=1,1;AF=0.1667,0.1667\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t"
+                "chr1\t1000\t.\tAC\tGC,A\t72.0\tPASS\tDP=96;NS=3;AN=6;AC=1,1;AF=0.1667,0.1667;AQ=550,720\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t"
             ),
             "actual line 0: {}",
             data_lines[0]
@@ -321,7 +322,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         // Sample 3 covered by clamped RefBlock (DP=34, MIN_DP=30, PL=[0,65,650])
         assert_eq!(
             data_lines[1],
-            "chr1\t120000\t.\tG\tT\t90.0\tPASS\tDP=102;NS=3;AN=6;AC=2;AF=0.3333\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/0:45:28:24:.:.:0,45,450:PASS\t1/1:60:40:.:0,40:1:900,120,0:PASS\t0/0:50:34:30:.:.:0,65,650:PASS"
+            "chr1\t120000\t.\tG\tT\t90.0\tPASS\tDP=102;NS=3;AN=6;AC=2;AF=0.3333;AQ=900\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/0:45:28:24:.:.:0,45,450:PASS\t1/1:60:40:.:0,40:1:900,120,0:PASS\t0/0:50:34:30:.:.:0,65,650:PASS"
         );
 
         // Now test target region filtering (-r / -R): restrict strictly to chr1:115000-125000
@@ -393,10 +394,10 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         let bcf_as_vcf_lines: Vec<&str> = bcf_as_vcf_text.lines().collect();
         assert_eq!(bcf_as_vcf_lines.len(), 2);
         assert!(
-            bcf_as_vcf_lines[0].starts_with("chr1\t1000\t.\tAC\tGC,A\t72\tPASS\tDP=96;NS=3;AN=6;AC=1,1;AF=0.1667,0.1667\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t")
+            bcf_as_vcf_lines[0].starts_with("chr1\t1000\t.\tAC\tGC,A\t72\tPASS\tDP=96;NS=3;AN=6;AC=1,1;AF=0.1667,0.1667;AQ=550,720\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t")
         );
         assert!(
-            bcf_as_vcf_lines[1].starts_with("chr1\t120000\t.\tG\tT\t90\tPASS\tDP=102;NS=3;AN=6;AC=2;AF=0.3333\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t")
+            bcf_as_vcf_lines[1].starts_with("chr1\t120000\t.\tG\tT\t90\tPASS\tDP=102;NS=3;AN=6;AC=2;AF=0.3333;AQ=900\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t")
         );
 
         Ok(())
@@ -494,27 +495,27 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0/0:40:60:0,40,400
         // 1. chrX:500000 (PAR1 -> both diploid, NS=2, AN=4, AC=1, AF=0.25)
         assert_eq!(
             lines[0],
-            "chrX\t500000\t.\tA\tG\t50.0\tPASS\tDP=58;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:45:28:.:14,14:0.5:500,0,480:PASS\t0/0:50:30:30:.:.:0,60,600:PASS"
+            "chrX\t500000\t.\tA\tG\t50.0\tPASS\tDP=58;NS=2;AN=4;AC=1;AF=0.25;AQ=500\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:45:28:.:14,14:0.5:500,0,480:PASS\t0/0:50:30:30:.:.:0,60,600:PASS"
         );
         // 2. chrX:5000000 (non-PAR -> Male coerced to haploid `1`, Female diploid `0/1`, NS=2, AN=3, AC=2, AF=0.6667)
         assert_eq!(
             lines[1],
-            "chrX\t5000000\t.\tG\tA\t80.0\tPASS\tDP=55;NS=2;AN=3;AC=2;AF=0.6667\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1:60:25:.:0,25:1:800,0:PASS\t0/1:42:30:.:15,15:0.5:450,0,420:PASS"
+            "chrX\t5000000\t.\tG\tA\t80.0\tPASS\tDP=55;NS=2;AN=3;AC=2;AF=0.6667;AQ=800\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1:60:25:.:0,25:1:800,0:PASS\t0/1:42:30:.:15,15:0.5:450,0,420:PASS"
         );
         // 3. chrX:6000000 (non-PAR -> Male native haploid RefBlock `0`, Female diploid `1/1`, NS=2, AN=3, AC=2, AF=0.6667)
         assert_eq!(
             lines[2],
-            "chrX\t6000000\t.\tC\tT\t70.0\tPASS\tDP=52;NS=2;AN=3;AC=2;AF=0.6667\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0:55:22:22:.:.:0,55:PASS\t1/1:60:30:.:0,30:1:700,90,0:PASS"
+            "chrX\t6000000\t.\tC\tT\t70.0\tPASS\tDP=52;NS=2;AN=3;AC=2;AF=0.6667;AQ=700\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0:55:22:22:.:.:0,55:PASS\t1/1:60:30:.:0,30:1:700,90,0:PASS"
         );
         // 4. chrY:5000000 (non-PAR -> Male haploid `1`, Female ploidy=0 missing `.`, NS=1, AN=1, AC=1, AF=1, DP=20)
         assert_eq!(
             lines[3],
-            "chrY\t5000000\t.\tA\tG\t60.0\tPASS\tDP=20;NS=1;AN=1;AC=1;AF=1\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1:50:20:.:0,20:1:600,0:PASS\t.:.:.:.:.:.:.:."
+            "chrY\t5000000\t.\tA\tG\t60.0\tPASS\tDP=20;NS=1;AN=1;AC=1;AF=1;AQ=600\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1:50:20:.:0,20:1:600,0:PASS\t.:.:.:.:.:.:.:."
         );
         // 5. chrM:1000 (mitochondrial -> both haploid, NS=2, AN=2, AC=1, AF=0.5)
         assert_eq!(
             lines[4],
-            "chrM\t1000\t.\tT\tC\t50.0\tPASS\tDP=140;NS=2;AN=2;AC=1;AF=0.5\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1:45:80:.:0,80:1:500,0:PASS\t0:40:60:60:.:.:0,400:PASS"
+            "chrM\t1000\t.\tT\tC\t50.0\tPASS\tDP=140;NS=2;AN=2;AC=1;AF=0.5;AQ=500\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1:45:80:.:0,80:1:500,0:PASS\t0:40:60:60:.:.:0,400:PASS"
         );
 
         // Now verify BCF2 (.bcf) binary output for the exact same mixed-ploidy cohort!
@@ -554,7 +555,7 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0/0:40:60:0,40,400
         assert_eq!(bcf_lines.len(), 5);
         assert!(bcf_lines[1].ends_with("\t1:60:25:.:0,25:1:800,0:PASS\t0/1:42:30:.:15,15:0.5:450,0,420:PASS"));
         assert!(bcf_lines[2].ends_with("\t0:55:22:22:.:.:0,55:PASS\t1/1:60:30:.:0,30:1:700,90,0:PASS"));
-        assert!(bcf_lines[3].starts_with("chrY\t5000000\t.\tA\tG\t60\tPASS\tDP=20;NS=1;AN=1;AC=1;AF=1\t"));
+        assert!(bcf_lines[3].starts_with("chrY\t5000000\t.\tA\tG\t60\tPASS\tDP=20;NS=1;AN=1;AC=1;AF=1;AQ=600\t"));
         assert!(bcf_lines[4].ends_with("\t1:45:80:.:0,80:1:500,0:PASS\t0:40:60:60:.:.:0,400:PASS"));
 
         Ok(())
@@ -602,6 +603,7 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
             min_dp: 15,
             min_call_rate: 0.8,
             max_homopolymer_alleles: 2,
+            min_aq: 0,
         };
 
         for out_path in [&vcf_out_path, &bcf_out_path] {
@@ -646,7 +648,28 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
             assert_eq!(bcf_rec.reference_sequence_name(), vcf_rec.reference_sequence_name());
             assert_eq!(bcf_rec.variant_start(), vcf_rec.variant_start());
             assert_eq!(bcf_rec.filters(), vcf_rec.filters());
-            assert_eq!(bcf_rec.info(), vcf_rec.info());
+            // Note: BCF v2.2 encodes a 1-element integer array with count=1 (`0x11`/`0x12`/`0x13`),
+            // which `noodles-bcf` decodes as `Value::Integer(v)` for non-reserved `Number=A` tags
+            // such as `AQ`, whereas `noodles-vcf` decodes it as `Value::Array(Integer([Some(v)]))`.
+            assert_eq!(bcf_rec.info().keys().count(), vcf_rec.info().keys().count());
+            for k in vcf_rec.info().keys() {
+                let vcf_val = vcf_rec.info().get(k).unwrap_or_else(|| {
+                    panic!("missing INFO key {k} in VCF record");
+                });
+                let bcf_val = bcf_rec.info().get(k).unwrap_or_else(|| {
+                    panic!("missing INFO key {k} in BCF record");
+                });
+                if k == "AQ" {
+                    use noodles::vcf::variant::record_buf::info::field::{Value, value::Array};
+                    match (bcf_val, vcf_val) {
+                        (Some(Value::Integer(a)), Some(Value::Array(Array::Integer(b))))
+                            if b.as_slice() == [Some(*a)] => {}
+                        _ => assert_eq!(bcf_val, vcf_val),
+                    }
+                } else {
+                    assert_eq!(bcf_val, vcf_val);
+                }
+            }
         }
 
         // 3. Check raw VCF lines for exact FILTER, INFO, and FORMAT (FT, MIN_DP, PS) strings
@@ -657,23 +680,23 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
         assert_eq!(lines.len(), 5);
         assert_eq!(
             lines[0],
-            "chr1\t1000\t.\tA\tG\t60.0\tPASS\tDP=59;NS=2;AN=4;AC=1;AF=0.25;UNCALLED=T\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t0|1:50:30:.:15,15:0.5:600,0,580:PASS:950\t0/0:45:29:25:.:.:0,45,450:PASS:."
+            "chr1\t1000\t.\tA\tG\t60.0\tPASS\tDP=59;NS=2;AN=4;AC=1;AF=0.25;AQ=600;UNCALLED=T\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t0|1:50:30:.:15,15:0.5:600,0,580:PASS:950\t0/0:45:29:25:.:.:0,45,450:PASS:."
         );
         assert_eq!(
             lines[1],
-            "chr1\t2000\t.\tC\tT\t12.0\tLowQual;LowDP\tDP=10;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:12:5:.:3,2:0.4:120,0,100:LowQual\t0/0:15:5:5:.:.:0,15,150:PASS"
+            "chr1\t2000\t.\tC\tT\t12.0\tLowQual;LowDP\tDP=10;NS=2;AN=4;AC=1;AF=0.25;AQ=120\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:12:5:.:3,2:0.4:120,0,100:LowQual\t0/0:15:5:5:.:.:0,15,150:PASS"
         );
         assert_eq!(
             lines[2],
-            "chr1\t3000\t.\tG\tA\t25.0\tRefCall\tDP=42;NS=2;AN=4;AC=0;AF=0\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/0:25:20:.:20,0:0:0,25,250:PASS\t0/0:40:22:22:.:.:0,40,400:PASS"
+            "chr1\t3000\t.\tG\tA\t25.0\tRefCall\tDP=42;NS=2;AN=4;AC=0;AF=0;AQ=0\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/0:25:20:.:20,0:0:0,25,250:PASS\t0/0:40:22:22:.:.:0,40,400:PASS"
         );
         assert_eq!(
             lines[3],
-            "chr1\t3400\t.\tC\tCA\t45.0\tHomopolymer\tDP=46;NS=2;AN=4;AC=1;AF=0.25;UNCALLED=CAA\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:40:24:.:11,10:0.4167:380,0,350:PASS\t0/0:40:22:22:.:.:0,40,400:PASS"
+            "chr1\t3400\t.\tC\tCA\t45.0\tHomopolymer\tDP=46;NS=2;AN=4;AC=1;AF=0.25;AQ=380;UNCALLED=CAA\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:40:24:.:11,10:0.4167:380,0,350:PASS\t0/0:40:22:22:.:.:0,40,400:PASS"
         );
         assert_eq!(
             lines[4],
-            "chr1\t4000\t.\tT\tC\t50.0\tLowCallRate\tDP=30;NS=1;AN=2;AC=1;AF=0.5\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:45:30:.:15,15:0.5:500,0,480:PASS\t./.:.:.:.:.:.:0,0,0:."
+            "chr1\t4000\t.\tT\tC\t50.0\tLowCallRate\tDP=30;NS=1;AN=2;AC=1;AF=0.5;AQ=500\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:45:30:.:15,15:0.5:500,0,480:PASS\t./.:.:.:.:.:.:0,0,0:."
         );
 
         // 4. Re-serialize decoded BCF2 records to VCF text via `noodles::vcf::io::Writer` and verify `FT`, `MIN_DP`, and `PS`
@@ -700,7 +723,7 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
         );
         assert!(
             bcf_lines[3].starts_with(
-                "chr1\t3400\t.\tC\tCA\t45\tHomopolymer\tDP=46;NS=2;AN=4;AC=1;AF=0.25;UNCALLED=CAA\t"
+                "chr1\t3400\t.\tC\tCA\t45\tHomopolymer\tDP=46;NS=2;AN=4;AC=1;AF=0.25;AQ=380;UNCALLED=CAA\t"
             )
         );
         assert!(
@@ -777,22 +800,22 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
         // 1. chr1:500 (S1=0|1 deletion ACGT->A, S2=0/0 bridged across SNP at 502)
         assert_eq!(
             lines[0],
-            "chr1\t500\t.\tACGT\tA\t60.0\tPASS\tDP=56;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t0|1:48:30:.:15,15:0.5:400,0,380:PASS:500\t0/0:45:26:26:.:.:0,48,480:PASS:."
+            "chr1\t500\t.\tACGT\tA\t60.0\tPASS\tDP=56;NS=2;AN=4;AC=1;AF=0.25;AQ=400\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t0|1:48:30:.:15,15:0.5:400,0,380:PASS:500\t0/0:45:26:26:.:.:0,48,480:PASS:."
         );
         // 2. chr1:502 (ALT=T,*, S1=0|2 spanning deletion with PS=500, S2=0/1 T)
         assert_eq!(
             lines[1],
-            "chr1\t502\t.\tG\tT,*\t50.0\tPASS\tDP=56;NS=2;AN=4;AC=1,1;AF=0.25,0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t0|2:48:30:.:15,0,15:0,0.5:400,420,900,0,430,380:PASS:500\t0/1:45:26:.:13,13,0:0.5,0:350,0,320,400,380,900:PASS:."
+            "chr1\t502\t.\tG\tT,*\t50.0\tPASS\tDP=56;NS=2;AN=4;AC=1,1;AF=0.25,0.25;AQ=350,400\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t0|2:48:30:.:15,0,15:0,0.5:400,420,900,0,430,380:PASS:500\t0/1:45:26:.:13,13,0:0.5,0:350,0,320,400,380,900:PASS:."
         );
         // 3. chr1:999 (crosses boundary 1000->1001: S1=1/1 deletion ACGTA->A, S2=0/0)
         assert_eq!(
             lines[2],
-            "chr1\t999\t.\tACGTA\tA\t80.0\tPASS\tDP=60;NS=2;AN=4;AC=2;AF=0.5\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1/1:60:28:.:0,28:1:800,80,0:PASS\t0/0:48:32:29:.:.:0,48,480:PASS"
+            "chr1\t999\t.\tACGTA\tA\t80.0\tPASS\tDP=60;NS=2;AN=4;AC=2;AF=0.5;AQ=800\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1/1:60:28:.:0,28:1:800,80,0:PASS\t0/0:48:32:29:.:.:0,48,480:PASS"
         );
         // 4. chr1:1002 in Window 1 (ALT=C,*, S1=2/2 spanning deletion from Window 0, S2=0/1 C)
         assert_eq!(
             lines[3],
-            "chr1\t1002\t.\tT\tC,*\t55.0\tPASS\tDP=52;NS=2;AN=4;AC=1,2;AF=0.25,0.5\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t2/2:60:28:.:0,0,28:0,1:800,820,990,80,90,0:PASS\t0/1:46:24:.:12,12,0:0.5,0:360,0,340,410,390,900:PASS"
+            "chr1\t1002\t.\tT\tC,*\t55.0\tPASS\tDP=52;NS=2;AN=4;AC=1,2;AF=0.25,0.5;AQ=360,800\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t2/2:60:28:.:0,0,28:0,1:800,820,990,80,90,0:PASS\t0/1:46:24:.:12,12,0:0.5,0:360,0,340,410,390,900:PASS"
         );
 
         // Verify BCF2 output decodes identically via noodles::bcf::io::Reader
@@ -812,8 +835,8 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
         let bcf_as_vcf = String::from_utf8(bcf_reencoded)?;
         let bcf_lines: Vec<&str> = bcf_as_vcf.lines().collect();
         assert_eq!(bcf_lines.len(), 4);
-        assert!(bcf_lines[1].starts_with("chr1\t502\t.\tG\tT,*\t50\tPASS\tDP=56;NS=2;AN=4;AC=1,1;AF=0.25,0.25\t"));
-        assert!(bcf_lines[3].starts_with("chr1\t1002\t.\tT\tC,*\t55\tPASS\tDP=52;NS=2;AN=4;AC=1,2;AF=0.25,0.5\t"));
+        assert!(bcf_lines[1].starts_with("chr1\t502\t.\tG\tT,*\t50\tPASS\tDP=56;NS=2;AN=4;AC=1,1;AF=0.25,0.25;AQ=350,400\t"));
+        assert!(bcf_lines[3].starts_with("chr1\t1002\t.\tT\tC,*\t55\tPASS\tDP=52;NS=2;AN=4;AC=1,2;AF=0.25,0.5;AQ=360,800\t"));
 
         Ok(())
     }

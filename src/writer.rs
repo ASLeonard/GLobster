@@ -257,6 +257,9 @@ pub fn format_vcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec
         b"##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele frequency for each ALT allele in the same order as listed\">\n",
     );
     out.extend_from_slice(
+        b"##INFO=<ID=AQ,Number=A,Type=Integer,Description=\"Allele quality score for each ALT allele in the same order as listed\">\n",
+    );
+    out.extend_from_slice(
         b"##INFO=<ID=UNCALLED,Number=.,Type=String,Description=\"Uncalled candidate alternate alleles pruned from ALT\">\n",
     );
     out.extend_from_slice(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
@@ -418,6 +421,15 @@ pub fn format_site_record(contig_name: &str, record: &MergedSiteRecord, out: &mu
             format_clean_float(af, &mut ryu_buf, out);
         }
     }
+    if !record.info_aq.is_empty() {
+        out.extend_from_slice(b";AQ=");
+        for (i, &aq) in record.info_aq.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(itoa_buf.format(aq).as_bytes());
+        }
+    }
     if !record.site.uncalled_alts.is_empty() {
         out.extend_from_slice(b";UNCALLED=");
         for (i, alt) in record.site.uncalled_alts.iter().enumerate() {
@@ -560,8 +572,8 @@ pub fn format_window_records(contig_name: &str, records: &[MergedSiteRecord]) ->
 
 /// BCF v2.2 string map dictionary indices matching the deterministic header order in [`format_vcf_header`]:
 /// `0 = PASS`, `1 = RefCall`, `2 = LowQual`, `3 = LowDP`, `4 = LowCallRate`, `5 = Homopolymer`,
-/// `6 = DP`, `7 = NS`, `8 = AN`, `9 = AC`, `10 = AF`, `11 = UNCALLED`,
-/// `12 = GT`, `13 = GQ`, `14 = MIN_DP`, `15 = AD`, `16 = VAF`, `17 = PL`, `18 = FT`, `19 = PS`.
+/// `6 = DP`, `7 = NS`, `8 = AN`, `9 = AC`, `10 = AF`, `11 = AQ`, `12 = UNCALLED`,
+/// `13 = GT`, `14 = GQ`, `15 = MIN_DP`, `16 = AD`, `17 = VAF`, `18 = PL`, `19 = FT`, `20 = PS`.
 const BCF_STR_PASS: u8 = 0;
 const BCF_STR_REF_CALL: u8 = 1;
 const BCF_STR_LOW_QUAL: u8 = 2;
@@ -573,15 +585,16 @@ const BCF_STR_NS: u8 = 7;
 const BCF_STR_AN: u8 = 8;
 const BCF_STR_AC: u8 = 9;
 const BCF_STR_AF: u8 = 10;
-const BCF_STR_UNCALLED: u8 = 11;
-const BCF_STR_GT: u8 = 12;
-const BCF_STR_GQ: u8 = 13;
-const BCF_STR_MIN_DP: u8 = 14;
-const BCF_STR_AD: u8 = 15;
-const BCF_STR_VAF: u8 = 16;
-const BCF_STR_PL: u8 = 17;
-const BCF_STR_FT: u8 = 18;
-const BCF_STR_PS: u8 = 19;
+const BCF_STR_AQ: u8 = 11;
+const BCF_STR_UNCALLED: u8 = 12;
+const BCF_STR_GT: u8 = 13;
+const BCF_STR_GQ: u8 = 14;
+const BCF_STR_MIN_DP: u8 = 15;
+const BCF_STR_AD: u8 = 16;
+const BCF_STR_VAF: u8 = 17;
+const BCF_STR_PL: u8 = 18;
+const BCF_STR_FT: u8 = 19;
+const BCF_STR_PS: u8 = 20;
 
 const BCF_FLOAT_MISSING_BITS: u32 = 0x7f80_0001;
 const BCF_FLOAT_EOV_BITS: u32 = 0x7f80_0002;
@@ -772,6 +785,7 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
     let n_info: u16 = 3
         + u16::from(!record.info_ac.is_empty())
         + u16::from(!record.info_af.is_empty())
+        + u16::from(!record.info_aq.is_empty())
         + u16::from(!record.site.uncalled_alts.is_empty());
     let n_allele: u16 = (1 + record.site.alt_alleles.len()) as u16;
     out.extend_from_slice(&n_info.to_le_bytes());
@@ -841,6 +855,11 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
             let rounded = round_clean_float(af);
             out.extend_from_slice(&rounded.to_le_bytes());
         }
+    }
+
+    if !record.info_aq.is_empty() {
+        out.extend_from_slice(&[0x11, BCF_STR_AQ]);
+        write_bcf_u32_array(out, &record.info_aq);
     }
 
     if !record.site.uncalled_alts.is_empty() {
@@ -1323,6 +1342,7 @@ mod tests {
                 info_an: 4,
                 info_ac: smallvec![1],
                 info_af: smallvec![0.25],
+                info_aq: smallvec![],
             };
 
             let rec2 = MergedSiteRecord {
@@ -1365,6 +1385,7 @@ mod tests {
                 info_an: 2,
                 info_ac: smallvec![2],
                 info_af: smallvec![1.0],
+                info_aq: smallvec![],
             };
 
             // Compress two windows independently and concatenate them with on-the-fly indexing
@@ -1472,6 +1493,7 @@ mod tests {
             info_an: 4,
             info_ac: smallvec![1],
             info_af: smallvec![0.25],
+            info_aq: smallvec![45],
         };
 
         let rec2 = MergedSiteRecord {
@@ -1514,6 +1536,7 @@ mod tests {
             info_an: 2,
             info_ac: smallvec![2],
             info_af: smallvec![1.0],
+            info_aq: smallvec![120],
         };
 
         let chunk1 =

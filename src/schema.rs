@@ -8,10 +8,11 @@ pub const REF_FLAG_PHASED: u8 = 1 << 1;
 pub const REF_FLAG_SPANNING_DEL: u8 = 1 << 2;
 pub const REF_FLAG_HAPLOID: u8 = 1 << 3;
 pub const REF_FLAG_HAS_PS: u8 = 1 << 4;
+pub const REF_FLAG_HAS_GQ: u8 = 1 << 5;
 
-/// Compact 24-byte representation of a DeepVariant `<*>` reference-confidence block.
+/// Compact 28-byte representation of a DeepVariant `<*>` reference-confidence block.
 ///
-/// Layout is strictly 24 bytes with zero padding (`#[repr(C)]`, `Pod`, `Zeroable`),
+/// Layout is strictly 28 bytes with zero padding (`#[repr(C)]`, `Pod`, `Zeroable`),
 /// allowing zero-copy casting of `&[RefBlock]` slices to/from `&[u8]`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
@@ -22,10 +23,12 @@ pub struct RefBlock {
     pub end: u32,
     /// Phase set identifier (`FORMAT/PS`) when [`REF_FLAG_HAS_PS`] is set in `flags`.
     pub ps: u32,
-    /// Read depth across the block (`FORMAT/DP`, falling back to `MIN_DP` if `DP` is omitted).
+    /// Read depth across the block (`FORMAT/DP` / `MED_DP`, falling back to `MIN_DP` if omitted).
     pub dp: u16,
     /// Minimum read depth across the block (`FORMAT/MIN_DP`, falling back to `DP` if `MIN_DP` is omitted).
     pub min_dp: u16,
+    /// Phred-scaled likelihood for `0/0` (`PL[0]`).
+    pub pl_00: u16,
     /// Phred-scaled likelihood for `0/<*>` (`PL[1]`).
     pub pl_01: u16,
     /// Phred-scaled likelihood for `<*>/<*>` (`PL[2]`).
@@ -36,8 +39,8 @@ pub struct RefBlock {
     pub flags: u8,
     /// Per-record filter status ([`FilterStatus`] as `u8`; `0` = `Pass`).
     pub filter: u8,
-    /// Reserved byte to maintain 24-byte `#[repr(C)]` alignment with zero implicit padding.
-    pub reserved: u8,
+    /// Reserved bytes to maintain 28-byte `#[repr(C)]` alignment with zero implicit padding.
+    pub reserved: [u8; 3],
 }
 
 impl RefBlock {
@@ -51,18 +54,24 @@ impl RefBlock {
         gq: u8,
         flags: u8,
     ) -> Self {
+        let full_flags = if (flags & REF_FLAG_MISSING_GT) == 0 {
+            flags | REF_FLAG_HAS_GQ
+        } else {
+            flags
+        };
         Self {
             start,
             end,
             ps: 0,
             dp: min_dp,
             min_dp,
+            pl_00: 0,
             pl_01,
             pl_11,
             gq,
-            flags,
+            flags: full_flags,
             filter: FilterStatus::Pass as u8,
-            reserved: 0,
+            reserved: [0; 3],
         }
     }
 
@@ -80,6 +89,41 @@ impl RefBlock {
         filter: FilterStatus,
         ps: Option<u32>,
     ) -> Self {
+        let full_flags = if (flags & REF_FLAG_MISSING_GT) == 0 {
+            flags | REF_FLAG_HAS_GQ
+        } else {
+            flags
+        };
+        Self::new_with_pl00(
+            start,
+            end,
+            dp,
+            min_dp,
+            0,
+            pl_01,
+            pl_11,
+            gq,
+            full_flags,
+            filter,
+            ps,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new_with_pl00(
+        start: u32,
+        end: u32,
+        dp: u16,
+        min_dp: u16,
+        pl_00: u16,
+        pl_01: u16,
+        pl_11: u16,
+        gq: u8,
+        flags: u8,
+        filter: FilterStatus,
+        ps: Option<u32>,
+    ) -> Self {
         let (ps_val, full_flags) = match ps {
             Some(v) => (v, flags | REF_FLAG_HAS_PS),
             None => (0, flags & !REF_FLAG_HAS_PS),
@@ -90,18 +134,24 @@ impl RefBlock {
             ps: ps_val,
             dp,
             min_dp,
+            pl_00,
             pl_01,
             pl_11,
             gq,
             flags: full_flags,
             filter: filter as u8,
-            reserved: 0,
+            reserved: [0; 3],
         }
     }
 
     #[inline]
     pub const fn is_missing(&self) -> bool {
         (self.flags & REF_FLAG_MISSING_GT) != 0
+    }
+
+    #[inline]
+    pub const fn has_gq(&self) -> bool {
+        (self.flags & REF_FLAG_HAS_GQ) != 0
     }
 
     #[inline]
@@ -135,7 +185,7 @@ impl RefBlock {
 
     #[inline]
     pub const fn pl_array(&self) -> [u16; 3] {
-        [0, self.pl_01, self.pl_11]
+        [self.pl_00, self.pl_01, self.pl_11]
     }
 
     /// Returns a copy of this block clamped to `[window_start, window_end]`.
@@ -162,7 +212,8 @@ pub enum FilterStatus {
     Pass = 0,
     RefCall = 1,
     LowQual = 2,
-    Other = 3,
+    NoCall = 3,
+    Other = 4,
 }
 
 impl FilterStatus {
@@ -172,6 +223,7 @@ impl FilterStatus {
             0 => Self::Pass,
             1 => Self::RefCall,
             2 => Self::LowQual,
+            3 => Self::NoCall,
             _ => Self::Other,
         }
     }
@@ -182,6 +234,7 @@ impl FilterStatus {
             Self::Pass => b"PASS",
             Self::RefCall => b"RefCall",
             Self::LowQual | Self::Other => b"LowQual",
+            Self::NoCall => b"NoCall",
         }
     }
 }
@@ -484,7 +537,7 @@ impl PackedWindowBuffer {
     /// Format:
     /// - `ref_block_count: u32` (little-endian)
     /// - `variant_count: u32` (little-endian)
-    /// - `ref_blocks`: `ref_block_count * 24` raw bytes (`bytemuck::cast_slice`)
+    /// - `ref_blocks`: `ref_block_count * 28` raw bytes (`bytemuck::cast_slice`)
     /// - `variants`: concatenated encoded `VariantRecord`s
     pub fn encode(&self) -> Vec<u8> {
         let ref_bytes: &[u8] = bytemuck::cast_slice(&self.ref_blocks);
@@ -541,9 +594,10 @@ mod tests {
 
     #[test]
     fn test_ref_block_size_and_clamp() {
-        assert_eq!(std::mem::size_of::<RefBlock>(), 24);
+        assert_eq!(std::mem::size_of::<RefBlock>(), 28);
         let block = RefBlock::new(95_000, 105_000, 32, 60, 900, 50, 0);
         assert!(!block.is_missing());
+        assert!(block.has_gq());
         assert_eq!(block.dp, 32);
         assert_eq!(block.min_dp, 32);
         assert_eq!(block.pl_array(), [0, 60, 900]);

@@ -260,13 +260,11 @@ pub fn unify_window_sites_with_ploidy(
             if eff_ploidy == EffectivePloidy::Zero {
                 continue;
             }
-            if is_qualifying_variant(var) {
-                if var_end > var.pos {
-                    multi_base_records.push((s_idx, var));
-                }
-                if var.pos >= window_start {
-                    site_records.entry(var.pos).or_default().push((var, eff_ploidy));
-                }
+            if is_qualifying_variant(var) && var_end > var.pos {
+                multi_base_records.push((s_idx, var));
+            }
+            if var.pos >= window_start {
+                site_records.entry(var.pos).or_default().push((var, eff_ploidy));
             }
         }
     }
@@ -274,10 +272,17 @@ pub fn unify_window_sites_with_ploidy(
     let mut unified_sites = Vec::with_capacity(site_records.len());
 
     for (pos, records) in site_records {
-        // 1. Find the longest REF allele at `pos` and max QUAL
-        let mut longest_ref: &[u8] = &records[0].0.ref_allele;
-        let mut max_qual: f32 = 0.0;
-        for &(r, _) in &records {
+        // 1. Find the longest REF allele and max QUAL across qualifying records at `pos`
+        let mut qualifying_iter = records
+            .iter()
+            .copied()
+            .filter(|&(r, _)| is_qualifying_variant(r));
+        let Some((first_q, _)) = qualifying_iter.next() else {
+            continue;
+        };
+        let mut longest_ref: &[u8] = &first_q.ref_allele;
+        let mut max_qual: f32 = first_q.qual.max(0.0);
+        for (r, _) in qualifying_iter {
             if r.ref_allele.len() > longest_ref.len() {
                 longest_ref = &r.ref_allele;
             }
@@ -367,7 +372,7 @@ pub fn unify_window_sites_with_ploidy(
                             }
                             let min_ref = &s_ref[..s_ref.len() - trim];
                             let min_alt = &s_alt[..s_alt.len() - trim];
-                            if min_ref.len() <= cohort_ref.len() {
+                            if min_ref.len() <= cohort_ref.len() && cohort_ref.starts_with(min_ref) {
                                 normalize_allele(min_ref, min_alt, &cohort_ref)
                             } else {
                                 // Uncalled deletion spanning beyond the trimmed `cohort_ref`
@@ -610,5 +615,66 @@ mod tests {
         assert_eq!(sites[2].alt_alleles[1].as_slice(), b"A");
         assert_eq!(sites[2].uncalled_alts.len(), 1);
         assert_eq!(sites[2].uncalled_alts[0].as_slice(), b"ACGT>A");
+    }
+
+    #[test]
+    fn test_uncalled_candidates_from_nocall_and_refcall_samples() {
+        // Sample 0 has PASS T->TA (1/1) at pos 1422; Sample 1 has NoCall T->TC (./.)
+        // Sample 0 has PASS C->CT (0/1) at pos 40378; Sample 1 has RefCall CT->C (0/0)
+        // Expected:
+        // - pos 1422: REF=T, ALT=[TA], UNCALLED=[TC]
+        // - pos 40378: REF=C (NOT expanded by uncalled RefCall deletion!), ALT=[CT], UNCALLED=[CT>C]
+        let mut s0 = PackedWindowBuffer::new();
+        s0.variants.push(make_var(
+            1422,
+            28.0,
+            FilterStatus::Pass,
+            b"T",
+            &[b"TA"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+        ));
+        s0.variants.push(make_var(
+            40378,
+            12.7,
+            FilterStatus::Pass,
+            b"C",
+            &[b"CT"],
+            [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+        ));
+
+        let mut s1 = PackedWindowBuffer::new();
+        s1.variants.push(make_var(
+            1422,
+            0.3,
+            FilterStatus::NoCall,
+            b"T",
+            &[b"TC"],
+            [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+        ));
+        s1.variants.push(make_var(
+            40378,
+            0.0,
+            FilterStatus::RefCall,
+            b"CT",
+            &[b"C"],
+            [GenotypeAllele::REF, GenotypeAllele::REF],
+        ));
+
+        let sites = unify_window_sites(&[s0, s1], 1, 100_000);
+        assert_eq!(sites.len(), 2);
+
+        assert_eq!(sites[0].pos, 1422);
+        assert_eq!(sites[0].ref_allele.as_slice(), b"T");
+        assert_eq!(sites[0].alt_alleles.len(), 1);
+        assert_eq!(sites[0].alt_alleles[0].as_slice(), b"TA");
+        assert_eq!(sites[0].uncalled_alts.len(), 1);
+        assert_eq!(sites[0].uncalled_alts[0].as_slice(), b"TC");
+
+        assert_eq!(sites[1].pos, 40378);
+        assert_eq!(sites[1].ref_allele.as_slice(), b"C");
+        assert_eq!(sites[1].alt_alleles.len(), 1);
+        assert_eq!(sites[1].alt_alleles[0].as_slice(), b"CT");
+        assert_eq!(sites[1].uncalled_alts.len(), 1);
+        assert_eq!(sites[1].uncalled_alts[0].as_slice(), b"CT>C");
     }
 }

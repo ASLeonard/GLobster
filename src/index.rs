@@ -67,6 +67,33 @@ impl LoadedIndex {
         }
     }
 
+    /// Returns true if this index contains at least one non-empty bin for `contig_name`.
+    pub fn has_contig_data(&self, contig_name: &str) -> bool {
+        let header = match self {
+            LoadedIndex::Tabix(idx) => idx.header(),
+            LoadedIndex::Csi(idx) => idx.header(),
+        };
+        let Some(header) = header else {
+            return false;
+        };
+        let Some(ref_seq_id) = header
+            .reference_sequence_names()
+            .get_index_of(contig_name.as_bytes())
+        else {
+            return false;
+        };
+        match self {
+            LoadedIndex::Tabix(idx) => idx
+                .reference_sequences()
+                .get(ref_seq_id)
+                .is_some_and(|rs| !rs.bins().is_empty()),
+            LoadedIndex::Csi(idx) => idx
+                .reference_sequences()
+                .get(ref_seq_id)
+                .is_some_and(|rs| !rs.bins().is_empty()),
+        }
+    }
+
     /// Queries the index for coalesced BGZF virtual-offset chunks overlapping `[start_1based, end_1based]`.
     /// Returns an empty `Vec` if `contig_name` is not present in this sample's index.
     pub fn query_chunks(
@@ -152,6 +179,18 @@ pub struct SampleDataset {
 pub struct CohortMetadata {
     pub samples: Vec<SampleDataset>,
     pub contigs: Vec<ContigInfo>,
+}
+
+impl CohortMetadata {
+    /// Returns the subset of [`Self::contigs`] that contain at least one indexed record
+    /// in at least one sample's `.tbi`/`.csi` index, preserving original [`ContigInfo::id`]s.
+    pub fn active_contigs(&self) -> Vec<ContigInfo> {
+        self.contigs
+            .iter()
+            .filter(|c| self.samples.iter().any(|s| s.index.has_contig_data(&c.name)))
+            .cloned()
+            .collect()
+    }
 }
 
 /// A 1-based closed genomic interval `[start, end]` on a single contig.

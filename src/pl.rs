@@ -1,6 +1,6 @@
 use crate::schema::{
-    AlleleBytes, FilterStatus, GenotypeAllele, REF_FLAG_HAPLOID, REF_FLAG_MISSING_GT,
-    REF_FLAG_PHASED, RefBlock, VariantRecord,
+    AlleleBytes, FilterStatus, GenotypeAllele, REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ,
+    REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, VariantRecord,
 };
 use smallvec::SmallVec;
 
@@ -184,10 +184,11 @@ pub fn normalize_allele(
 
 /// Conservatively aggregates one or more sorted `RefBlock`s overlapping `[span_start, span_end]`.
 ///
-/// - If `blocks` do not contiguously cover `[span_start, span_end]`, or any overlapping block
-///   has a missing genotype (`./.`), returns a missing `RefBlock` (`REF_FLAG_MISSING_GT`).
-/// - Otherwise, takes the minimum `dp`, `min_dp`, `gq`, `pl_01`, and `pl_11` across all blocks
-///   overlapping the span, preserving consistent phase sets (`PS`) and filter status (`FT`).
+/// - If `blocks` do not contiguously cover `[span_start, span_end]` (a coverage gap), returns a
+///   missing `RefBlock` (`REF_FLAG_MISSING_GT`, without `REF_FLAG_HAS_GQ`) and zeroed `PL`s (`[0, 0, 0]`).
+/// - If `blocks` contiguously cover `[span_start, span_end]`, aggregates conservative likelihoods
+///   and depths (`max(pl_00)`, `min(pl_01)`, `min(pl_11)` normalized by `min`, `min(dp)`, `min(min_dp)`,
+///   `min(gq)`), preserving `./.` missingness and non-zero `PL`s when an overlapping block is `./.`.
 pub fn aggregate_ref_blocks(
     blocks: &[RefBlock],
     span_start: u32,
@@ -201,12 +202,15 @@ pub fn aggregate_ref_blocks(
     let mut agg_dp = u16::MAX;
     let mut min_dp = u16::MAX;
     let mut min_gq = u8::MAX;
+    let mut max_pl_00: u16 = 0;
     let mut min_pl_01 = u16::MAX;
     let mut min_pl_11 = u16::MAX;
-    let mut any_missing = false;
+    let mut has_gap = false;
+    let mut any_missing_gt = false;
     let mut any_overlap = false;
     let mut any_haploid = false;
     let mut all_phased = true;
+    let mut all_have_gq = true;
     let mut agg_filter = FilterStatus::Pass;
     let mut agg_ps: Option<u32> = None;
     let mut ps_initialized = false;
@@ -222,10 +226,13 @@ pub fn aggregate_ref_blocks(
 
         // Check for gap before this block
         if b.start > expected_pos {
-            any_missing = true;
+            has_gap = true;
         }
         if b.is_missing() {
-            any_missing = true;
+            any_missing_gt = true;
+        }
+        if !b.has_gq() {
+            all_have_gq = false;
         }
         if b.is_haploid() {
             any_haploid = true;
@@ -236,6 +243,11 @@ pub fn aggregate_ref_blocks(
 
         match b.filter_status() {
             FilterStatus::LowQual | FilterStatus::Other => agg_filter = FilterStatus::LowQual,
+            FilterStatus::NoCall
+                if matches!(agg_filter, FilterStatus::Pass | FilterStatus::RefCall) =>
+            {
+                agg_filter = FilterStatus::NoCall;
+            }
             FilterStatus::RefCall if agg_filter == FilterStatus::Pass => {
                 agg_filter = FilterStatus::RefCall;
             }
@@ -252,6 +264,7 @@ pub fn aggregate_ref_blocks(
         agg_dp = agg_dp.min(b.dp);
         min_dp = min_dp.min(b.min_dp);
         min_gq = min_gq.min(b.gq);
+        max_pl_00 = max_pl_00.max(b.pl_00);
         min_pl_01 = min_pl_01.min(b.pl_01);
         min_pl_11 = min_pl_11.min(b.pl_11);
 
@@ -266,20 +279,21 @@ pub fn aggregate_ref_blocks(
 
     if expected_pos <= span_end {
         // Span was not covered all the way to `span_end`
-        any_missing = true;
+        has_gap = true;
     }
 
     let mut flags = if any_haploid { REF_FLAG_HAPLOID } else { 0 };
-    if all_phased && !any_haploid {
+    if all_phased && !any_haploid && !has_gap && !any_missing_gt {
         flags |= REF_FLAG_PHASED;
     }
 
-    if any_missing {
-        Some(RefBlock::new_full(
+    if has_gap {
+        Some(RefBlock::new_with_pl00(
             span_start,
             span_end,
             if agg_dp == u16::MAX { 0 } else { agg_dp },
             if min_dp == u16::MAX { 0 } else { min_dp },
+            0,
             0,
             0,
             0,
@@ -288,17 +302,37 @@ pub fn aggregate_ref_blocks(
             None,
         ))
     } else {
-        Some(RefBlock::new_full(
+        let raw_00 = max_pl_00;
+        let raw_01 = if min_pl_01 == u16::MAX { 0 } else { min_pl_01 };
+        let raw_11 = if min_pl_11 == u16::MAX { 0 } else { min_pl_11 };
+        let min_pl = raw_00.min(raw_01).min(raw_11);
+        let pl_00 = raw_00 - min_pl;
+        let pl_01 = raw_01 - min_pl;
+        let pl_11 = raw_11 - min_pl;
+
+        if any_missing_gt {
+            flags |= REF_FLAG_MISSING_GT;
+        }
+        if all_have_gq {
+            flags |= REF_FLAG_HAS_GQ;
+        }
+
+        Some(RefBlock::new_with_pl00(
             span_start,
             span_end,
             agg_dp,
             min_dp,
-            min_pl_01,
-            min_pl_11,
-            min_gq,
+            pl_00,
+            pl_01,
+            pl_11,
+            if all_have_gq { min_gq } else { 0 },
             flags,
             agg_filter,
-            if !any_haploid { agg_ps } else { None },
+            if !any_haploid && !any_missing_gt {
+                agg_ps
+            } else {
+                None
+            },
         ))
     }
 }
@@ -474,34 +508,30 @@ pub fn project_ref_block_pl_with_ploidy(
     if target_ploidy == 1 {
         let len = haploid_pl_count(total_alleles);
         out_pl.reserve(len);
-        if block.is_missing() {
+        if block.is_missing() && block.pl_00 == 0 && block.pl_01 == 0 && block.pl_11 == 0 {
             out_pl.resize(len, 0);
             return;
         }
-        // In a haploid RefBlock (or diploid RefBlock coerced to haploid), use the non-REF likelihood:
-        // for a haploid block `pl_11 == pl_01`; for a diploid block coerced to haploid, `pl_11` is `<*>/<*>`
-        // (falling back to `pl_01` if `pl_11 == 0`).
+        // In a haploid RefBlock (or diploid RefBlock coerced to haploid), compare REF (`pl_00`) vs
+        // non-REF (`pl_11`, falling back to `pl_01` if `pl_11 == 0`) and re-normalize to 0.
+        let pl_ref = block.pl_00;
         let pl_non_ref = if block.pl_11 > 0 {
             block.pl_11
         } else {
             block.pl_01
         };
-        out_pl.push(0);
+        let base = pl_ref.min(pl_non_ref);
+        out_pl.push(pl_ref - base);
         for _ in 1..total_alleles {
-            out_pl.push(pl_non_ref);
+            out_pl.push(pl_non_ref - base);
         }
         return;
     }
 
     out_pl.reserve(diploid_pl_count(total_alleles));
 
-    if block.is_missing() {
-        out_pl.resize(diploid_pl_count(total_alleles), 0);
-        return;
-    }
-
     // k = 0: (0, 0) -> REF/REF
-    out_pl.push(0);
+    out_pl.push(block.pl_00);
 
     // k = 1..=K:
     //   j = 0 -> (0, k) uses pl_01 (REF / <*>)
@@ -591,6 +621,8 @@ pub fn project_variant_record_pl_with_ploidy(
     let expected_diploid_sample_pl = diploid_pl_count(sample_total_gvcf_alleles);
     let expected_haploid_sample_pl = haploid_pl_count(sample_total_gvcf_alleles);
 
+    let all_cohort_alts_unseen = cohort_to_sample[1..].iter().all(|&idx| idx == non_ref_idx);
+
     if target_ploidy == 1 {
         let h0 = if var.is_haploid() {
             remap_gt(var.gt[0])
@@ -607,6 +639,11 @@ pub fn project_variant_record_pl_with_ploidy(
 
         let num_out_pl = haploid_pl_count(total_cohort_alleles);
         out_pl.reserve(num_out_pl);
+
+        if remapped_gt[0].is_missing() && all_cohort_alts_unseen {
+            out_pl.resize(num_out_pl, 0);
+            return remapped_gt;
+        }
 
         if var.pl.len() == expected_haploid_sample_pl {
             // Native haploid PL table: direct 1-to-1 allele lookup
@@ -645,6 +682,11 @@ pub fn project_variant_record_pl_with_ploidy(
 
     let num_out_pl = diploid_pl_count(total_cohort_alleles);
     out_pl.reserve(num_out_pl);
+
+    if (remapped_gt[0].is_missing() || remapped_gt[1].is_missing()) && all_cohort_alts_unseen {
+        out_pl.resize(num_out_pl, 0);
+        return remapped_gt;
+    }
 
     if var.pl.len() >= expected_diploid_sample_pl {
         for k in 0..total_cohort_alleles {
@@ -945,6 +987,73 @@ mod tests {
         // Gap in coverage (100..=115 extends past 110) -> marked missing
         let agg_gap = aggregate_ref_blocks(&blocks, 100, 115).unwrap();
         assert!(agg_gap.is_missing());
+        assert!(!agg_gap.has_gq());
         assert_eq!(agg_gap.pl_array(), [0, 0, 0]);
+    }
+
+    #[test]
+    fn test_missing_ref_block_preserves_nonzero_pl00_and_unseen_nocall_zeroes_pl() {
+        // 1-bp `./.` RefBlock with PL = [29, 0, 2369] and GQ = 0
+        let missing_rb = RefBlock::new_with_pl00(
+            2701,
+            2701,
+            448,
+            448,
+            29,
+            0,
+            2369,
+            0,
+            REF_FLAG_MISSING_GT | REF_FLAG_HAS_GQ,
+            FilterStatus::Pass,
+            None,
+        );
+        let agg = aggregate_ref_blocks(&[missing_rb], 2701, 2701).unwrap();
+        assert!(agg.is_missing());
+        assert!(agg.has_gq());
+        assert_eq!(agg.gq, 0);
+        assert_eq!(agg.pl_array(), [29, 0, 2369]);
+
+        let mut pl_out = SmallVec::new();
+        project_ref_block_pl_with_ploidy(&agg, 2, 2, &mut pl_out);
+        assert_eq!(pl_out.as_slice(), &[29, 0, 2369, 0, 2369, 2369]);
+
+        // `./.` VariantRecord whose local ALT ("TC") is not in cohort ALTs (["TA"]) -> zeroes PL
+        let nocall_unseen = VariantRecord {
+            pos: 1422,
+            qual: 0.3,
+            filter: FilterStatus::NoCall,
+            ref_allele: AlleleBytes::from_slice(b"T"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"TC")],
+            gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+            phased: false,
+            gq: 12,
+            dp: 249,
+            min_dp: None,
+            ad: smallvec![26, 54, 0],
+            vaf: smallvec![0.2169, 0.0],
+            pl: smallvec![0, 15, 13, 990, 990, 990],
+            ps: None,
+        };
+        let gt_unseen = project_variant_record_pl(
+            &nocall_unseen,
+            b"T",
+            &[AlleleBytes::from_slice(b"TA")],
+            &mut pl_out,
+        );
+        assert_eq!(
+            gt_unseen,
+            [GenotypeAllele::MISSING, GenotypeAllele::MISSING]
+        );
+        assert_eq!(pl_out.as_slice(), &[0, 0, 0]);
+
+        // `./.` VariantRecord whose local ALT matches cohort ALT ("TA") -> preserves PL
+        let gt_seen = project_variant_record_pl(
+            &nocall_unseen,
+            b"T",
+            &[AlleleBytes::from_slice(b"TC")],
+            &mut pl_out,
+        );
+        assert_eq!(gt_seen, [GenotypeAllele::MISSING, GenotypeAllele::MISSING]);
+        assert_eq!(pl_out.as_slice(), &[0, 15, 13]);
     }
 }

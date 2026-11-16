@@ -66,6 +66,10 @@ struct Cli {
     #[arg(long = "max-homopolymer-alleles", default_value_t = 2, value_name = "N")]
     max_homopolymer_alleles: usize,
 
+    /// Minimum maximum per-allele Phred quality (INFO/AQ) required for PASS (0 = disabled).
+    #[arg(long = "min-aq", default_value_t = 0, value_name = "INT")]
+    min_aq: u32,
+
     /// Write a CSI (`.csi`) index instead of the default Tabix (`.tbi`) index for `.vcf.gz` output.
     #[arg(long = "csi", conflicts_with = "no_index")]
     csi: bool,
@@ -158,6 +162,7 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
         min_dp: cli.min_dp,
         min_call_rate: cli.min_call_rate,
         max_homopolymer_alleles: cli.max_homopolymer_alleles,
+        min_aq: cli.min_aq,
     })
 }
 
@@ -312,6 +317,8 @@ mod tests {
             "0.9",
             "--max-homopolymer-alleles",
             "3",
+            "--min-aq",
+            "10",
             "-o",
             "out.vcf.gz",
         ]);
@@ -323,6 +330,7 @@ mod tests {
                 min_dp: 20,
                 min_call_rate: 0.9,
                 max_homopolymer_alleles: 3,
+                min_aq: 10,
             }
         );
         Ok(())

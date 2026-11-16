@@ -1,6 +1,6 @@
 use crate::schema::{
     AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
-    REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, VariantRecord,
+    REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, VariantRecord,
 };
 use anyhow::{Result, bail};
 use smallvec::SmallVec;
@@ -51,7 +51,30 @@ pub fn parse_f32_fast(bytes: &[u8]) -> Option<f32> {
     if bytes.is_empty() || bytes == b"." {
         return None;
     }
-    std::str::from_utf8(bytes).ok()?.parse::<f32>().ok()
+    let mut int_part: u64 = 0;
+    let mut frac_part: u64 = 0;
+    let mut frac_scale: f64 = 1.0;
+    let mut in_frac = false;
+    for &b in bytes {
+        if b == b'.' {
+            if in_frac {
+                return None;
+            }
+            in_frac = true;
+            continue;
+        }
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return std::str::from_utf8(bytes).ok()?.parse::<f32>().ok();
+        }
+        if !in_frac {
+            int_part = int_part.saturating_mul(10).saturating_add(d as u64);
+        } else if frac_scale < 1e12 {
+            frac_part = frac_part * 10 + d as u64;
+            frac_scale *= 10.0;
+        }
+    }
+    Some(((int_part as f64) + (frac_part as f64) / frac_scale) as f32)
 }
 
 /// Parses a haploid (`0`, `1`, `.`) or diploid (`0/0`, `0/1`, `1|2`, `./.`) `GT` field.
@@ -175,8 +198,38 @@ fn parse_filter_status(filter_col: &[u8]) -> FilterStatus {
         b"PASS" | b"." => FilterStatus::Pass,
         b"RefCall" => FilterStatus::RefCall,
         b"LowQual" => FilterStatus::LowQual,
+        b"NoCall" => FilterStatus::NoCall,
         _ => FilterStatus::Other,
     }
+}
+
+#[inline]
+fn parse_ref_block_gt_flags(gt_b: &[u8]) -> u8 {
+    let (gt, phased, is_missing) = parse_gt(gt_b);
+    let mut flags = 0u8;
+    if is_missing {
+        flags |= REF_FLAG_MISSING_GT;
+    }
+    if phased {
+        flags |= REF_FLAG_PHASED;
+    }
+    if gt[1].is_none() {
+        flags |= REF_FLAG_HAPLOID;
+    }
+    flags
+}
+
+#[inline]
+fn parse_ref_block_pl(pl_b: &[u8], is_haploid: bool) -> (u16, u16, u16) {
+    let mut pl_iter = pl_b.split(|&b| b == b',');
+    let pl_00 = pl_iter.next().and_then(parse_u16_clamped).unwrap_or(0);
+    let pl_01 = pl_iter.next().and_then(parse_u16_clamped).unwrap_or(0);
+    let pl_11 = match pl_iter.next().and_then(parse_u16_clamped) {
+        Some(v) => v,
+        None if is_haploid => pl_01,
+        None => 0,
+    };
+    (pl_00, pl_01, pl_11)
 }
 
 fn parse_ref_block(
@@ -193,128 +246,124 @@ fn parse_ref_block(
     let mut gq: u8 = 0;
     let mut dp: u16 = 0;
     let mut min_dp: u16 = 0;
+    let mut pl_00: u16 = 0;
     let mut pl_01: u16 = 0;
     let mut pl_11: u16 = 0;
     let mut ps: Option<u32> = None;
 
-    // Fast path for DeepVariant's canonical reference block FORMATs:
-    // `GT:GQ:MIN_DP:PL` or `GT:DP:GQ:MIN_DP:PL`
-    if format_col == b"GT:GQ:MIN_DP:PL" {
+    // Fast paths for DeepVariant's canonical reference block FORMATs:
+    // `GT:GQ:MIN_DP:MED_DP:PL`, `GT:GQ:MIN_DP:PL`, or `GT:DP:GQ:MIN_DP:PL`
+    if format_col == b"GT:GQ:MIN_DP:MED_DP:PL" {
         let mut s_iter = sample_col.split(|&b| b == b':');
         if let Some(gt_b) = s_iter.next() {
-            let (gt, phased, is_missing) = parse_gt(gt_b);
-            if is_missing {
-                flags |= REF_FLAG_MISSING_GT;
-            }
-            if phased {
-                flags |= REF_FLAG_PHASED;
-            }
-            if gt[1].is_none() {
-                flags |= REF_FLAG_HAPLOID;
-            }
+            flags |= parse_ref_block_gt_flags(gt_b);
         }
-        if let Some(gq_b) = s_iter.next() {
-            gq = parse_u8_clamped(gq_b).unwrap_or(0);
+        if let Some(g) = s_iter.next().and_then(parse_u8_clamped) {
+            gq = g;
+            flags |= REF_FLAG_HAS_GQ;
+        }
+        let min_dp_opt = s_iter.next().and_then(parse_u16_clamped);
+        let med_dp_opt = s_iter.next().and_then(parse_u16_clamped);
+        dp = med_dp_opt.or(min_dp_opt).unwrap_or(0);
+        min_dp = min_dp_opt.or(med_dp_opt).unwrap_or(0);
+        if let Some(pl_b) = s_iter.next() {
+            (pl_00, pl_01, pl_11) = parse_ref_block_pl(pl_b, (flags & REF_FLAG_HAPLOID) != 0);
+        }
+    } else if format_col == b"GT:GQ:MIN_DP:PL" {
+        let mut s_iter = sample_col.split(|&b| b == b':');
+        if let Some(gt_b) = s_iter.next() {
+            flags |= parse_ref_block_gt_flags(gt_b);
+        }
+        if let Some(g) = s_iter.next().and_then(parse_u8_clamped) {
+            gq = g;
+            flags |= REF_FLAG_HAS_GQ;
         }
         if let Some(dp_b) = s_iter.next() {
             min_dp = parse_u16_clamped(dp_b).unwrap_or(0);
             dp = min_dp;
         }
         if let Some(pl_b) = s_iter.next() {
-            let mut pl_iter = pl_b.split(|&b| b == b',');
-            let _pl_00 = pl_iter.next();
-            if let Some(p01) = pl_iter.next() {
-                pl_01 = parse_u16_clamped(p01).unwrap_or(0);
-            }
-            if let Some(p11) = pl_iter.next() {
-                pl_11 = parse_u16_clamped(p11).unwrap_or(0);
-            } else if (flags & REF_FLAG_HAPLOID) != 0 {
-                pl_11 = pl_01;
-            }
+            (pl_00, pl_01, pl_11) = parse_ref_block_pl(pl_b, (flags & REF_FLAG_HAPLOID) != 0);
         }
     } else if format_col == b"GT:DP:GQ:MIN_DP:PL" {
         let mut s_iter = sample_col.split(|&b| b == b':');
         if let Some(gt_b) = s_iter.next() {
-            let (gt, phased, is_missing) = parse_gt(gt_b);
-            if is_missing {
-                flags |= REF_FLAG_MISSING_GT;
-            }
-            if phased {
-                flags |= REF_FLAG_PHASED;
-            }
-            if gt[1].is_none() {
-                flags |= REF_FLAG_HAPLOID;
-            }
+            flags |= parse_ref_block_gt_flags(gt_b);
         }
         let dp_opt = s_iter.next().and_then(parse_u16_clamped);
-        if let Some(gq_b) = s_iter.next() {
-            gq = parse_u8_clamped(gq_b).unwrap_or(0);
+        if let Some(g) = s_iter.next().and_then(parse_u8_clamped) {
+            gq = g;
+            flags |= REF_FLAG_HAS_GQ;
         }
         let min_dp_opt = s_iter.next().and_then(parse_u16_clamped);
         dp = dp_opt.or(min_dp_opt).unwrap_or(0);
         min_dp = min_dp_opt.or(dp_opt).unwrap_or(0);
         if let Some(pl_b) = s_iter.next() {
-            let mut pl_iter = pl_b.split(|&b| b == b',');
-            let _pl_00 = pl_iter.next();
-            if let Some(p01) = pl_iter.next() {
-                pl_01 = parse_u16_clamped(p01).unwrap_or(0);
-            }
-            if let Some(p11) = pl_iter.next() {
-                pl_11 = parse_u16_clamped(p11).unwrap_or(0);
-            } else if (flags & REF_FLAG_HAPLOID) != 0 {
-                pl_11 = pl_01;
-            }
+            (pl_00, pl_01, pl_11) = parse_ref_block_pl(pl_b, (flags & REF_FLAG_HAPLOID) != 0);
         }
     } else {
         // Fallback for arbitrary FORMAT tag order
-        let mut saw_p11 = false;
         let mut dp_opt: Option<u16> = None;
+        let mut med_dp_opt: Option<u16> = None;
         let mut min_dp_opt: Option<u16> = None;
+        let mut pl_bytes: Option<&[u8]> = None;
         for (k, v) in format_col
             .split(|&b| b == b':')
             .zip(sample_col.split(|&b| b == b':'))
         {
             match k {
-                b"GT" => {
-                    let (gt, phased, is_missing) = parse_gt(v);
-                    if is_missing {
-                        flags |= REF_FLAG_MISSING_GT;
-                    }
-                    if phased {
-                        flags |= REF_FLAG_PHASED;
-                    }
-                    if gt[1].is_none() {
-                        flags |= REF_FLAG_HAPLOID;
+                b"GT" => flags |= parse_ref_block_gt_flags(v),
+                b"GQ" => {
+                    if let Some(g) = parse_u8_clamped(v) {
+                        gq = g;
+                        flags |= REF_FLAG_HAS_GQ;
                     }
                 }
-                b"GQ" => gq = parse_u8_clamped(v).unwrap_or(0),
                 b"DP" => dp_opt = parse_u16_clamped(v),
+                b"MED_DP" => med_dp_opt = parse_u16_clamped(v),
                 b"MIN_DP" => min_dp_opt = parse_u16_clamped(v),
                 b"PS" => ps = parse_u32_fast(v),
-                b"PL" => {
-                    let mut pl_iter = v.split(|&b| b == b',');
-                    let _pl_00 = pl_iter.next();
-                    if let Some(p01) = pl_iter.next() {
-                        pl_01 = parse_u16_clamped(p01).unwrap_or(0);
-                    }
-                    if let Some(p11) = pl_iter.next() {
-                        pl_11 = parse_u16_clamped(p11).unwrap_or(0);
-                        saw_p11 = true;
-                    }
-                }
+                b"PL" => pl_bytes = Some(v),
                 _ => {}
             }
         }
-        dp = dp_opt.or(min_dp_opt).unwrap_or(0);
-        min_dp = min_dp_opt.or(dp_opt).unwrap_or(0);
-        if !saw_p11 && (flags & REF_FLAG_HAPLOID) != 0 {
-            pl_11 = pl_01;
+        dp = dp_opt.or(med_dp_opt).or(min_dp_opt).unwrap_or(0);
+        min_dp = min_dp_opt.or(dp_opt).or(med_dp_opt).unwrap_or(0);
+        if let Some(pl_b) = pl_bytes {
+            (pl_00, pl_01, pl_11) = parse_ref_block_pl(pl_b, (flags & REF_FLAG_HAPLOID) != 0);
         }
     }
 
-    Ok(RefBlock::new_full(
-        pos, end, dp, min_dp, pl_01, pl_11, gq, flags, filter, ps,
+    Ok(RefBlock::new_with_pl00(
+        pos, end, dp, min_dp, pl_00, pl_01, pl_11, gq, flags, filter, ps,
     ))
+}
+
+#[inline]
+fn parse_ad_slice(v: &[u8], ad: &mut SmallVec<[u16; 3]>) {
+    if v != b"." && !v.is_empty() {
+        for item in v.split(|&b| b == b',') {
+            ad.push(parse_u16_clamped(item).unwrap_or(0));
+        }
+    }
+}
+
+#[inline]
+fn parse_vaf_slice(v: &[u8], vaf: &mut SmallVec<[f32; 2]>) {
+    if v != b"." && !v.is_empty() {
+        for item in v.split(|&b| b == b',') {
+            vaf.push(parse_f32_fast(item).unwrap_or(0.0));
+        }
+    }
+}
+
+#[inline]
+fn parse_pl_slice(v: &[u8], pl: &mut SmallVec<[u16; 6]>) {
+    if v != b"." && !v.is_empty() {
+        for item in v.split(|&b| b == b',') {
+            pl.push(parse_u16_clamped(item).unwrap_or(0));
+        }
+    }
 }
 
 fn parse_variant_record(
@@ -348,42 +397,63 @@ fn parse_variant_record(
     let mut vaf: SmallVec<[f32; 2]> = SmallVec::new();
     let mut pl: SmallVec<[u16; 6]> = SmallVec::new();
 
-    for (k, v) in format_col
-        .split(|&b| b == b':')
-        .zip(sample_col.split(|&b| b == b':'))
-    {
-        match k {
-            b"GT" => {
-                let (parsed_gt, is_phased, _missing) = parse_gt(v);
-                gt = parsed_gt;
-                phased = is_phased;
-            }
-            b"GQ" => gq = parse_u8_clamped(v).unwrap_or(0),
-            b"DP" => dp_opt = parse_u16_clamped(v),
-            b"MIN_DP" => min_dp = parse_u16_clamped(v),
-            b"PS" => ps = parse_u32_fast(v),
-            b"AD" => {
-                if v != b"." {
-                    for item in v.split(|&b| b == b',') {
-                        ad.push(parse_u16_clamped(item).unwrap_or(0));
-                    }
+    if format_col == b"GT:GQ:DP:AD:VAF:PS:PL" {
+        let mut s_iter = sample_col.split(|&b| b == b':');
+        if let Some(gt_b) = s_iter.next() {
+            (gt, phased, _) = parse_gt(gt_b);
+        }
+        if let Some(gq_b) = s_iter.next() {
+            gq = parse_u8_clamped(gq_b).unwrap_or(0);
+        }
+        dp_opt = s_iter.next().and_then(parse_u16_clamped);
+        if let Some(ad_b) = s_iter.next() {
+            parse_ad_slice(ad_b, &mut ad);
+        }
+        if let Some(vaf_b) = s_iter.next() {
+            parse_vaf_slice(vaf_b, &mut vaf);
+        }
+        ps = s_iter.next().and_then(parse_u32_fast);
+        if let Some(pl_b) = s_iter.next() {
+            parse_pl_slice(pl_b, &mut pl);
+        }
+    } else if format_col == b"GT:GQ:DP:AD:VAF:PL" {
+        let mut s_iter = sample_col.split(|&b| b == b':');
+        if let Some(gt_b) = s_iter.next() {
+            (gt, phased, _) = parse_gt(gt_b);
+        }
+        if let Some(gq_b) = s_iter.next() {
+            gq = parse_u8_clamped(gq_b).unwrap_or(0);
+        }
+        dp_opt = s_iter.next().and_then(parse_u16_clamped);
+        if let Some(ad_b) = s_iter.next() {
+            parse_ad_slice(ad_b, &mut ad);
+        }
+        if let Some(vaf_b) = s_iter.next() {
+            parse_vaf_slice(vaf_b, &mut vaf);
+        }
+        if let Some(pl_b) = s_iter.next() {
+            parse_pl_slice(pl_b, &mut pl);
+        }
+    } else {
+        for (k, v) in format_col
+            .split(|&b| b == b':')
+            .zip(sample_col.split(|&b| b == b':'))
+        {
+            match k {
+                b"GT" => {
+                    let (parsed_gt, is_phased, _missing) = parse_gt(v);
+                    gt = parsed_gt;
+                    phased = is_phased;
                 }
+                b"GQ" => gq = parse_u8_clamped(v).unwrap_or(0),
+                b"DP" => dp_opt = parse_u16_clamped(v),
+                b"MIN_DP" => min_dp = parse_u16_clamped(v),
+                b"PS" => ps = parse_u32_fast(v),
+                b"AD" => parse_ad_slice(v, &mut ad),
+                b"VAF" => parse_vaf_slice(v, &mut vaf),
+                b"PL" => parse_pl_slice(v, &mut pl),
+                _ => {}
             }
-            b"VAF" => {
-                if v != b"." {
-                    for item in v.split(|&b| b == b',') {
-                        vaf.push(parse_f32_fast(item).unwrap_or(0.0));
-                    }
-                }
-            }
-            b"PL" => {
-                if v != b"." {
-                    for item in v.split(|&b| b == b',') {
-                        pl.push(parse_u16_clamped(item).unwrap_or(0));
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
@@ -587,5 +657,48 @@ mod tests {
         assert_eq!(packer.windows[1].ref_blocks[0].end, 110_000);
 
         assert!(packer.windows[2].ref_blocks.is_empty());
+    }
+
+    #[test]
+    fn test_parse_med_dp_missing_ref_block_pl00_and_nocall_variant() {
+        let rb_line = b"25\t2701\t.\tC\t<*>\t0\t.\tEND=2701\tGT:GQ:MIN_DP:MED_DP:PL\t./.:0:448:448:29,0,2369";
+        match parse_gvcf_line(rb_line).unwrap().unwrap() {
+            ParsedGvcfRecord::RefBlock { chrom, block } => {
+                assert_eq!(chrom, b"25");
+                assert_eq!(block.start, 2701);
+                assert_eq!(block.end, 2701);
+                assert!(block.is_missing());
+                assert!(block.has_gq());
+                assert_eq!(block.gq, 0);
+                assert_eq!(block.min_dp, 448);
+                assert_eq!(block.dp, 448);
+                assert_eq!(block.pl_array(), [29, 0, 2369]);
+            }
+            _ => panic!("Expected RefBlock"),
+        }
+
+        let rb_med = b"25\t4\t.\tA\t<*>\t0\t.\tEND=18\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:314:325:0,300,2999";
+        match parse_gvcf_line(rb_med).unwrap().unwrap() {
+            ParsedGvcfRecord::RefBlock { block, .. } => {
+                assert!(!block.is_missing());
+                assert!(block.has_gq());
+                assert_eq!(block.min_dp, 314);
+                assert_eq!(block.dp, 325);
+                assert_eq!(block.pl_array(), [0, 300, 2999]);
+            }
+            _ => panic!("Expected RefBlock"),
+        }
+
+        let nocall_var = b"25\t241\t.\tC\tG,<*>\t2.6\tNoCall\t.\tGT:GQ:DP:AD:VAF:PL\t./.:3:330:119,199,0:0.60303,0:0,2,7,990,990,990";
+        match parse_gvcf_line(nocall_var).unwrap().unwrap() {
+            ParsedGvcfRecord::Variant { record, .. } => {
+                assert_eq!(record.filter, FilterStatus::NoCall);
+                assert_eq!(record.gq, 3);
+                assert_eq!(record.dp, 330);
+                assert_eq!(record.gt, [GenotypeAllele::MISSING, GenotypeAllele::MISSING]);
+                assert_eq!(record.pl.as_slice(), &[0, 2, 7, 990, 990, 990]);
+            }
+            _ => panic!("Expected Variant"),
+        }
     }
 }
