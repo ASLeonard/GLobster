@@ -1,6 +1,6 @@
 use crate::schema::{
     AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
-    REF_FLAG_MISSING_GT, REF_FLAG_PHASED, REF_FLAG_SPANNING_DEL, RefBlock, VariantRecord,
+    REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, VariantRecord,
 };
 use anyhow::{Result, bail};
 use smallvec::SmallVec;
@@ -461,38 +461,28 @@ impl RegionWindowPacker {
         }
     }
 
-    /// Inserts a `VariantRecord` into the Micro-Window owning `record.pos`.
+    /// Inserts a `VariantRecord` into every Micro-Window overlapped by `[record.pos, record.end_pos()]`.
     ///
-    /// - If `record` is a `RefCall` (`0/0`), also synthesizes a 1-bp (or multi-bp) `RefBlock`
-    ///   for downstream coordinates if it spans across multiple bases.
-    /// - If `record` is a multi-base deletion whose reference span crosses a Micro-Window boundary,
-    ///   seeds a spanning block (`REF_FLAG_SPANNING_DEL`) into subsequent overlapping Micro-Windows.
+    /// Primary cohort site discovery in `unify_window_sites_with_ploidy` only triggers a site at
+    /// `record.pos` in the window that owns `record.pos` (`window_start <= record.pos <= window_end`),
+    /// while subsequent overlapped windows retain the full `VariantRecord` for spanning deletion (`*`)
+    /// projection and reference-coverage interpolation.
     pub fn push_variant(&mut self, record: VariantRecord) {
         let end_pos = record.end_pos();
         if end_pos < self.region_start || record.pos > self.region_end {
             return;
         }
 
-        // If the variant's anchor position is inside `[region_start, region_end]`, assign to its window
-        if record.pos >= self.region_start {
-            let w_idx = ((record.pos - self.region_start) / self.window_size) as usize;
-            let (_w_start, w_end) = self.window_bounds(w_idx);
+        let clamped_start = record.pos.max(self.region_start);
+        let clamped_end = end_pos.min(self.region_end);
 
-            // If a deletion spans past `w_end` (or covers bases > record.pos), seed a spanning RefBlock
-            // for the trailing bases `[record.pos + 1 ..= end_pos]` so any SNP inside the deletion span
-            // in this or the next window sees the sample's coverage/state.
-            if end_pos > record.pos {
-                let synth_block = synthesize_spanning_block_from_variant(&record);
-                self.push_ref_block(synth_block);
-            }
+        let first_win = ((clamped_start - self.region_start) / self.window_size) as usize;
+        let last_win = ((clamped_end - self.region_start) / self.window_size) as usize;
 
-            let _ = w_end;
-            self.windows[w_idx].variants.push(record);
-        } else {
-            // Variant started before `region_start`, but its deletion span extends into `[region_start, region_end]`
-            let synth_block = synthesize_spanning_block_from_variant(&record);
-            self.push_ref_block(synth_block);
+        for w_idx in first_win..last_win {
+            self.windows[w_idx].variants.push(record.clone());
         }
+        self.windows[last_win].variants.push(record);
     }
 
     /// Consumes the packer and returns `(global_window_id, PackedWindowBuffer)` for all
@@ -510,72 +500,6 @@ impl RegionWindowPacker {
                 }
             })
             .collect()
-    }
-}
-
-/// Synthesizes a `RefBlock` covering `[record.pos + 1 ..= record.end_pos()]` for multi-base
-/// `REF` records (either `RefCall` multi-base records or called deletions).
-fn synthesize_spanning_block_from_variant(record: &VariantRecord) -> RefBlock {
-    let start = record.pos.saturating_add(1);
-    let end = record.end_pos();
-    let is_haploid = record.is_haploid();
-    let mut base_flags = if is_haploid { REF_FLAG_HAPLOID } else { 0 };
-    if record.phased && !is_haploid {
-        base_flags |= REF_FLAG_PHASED;
-    }
-    let min_dp = record.min_dp.unwrap_or(record.dp);
-    let is_hom_ref = record.gt[0] == GenotypeAllele::REF
-        && (is_haploid || record.gt[1] == GenotypeAllele::REF);
-    if is_hom_ref {
-        // RefCall / 0/0 (or haploid 0) multi-base record: use `<*>` likelihoods from the record
-        let m_s = record.alt_alleles.len();
-        let non_ref = m_s + 1;
-        if is_haploid && record.pl.len() == record.total_gvcf_alleles() {
-            let pl_non_ref = record.pl.get(non_ref).copied().unwrap_or(record.gq as u16);
-            RefBlock::new_full(
-                start,
-                end,
-                record.dp,
-                min_dp,
-                pl_non_ref,
-                pl_non_ref,
-                record.gq,
-                base_flags,
-                record.filter,
-                None,
-            )
-        } else {
-            let idx_01 = crate::pl::diploid_pl_index(0, non_ref);
-            let idx_11 = crate::pl::diploid_pl_index(non_ref, non_ref);
-            let pl_01 = record.pl.get(idx_01).copied().unwrap_or(record.gq as u16);
-            let pl_11 = record.pl.get(idx_11).copied().unwrap_or(0);
-            RefBlock::new_full(
-                start,
-                end,
-                record.dp,
-                min_dp,
-                pl_01,
-                pl_11,
-                record.gq,
-                base_flags,
-                record.filter,
-                record.ps,
-            )
-        }
-    } else {
-        // Called deletion spanning `[pos + 1 ..= end]`: mark with REF_FLAG_SPANNING_DEL
-        RefBlock::new_full(
-            start,
-            end,
-            record.dp,
-            min_dp,
-            0,
-            0,
-            record.gq,
-            REF_FLAG_SPANNING_DEL | REF_FLAG_MISSING_GT | base_flags,
-            record.filter,
-            None,
-        )
     }
 }
 

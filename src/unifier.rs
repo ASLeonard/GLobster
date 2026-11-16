@@ -1,5 +1,7 @@
 use crate::index::TargetInterval;
-use crate::pl::{allele_matches_padded, normalize_allele, trim_common_allele_suffix};
+use crate::pl::{
+    allele_deletes_pos, allele_matches_padded, normalize_allele, trim_common_allele_suffix,
+};
 use crate::ploidy::{EffectivePloidy, PloidyConfig};
 use crate::schema::{AlleleBytes, FilterStatus, PackedWindowBuffer, VariantRecord};
 use smallvec::SmallVec;
@@ -69,6 +71,27 @@ pub fn is_local_allele_called(
     }
 }
 
+/// Returns true if `var` (starting at `var.pos < target_pos`) has at least one called alternate
+/// allele under `eff_ploidy` that deletes the reference base at `target_pos` (`*`).
+#[inline]
+pub fn has_called_spanning_deletion(
+    var: &VariantRecord,
+    target_pos: u32,
+    eff_ploidy: EffectivePloidy,
+) -> bool {
+    if target_pos <= var.pos || target_pos > var.end_pos() || eff_ploidy == EffectivePloidy::Zero {
+        return false;
+    }
+    for (alt_idx, alt) in var.alt_alleles.iter().enumerate() {
+        if is_local_allele_called(var, alt_idx + 1, eff_ploidy)
+            && allele_deletes_pos(var.pos, &var.ref_allele, alt, target_pos)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Discovers and unifies all cohort variant sites within `[window_start, window_end]`
 /// across `sample_windows`.
 ///
@@ -117,10 +140,12 @@ pub fn unify_window_sites_with_ploidy(
     // Map from `pos` -> list of `(VariantRecord, EffectivePloidy)` at `pos`
     let mut site_records: BTreeMap<u32, SmallVec<[(&VariantRecord, EffectivePloidy); 4]>> =
         BTreeMap::new();
+    let mut multi_base_records: Vec<(usize, &VariantRecord)> = Vec::new();
 
     for (s_idx, sample_buf) in sample_windows.iter().enumerate() {
         for var in &sample_buf.variants {
-            if var.pos < window_start || var.pos > window_end {
+            let var_end = var.end_pos();
+            if var_end < window_start || var.pos > window_end {
                 continue;
             }
             let eff_ploidy = if let Some((contig_name, sample_names, ploidy_cfg)) = ploidy_context {
@@ -128,7 +153,7 @@ pub fn unify_window_sites_with_ploidy(
                 ploidy_cfg.effective_ploidy(
                     contig_name,
                     var.pos,
-                    var.end_pos(),
+                    var_end,
                     s_name,
                     var.is_haploid(),
                 )
@@ -141,7 +166,12 @@ pub fn unify_window_sites_with_ploidy(
                 continue;
             }
             if is_qualifying_variant(var) {
-                site_records.entry(var.pos).or_default().push((var, eff_ploidy));
+                if var_end > var.pos {
+                    multi_base_records.push((s_idx, var));
+                }
+                if var.pos >= window_start {
+                    site_records.entry(var.pos).or_default().push((var, eff_ploidy));
+                }
             }
         }
     }
@@ -276,6 +306,41 @@ pub fn unify_window_sites_with_ploidy(
             uncalled_alts,
             qual: max_qual,
         });
+    }
+
+    // 5. Inject spanning deletion allele `*` into any downstream `UnifiedSite` overlapped by
+    //    an upstream called deletion.
+    if !multi_base_records.is_empty() && !unified_sites.is_empty() {
+        for (s_idx, var) in multi_base_records {
+            let var_end = var.end_pos();
+            let first_idx = unified_sites.partition_point(|s| s.pos <= var.pos);
+            for site in &mut unified_sites[first_idx..] {
+                if site.pos > var_end {
+                    break;
+                }
+                let eff_ploidy =
+                    if let Some((contig_name, sample_names, ploidy_cfg)) = ploidy_context {
+                        let s_name = sample_names.get(s_idx).map_or("", String::as_str);
+                        ploidy_cfg.effective_ploidy(
+                            contig_name,
+                            site.pos,
+                            site.end_pos(),
+                            s_name,
+                            var.is_haploid(),
+                        )
+                    } else if var.is_haploid() {
+                        EffectivePloidy::Haploid
+                    } else {
+                        EffectivePloidy::Diploid
+                    };
+                if has_called_spanning_deletion(var, site.pos, eff_ploidy) {
+                    if !site.alt_alleles.iter().any(|a| a.as_slice() == b"*") {
+                        site.alt_alleles.push(AlleleBytes::from_slice(b"*"));
+                    }
+                    site.uncalled_alts.retain(|a| a.as_slice() != b"*");
+                }
+            }
+        }
     }
 
     unified_sites

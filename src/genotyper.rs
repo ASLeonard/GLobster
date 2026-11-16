@@ -1,11 +1,15 @@
 use crate::index::TargetInterval;
 use crate::pl::{
-    aggregate_ref_blocks, allele_matches_padded, diploid_pl_count, haploid_pl_count,
-    project_ref_block_pl_with_ploidy, project_variant_record_pl_with_ploidy,
+    aggregate_ref_blocks_with_variants, allele_matches_padded, diploid_pl_count, haploid_pl_count,
+    project_ref_block_pl_with_ploidy, project_spanning_variant_pl_with_ploidy,
+    project_variant_record_pl_with_ploidy,
 };
 use crate::ploidy::{EffectivePloidy, PloidyConfig};
 use crate::schema::{FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock, VariantRecord};
-use crate::unifier::{UnifiedSite, unify_window_sites_with_ploidy};
+use crate::unifier::{
+    UnifiedSite, has_called_spanning_deletion, is_local_allele_called,
+    unify_window_sites_with_ploidy,
+};
 use smallvec::SmallVec;
 
 /// Site-level `FILTER` status for a merged population VCF/BCF record.
@@ -176,6 +180,15 @@ pub trait FormatAggregator: Sync {
         site: &UnifiedSite,
         ploidy: EffectivePloidy,
     ) -> SampleGenotypeCall;
+
+    fn from_spanning_variant_with_ploidy(
+        &self,
+        site: &UnifiedSite,
+        span_var: &VariantRecord,
+        ploidy: EffectivePloidy,
+    ) -> SampleGenotypeCall {
+        self.from_variant_record_with_ploidy(site, span_var, ploidy)
+    }
 }
 
 /// Default DeepVariant `FORMAT` tag aggregator focused on exact `PL` projection
@@ -344,6 +357,83 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             ps: None,
         }
     }
+
+    fn from_spanning_variant_with_ploidy(
+        &self,
+        site: &UnifiedSite,
+        span_var: &VariantRecord,
+        ploidy: EffectivePloidy,
+    ) -> SampleGenotypeCall {
+        if ploidy == EffectivePloidy::Zero {
+            return self.from_missing_with_ploidy(site, EffectivePloidy::Zero);
+        }
+
+        let mut pl = SmallVec::new();
+        let (gt, del_local_idx) = project_spanning_variant_pl_with_ploidy(
+            span_var,
+            site.pos,
+            &site.alt_alleles,
+            ploidy.as_u8(),
+            &mut pl,
+        );
+
+        let k_cohort = site.alt_alleles.len();
+        let mut ad: SmallVec<[u16; 3]> = SmallVec::new();
+        let mut vaf: SmallVec<[f32; 2]> = SmallVec::new();
+
+        if !span_var.ad.is_empty() {
+            ad.reserve(1 + k_cohort);
+            ad.push(span_var.ad[0]);
+            for c_alt in &site.alt_alleles {
+                if c_alt.as_slice() == b"*" {
+                    let del_ad = del_local_idx
+                        .and_then(|idx| span_var.ad.get(idx).copied())
+                        .unwrap_or(0);
+                    ad.push(del_ad);
+                } else {
+                    ad.push(0);
+                }
+            }
+        }
+
+        if !span_var.vaf.is_empty() {
+            vaf.reserve(k_cohort);
+            for c_alt in &site.alt_alleles {
+                if c_alt.as_slice() == b"*" {
+                    let del_vaf = del_local_idx
+                        .and_then(|idx| span_var.vaf.get(idx - 1).copied())
+                        .unwrap_or(0.0);
+                    vaf.push(del_vaf);
+                } else {
+                    vaf.push(0.0);
+                }
+            }
+        }
+
+        let is_called = !gt[0].is_missing() && (gt[1].is_none() || !gt[1].is_missing());
+        let ft = if is_called || span_var.filter != FilterStatus::Pass {
+            Some(span_var.filter)
+        } else {
+            None
+        };
+
+        SampleGenotypeCall {
+            gt,
+            phased: span_var.phased && ploidy == EffectivePloidy::Diploid && is_called,
+            ft,
+            gq: Some(span_var.gq),
+            dp: Some(span_var.dp),
+            min_dp: span_var.min_dp,
+            ad,
+            vaf,
+            pl,
+            ps: if ploidy == EffectivePloidy::Diploid {
+                span_var.ps
+            } else {
+                None
+            },
+        }
+    }
 }
 
 /// Performs a two-pointer forward sweep over all samples in a Micro-Window `[window_start, window_end]`,
@@ -444,12 +534,13 @@ pub fn genotype_window_with_config<A: FormatAggregator>(
     // Per-site filter evidence: (saw_pass_variant, saw_low_qual_variant, eligible_samples)
     let mut site_evidence: Vec<(bool, bool, u32)> = vec![(false, false, 0); num_sites];
 
-    // Sweep each sample forward across the sorted `merged_records` using two pointers
-    // (`var_cursor` and `ref_cursor`), keeping Sample s's records in L1 cache.
+    // Sweep each sample forward across the sorted `merged_records` using cursors
+    // (`var_cursor`, `var_overlap_cursor`, and `ref_cursor`), keeping Sample s's records in L1 cache.
     for (s_idx, sample_buf) in sample_windows.iter().enumerate() {
         let variants = &sample_buf.variants;
         let ref_blocks = &sample_buf.ref_blocks;
         let mut var_cursor = 0usize;
+        let mut var_overlap_cursor = 0usize;
         let mut ref_cursor = 0usize;
 
         for (site_idx, merged) in merged_records.iter_mut().enumerate() {
@@ -459,6 +550,13 @@ pub fn genotype_window_with_config<A: FormatAggregator>(
             // Advance variant cursor to `>= site_pos`
             while var_cursor < variants.len() && variants[var_cursor].pos < site_pos {
                 var_cursor += 1;
+            }
+
+            // Advance overlap cursor past variants whose reference span ended before `site_pos`
+            while var_overlap_cursor < var_cursor
+                && variants[var_overlap_cursor].end_pos() < site_pos
+            {
+                var_overlap_cursor += 1;
             }
 
             // Advance ref_block cursor so `ref_blocks[ref_cursor].end >= site_pos`
@@ -488,12 +586,79 @@ pub fn genotype_window_with_config<A: FormatAggregator>(
                 }
             };
 
+            // Check if any upstream variant (`pos < site_pos && end_pos >= site_pos`) has a called
+            // deletion overlapping `site_pos`.
+            let mut active_span_del: Option<(&VariantRecord, EffectivePloidy)> = None;
+            for v in &variants[var_overlap_cursor..var_cursor] {
+                if v.end_pos() >= site_pos {
+                    let v_ploidy = resolve_ploidy(v.is_haploid());
+                    if has_called_spanning_deletion(v, site_pos, v_ploidy) {
+                        active_span_del = Some((v, v_ploidy));
+                    }
+                }
+            }
+
             let (call, ploidy) =
                 if var_cursor < variants.len() && variants[var_cursor].pos == site_pos {
                     let var = &variants[var_cursor];
                     let ploidy = resolve_ploidy(var.is_haploid());
-                    if ploidy != EffectivePloidy::Zero {
-                        match var.filter {
+                    let var_has_called_alt = (0..var.alt_alleles.len())
+                        .any(|alt_idx| is_local_allele_called(var, alt_idx + 1, ploidy));
+
+                    if !var_has_called_alt && let Some((span_var, span_ploidy)) = active_span_del {
+                        if span_ploidy != EffectivePloidy::Zero {
+                            match span_var.filter {
+                                FilterStatus::Pass => site_evidence[site_idx].0 = true,
+                                FilterStatus::LowQual | FilterStatus::Other => {
+                                    site_evidence[site_idx].1 = true
+                                }
+                                FilterStatus::RefCall => {}
+                            }
+                        }
+                        (
+                            aggregator.from_spanning_variant_with_ploidy(
+                                &merged.site,
+                                span_var,
+                                span_ploidy,
+                            ),
+                            span_ploidy,
+                        )
+                    } else {
+                        if ploidy != EffectivePloidy::Zero {
+                            match var.filter {
+                                FilterStatus::Pass => site_evidence[site_idx].0 = true,
+                                FilterStatus::LowQual | FilterStatus::Other => {
+                                    site_evidence[site_idx].1 = true
+                                }
+                                FilterStatus::RefCall => {}
+                            }
+                        }
+                        let mut call =
+                            aggregator.from_variant_record_with_ploidy(&merged.site, var, ploidy);
+                        // Compound heterozygote: sample has both a called variant at `site_pos`
+                        // and an upstream heterozygous deletion spanning `site_pos` on the other haplotype.
+                        if active_span_del.is_some()
+                            && ploidy == EffectivePloidy::Diploid
+                            && let Some(star_idx) = merged
+                                .site
+                                .alt_alleles
+                                .iter()
+                                .position(|a| a.as_slice() == b"*")
+                                .map(|i| i + 1)
+                            && star_idx < GenotypeAllele::NONE.0 as usize
+                        {
+                            let star_allele = GenotypeAllele::allele(star_idx as u8);
+                            if call.gt[0] == GenotypeAllele::REF {
+                                call.gt[0] = star_allele;
+                            } else if call.gt[1] == GenotypeAllele::REF {
+                                call.gt[1] = star_allele;
+                            }
+                        }
+                        (call, ploidy)
+                    }
+                } else if let Some((span_var, span_ploidy)) = active_span_del {
+                    if span_ploidy != EffectivePloidy::Zero {
+                        match span_var.filter {
                             FilterStatus::Pass => site_evidence[site_idx].0 = true,
                             FilterStatus::LowQual | FilterStatus::Other => {
                                 site_evidence[site_idx].1 = true
@@ -502,12 +667,19 @@ pub fn genotype_window_with_config<A: FormatAggregator>(
                         }
                     }
                     (
-                        aggregator.from_variant_record_with_ploidy(&merged.site, var, ploidy),
-                        ploidy,
+                        aggregator.from_spanning_variant_with_ploidy(
+                            &merged.site,
+                            span_var,
+                            span_ploidy,
+                        ),
+                        span_ploidy,
                     )
-                } else if let Some(agg_block) =
-                    aggregate_ref_blocks(&ref_blocks[ref_cursor..], site_pos, site_end)
-                {
+                } else if let Some(agg_block) = aggregate_ref_blocks_with_variants(
+                    &ref_blocks[ref_cursor..],
+                    &variants[var_overlap_cursor..],
+                    site_pos,
+                    site_end.min(window_end),
+                ) {
                     let ploidy = resolve_ploidy(agg_block.is_haploid());
                     (
                         aggregator.from_ref_block_with_ploidy(&merged.site, &agg_block, ploidy),
@@ -874,5 +1046,188 @@ mod tests {
         // Sample 1 is 0/0 with 3 biallelic PLs (not 6!)
         assert_eq!(m.samples[1].gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
         assert_eq!(m.samples[1].pl.as_slice(), &[0, 40, 400]);
+    }
+
+    #[test]
+    fn test_spanning_deletions_and_overlapping_variants() {
+        // Sample 0: het 3bp deletion at pos=1000 (REF="ACGT", ALT=["A"], spans 1000..=1003, GT=0/1)
+        let mut s0 = PackedWindowBuffer::new();
+        s0.variants.push(VariantRecord {
+            pos: 1000,
+            qual: 60.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"ACGT"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: true,
+            gq: 48,
+            dp: 30,
+            min_dp: None,
+            ad: smallvec![15, 15, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![400, 0, 380, 420, 430, 900],
+            ps: Some(1000),
+        });
+
+        // Sample 1: RefBlock 900..=1001, SNP at pos=1002 (G->T, GT=0/1), RefBlock 1003..=1100
+        let mut s1 = PackedWindowBuffer::new();
+        s1.ref_blocks.push(RefBlock::new_full(
+            900,
+            1001,
+            30,
+            28,
+            50,
+            500,
+            50,
+            0,
+            FilterStatus::Pass,
+            None,
+        ));
+        s1.variants.push(VariantRecord {
+            pos: 1002,
+            qual: 50.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"G"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 45,
+            dp: 26,
+            min_dp: None,
+            ad: smallvec![13, 13, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![350, 0, 320, 400, 380, 900],
+            ps: None,
+        });
+        s1.ref_blocks.push(RefBlock::new_full(
+            1003,
+            1100,
+            32,
+            29,
+            48,
+            480,
+            48,
+            0,
+            FilterStatus::Pass,
+            None,
+        ));
+
+        // Sample 2: hom-alt 3bp deletion at pos=1000 (REF="ACGT", ALT=["A"], GT=1/1)
+        let mut s2 = PackedWindowBuffer::new();
+        s2.variants.push(VariantRecord {
+            pos: 1000,
+            qual: 80.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"ACGT"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 60,
+            dp: 28,
+            min_dp: None,
+            ad: smallvec![0, 28, 0],
+            vaf: smallvec![1.0, 0.0],
+            pl: smallvec![800, 80, 0, 820, 90, 990],
+            ps: None,
+        });
+
+        // Sample 3: compound heterozygote (het deletion at 1000 + het SNP at 1002 on the other haplotype)
+        let mut s3 = PackedWindowBuffer::new();
+        s3.variants.push(VariantRecord {
+            pos: 1000,
+            qual: 55.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"ACGT"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 42,
+            dp: 24,
+            min_dp: None,
+            ad: smallvec![12, 12, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![360, 0, 340, 390, 370, 800],
+            ps: None,
+        });
+        s3.variants.push(VariantRecord {
+            pos: 1002,
+            qual: 45.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"G"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 40,
+            dp: 24,
+            min_dp: None,
+            ad: smallvec![0, 12, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![300, 0, 280, 330, 310, 750],
+            ps: None,
+        });
+
+        let merged = genotype_window(&[s0, s1, s2, s3], 1, 2000, &DefaultDeepVariantAggregator);
+        assert_eq!(merged.len(), 2);
+
+        // Site 0: pos=1000 (REF="ACGT", ALT=["A"])
+        let m0 = &merged[0];
+        assert_eq!(m0.site.pos, 1000);
+        assert_eq!(m0.site.ref_allele.as_slice(), b"ACGT");
+        assert_eq!(m0.site.alt_alleles.len(), 1);
+        assert_eq!(m0.site.alt_alleles[0].as_slice(), b"A");
+        assert_eq!(m0.info_ns, 4);
+        assert_eq!(m0.info_an, 8);
+        assert_eq!(m0.info_ac.as_slice(), &[4]);
+        // Sample 1 is called 0/0 across 1000..=1003 (bridged across its SNP at 1002!)
+        assert_eq!(m0.samples[1].gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
+        assert_eq!(m0.samples[1].dp, Some(26));
+        assert_eq!(m0.samples[1].min_dp, Some(26));
+        assert_eq!(m0.samples[1].gq, Some(45));
+        assert_eq!(m0.samples[1].pl.as_slice(), &[0, 48, 480]);
+
+        // Site 1: pos=1002 (REF="G", ALT=["T", "*"])
+        let m1 = &merged[1];
+        assert_eq!(m1.site.pos, 1002);
+        assert_eq!(m1.site.ref_allele.as_slice(), b"G");
+        assert_eq!(m1.site.alt_alleles.len(), 2);
+        assert_eq!(m1.site.alt_alleles[0].as_slice(), b"T");
+        assert_eq!(m1.site.alt_alleles[1].as_slice(), b"*");
+        assert_eq!(m1.info_ns, 4);
+        assert_eq!(m1.info_an, 8);
+        assert_eq!(m1.info_ac.as_slice(), &[2, 4]); // 2 copies of T, 4 copies of *
+
+        // Sample 0 at pos=1002: phased 0|2 (REF|*) with PS=1000, AD=[15,0,15], VAF=[0.0,0.5], PL=[400,420,900,0,430,380]
+        assert_eq!(
+            m1.samples[0].gt,
+            [GenotypeAllele::REF, GenotypeAllele::allele(2)]
+        );
+        assert!(m1.samples[0].phased);
+        assert_eq!(m1.samples[0].ps, Some(1000));
+        assert_eq!(m1.samples[0].ad.as_slice(), &[15, 0, 15]);
+        assert_eq!(m1.samples[0].vaf.as_slice(), &[0.0, 0.5]);
+        assert_eq!(m1.samples[0].pl.as_slice(), &[400, 420, 900, 0, 430, 380]);
+
+        // Sample 1 at pos=1002: 0/1 (REF/T)
+        assert_eq!(
+            m1.samples[1].gt,
+            [GenotypeAllele::REF, GenotypeAllele::allele(1)]
+        );
+        assert_eq!(m1.samples[1].ad.as_slice(), &[13, 13, 0]);
+        assert_eq!(m1.samples[1].pl.as_slice(), &[350, 0, 320, 400, 380, 900]);
+
+        // Sample 2 at pos=1002: 2/2 (*/*) with AD=[0,0,28], VAF=[0.0,1.0], PL=[800,820,990,80,90,0]
+        assert_eq!(
+            m1.samples[2].gt,
+            [GenotypeAllele::allele(2), GenotypeAllele::allele(2)]
+        );
+        assert_eq!(m1.samples[2].ad.as_slice(), &[0, 0, 28]);
+        assert_eq!(m1.samples[2].vaf.as_slice(), &[0.0, 1.0]);
+        assert_eq!(m1.samples[2].pl.as_slice(), &[800, 820, 990, 80, 90, 0]);
+
+        // Sample 3 at pos=1002: compound heterozygote 2/1 (*/T)
+        assert_eq!(
+            m1.samples[3].gt,
+            [GenotypeAllele::allele(2), GenotypeAllele::allele(1)]
+        );
     }
 }

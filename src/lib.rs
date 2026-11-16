@@ -699,4 +699,110 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
 
         Ok(())
     }
+
+    #[test]
+    fn test_spanning_deletions_across_window_boundaries_in_vcf_and_bcf() -> Result<()> {
+        let dir = tempdir()?;
+        let s1_path = dir.path().join("S1.g.vcf.gz");
+        let s2_path = dir.path().join("S2.g.vcf.gz");
+        let vcf_out_path = dir.path().join("spanning_cohort.vcf.gz");
+        let bcf_out_path = dir.path().join("spanning_cohort.bcf");
+
+        // Test both same-window and cross-window overlapping alleles (with window_size = 1000):
+        // 1. Same-window overlap (Window 0: 1..=1000):
+        //    - S1 has a 3bp deletion at chr1:500 (REF=ACGT, ALT=A, spans 500..=503, GT=0|1, PS=500)
+        //    - S2 has RefBlock 1..=501, SNP at chr1:502 (REF=G, ALT=T, GT=0/1), RefBlock 503..=998
+        // 2. Cross-window overlap (crossing boundary 1000 -> 1001):
+        //    - S1 has a 4bp deletion at chr1:999 (REF=ACGTA, ALT=A, spans 999..=1003, GT=1/1)
+        //    - S2 has RefBlock 503..=1001, SNP at chr1:1002 in Window 1 (REF=T, ALT=C, GT=0/1), RefBlock 1003..=2000
+        let s1_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=2000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=499\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
+chr1\t500\t.\tACGT\tA,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL:PS\t0|1:48:30:15,15,0:0.5,0:400,0,380,420,430,900:500
+chr1\t504\t.\tN\t<*>\t0\t.\tEND=998\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
+chr1\t999\t.\tACGTA\tA,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:28:0,28,0:1,0:800,80,0,820,90,990
+chr1\t1004\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
+";
+
+        let s2_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=2000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=501\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
+chr1\t502\t.\tG\tT,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:26:13,13,0:0.5,0:350,0,320,400,380,900
+chr1\t503\t.\tN\t<*>\t0\t.\tEND=1001\tGT:DP:GQ:MIN_DP:PL\t0/0:32:48:29:0,48,480
+chr1\t1002\t.\tT\tC,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:46:24:12,12,0:0.5,0:360,0,340,410,390,900
+chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
+";
+
+        write_indexed_gvcf_from_str(&s1_path, s1_vcf)?;
+        write_indexed_gvcf_from_str(&s2_path, s2_vcf)?;
+
+        for out_path in [&vcf_out_path, &bcf_out_path] {
+            let cfg = MergeConfig {
+                input_gvcfs: vec![s1_path.clone(), s2_path.clone()],
+                output_vcf: out_path.clone(),
+                index_format: OutputIndexFormat::Tbi,
+                target_regions: None,
+                ploidy_config: PloidyConfig::new(),
+                filter_config: FilterConfig::default(),
+                macro_region_size: 10_000,
+                window_size: 1_000,
+                max_memtable_mb: 32,
+            };
+            let stats = run_merge_pipeline(&cfg)?;
+            assert_eq!(stats.total_variant_sites, 4);
+        }
+
+        let mut raw_reader = bgzf::io::Reader::new(File::open(&vcf_out_path)?);
+        let mut raw_text = String::new();
+        raw_reader.read_to_string(&mut raw_text)?;
+        let lines: Vec<&str> = raw_text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(lines.len(), 4);
+
+        // 1. chr1:500 (S1=0|1 deletion ACGT->A, S2=0/0 bridged across SNP at 502)
+        assert_eq!(
+            lines[0],
+            "chr1\t500\t.\tACGT\tA\t60.0\tPASS\tDP=56;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t0|1:48:30:.:15,15:0.5:400,0,380:PASS:500\t0/0:45:26:26:.:.:0,48,480:PASS:."
+        );
+        // 2. chr1:502 (ALT=T,*, S1=0|2 spanning deletion with PS=500, S2=0/1 T)
+        assert_eq!(
+            lines[1],
+            "chr1\t502\t.\tG\tT,*\t50.0\tPASS\tDP=56;NS=2;AN=4;AC=1,1;AF=0.25,0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS\t0|2:48:30:.:15,0,15:0,0.5:400,420,900,0,430,380:PASS:500\t0/1:45:26:.:13,13,0:0.5,0:350,0,320,400,380,900:PASS:."
+        );
+        // 3. chr1:999 (crosses boundary 1000->1001: S1=1/1 deletion ACGTA->A, S2=0/0)
+        assert_eq!(
+            lines[2],
+            "chr1\t999\t.\tACGTA\tA\t80.0\tPASS\tDP=60;NS=2;AN=4;AC=2;AF=0.5\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1/1:60:28:.:0,28:1:800,80,0:PASS\t0/0:48:32:29:.:.:0,48,480:PASS"
+        );
+        // 4. chr1:1002 in Window 1 (ALT=C,*, S1=2/2 spanning deletion from Window 0, S2=0/1 C)
+        assert_eq!(
+            lines[3],
+            "chr1\t1002\t.\tT\tC,*\t55.0\tPASS\tDP=52;NS=2;AN=4;AC=1,2;AF=0.25,0.5\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t2/2:60:28:.:0,0,28:0,1:800,820,990,80,90,0:PASS\t0/1:46:24:.:12,12,0:0.5,0:360,0,340,410,390,900:PASS"
+        );
+
+        // Verify BCF2 output decodes identically via noodles::bcf::io::Reader
+        let mut bcf_reader = noodles::bcf::io::Reader::new(File::open(&bcf_out_path)?);
+        let bcf_header = bcf_reader.read_header()?;
+        let mut bcf_reencoded = Vec::new();
+        {
+            use noodles::vcf::variant::io::Write as _;
+            let mut vcf_writer = noodles::vcf::io::Writer::new(&mut bcf_reencoded);
+            for res in bcf_reader.records() {
+                let rec = res?;
+                let rec_buf =
+                    noodles::vcf::variant::RecordBuf::try_from_variant_record(&bcf_header, &rec)?;
+                vcf_writer.write_variant_record(&bcf_header, &rec_buf)?;
+            }
+        }
+        let bcf_as_vcf = String::from_utf8(bcf_reencoded)?;
+        let bcf_lines: Vec<&str> = bcf_as_vcf.lines().collect();
+        assert_eq!(bcf_lines.len(), 4);
+        assert!(bcf_lines[1].starts_with("chr1\t502\t.\tG\tT,*\t50\tPASS\tDP=56;NS=2;AN=4;AC=1,1;AF=0.25,0.25\t"));
+        assert!(bcf_lines[3].starts_with("chr1\t1002\t.\tT\tC,*\t55\tPASS\tDP=52;NS=2;AN=4;AC=1,2;AF=0.25,0.5\t"));
+
+        Ok(())
+    }
 }

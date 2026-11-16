@@ -67,27 +67,25 @@ pub fn allele_matches_padded(
     }
 }
 
-/// Strips redundant trailing bases shared across `cohort_ref` and all `cohort_alts`
-/// while preserving at least 1 base in every allele (VCF 4.3 parsimony).
+/// Strips redundant trailing bases shared across `cohort_ref` and all concrete (non-`*`)
+/// `cohort_alts` while preserving at least 1 base in every allele (VCF 4.3 parsimony).
 ///
-/// Does not trim if `cohort_alts` is empty or contains any symbolic allele (`<...>` or `*`).
+/// Does not trim if `cohort_alts` contains any `<...>` symbolic allele or has no concrete alleles.
 #[inline]
 pub fn trim_common_allele_suffix(cohort_ref: &mut AlleleBytes, cohort_alts: &mut [AlleleBytes]) {
-    if cohort_alts.is_empty() {
-        return;
-    }
-    if cohort_alts
-        .iter()
-        .any(|a| a.starts_with(b"<") || a.as_slice() == b"*")
-    {
+    if cohort_alts.is_empty() || cohort_alts.iter().any(|a| a.starts_with(b"<")) {
         return;
     }
 
     let mut min_len = cohort_ref.len();
+    let mut has_concrete = false;
     for alt in cohort_alts.iter() {
-        min_len = min_len.min(alt.len());
+        if alt.as_slice() != b"*" {
+            has_concrete = true;
+            min_len = min_len.min(alt.len());
+        }
     }
-    if min_len <= 1 {
+    if !has_concrete || min_len <= 1 {
         return;
     }
 
@@ -97,6 +95,7 @@ pub fn trim_common_allele_suffix(cohort_ref: &mut AlleleBytes, cohort_alts: &mut
         let ref_byte = cohort_ref[cohort_ref.len() - 1 - trim_len];
         if cohort_alts
             .iter()
+            .filter(|alt| alt.as_slice() != b"*")
             .all(|alt| alt[alt.len() - 1 - trim_len] == ref_byte)
         {
             trim_len += 1;
@@ -108,9 +107,62 @@ pub fn trim_common_allele_suffix(cohort_ref: &mut AlleleBytes, cohort_alts: &mut
     if trim_len > 0 {
         cohort_ref.truncate(cohort_ref.len() - trim_len);
         for alt in cohort_alts.iter_mut() {
-            alt.truncate(alt.len() - trim_len);
+            if alt.as_slice() != b"*" {
+                alt.truncate(alt.len() - trim_len);
+            }
         }
     }
+}
+
+/// Returns true if the alternate allele `sample_alt` (against `sample_ref` at `var_pos`,
+/// with `var_pos < target_pos`) deletes the reference base at `target_pos` (requiring `*`
+/// at `target_pos`).
+#[inline]
+pub fn allele_deletes_pos(
+    var_pos: u32,
+    sample_ref: &[u8],
+    sample_alt: &[u8],
+    target_pos: u32,
+) -> bool {
+    if target_pos <= var_pos {
+        return false;
+    }
+    if sample_alt == b"*" {
+        let end_pos = var_pos + (sample_ref.len() as u32).saturating_sub(1);
+        return target_pos <= end_pos;
+    }
+    if sample_alt.starts_with(b"<") {
+        return false;
+    }
+
+    // 1. Strip any shared right-padding suffix between `sample_ref` and `sample_alt`
+    let min_len = sample_ref.len().min(sample_alt.len());
+    let mut trim_suffix = 0usize;
+    while trim_suffix + 1 < min_len
+        && sample_ref[sample_ref.len() - 1 - trim_suffix]
+            == sample_alt[sample_alt.len() - 1 - trim_suffix]
+    {
+        trim_suffix += 1;
+    }
+    let min_ref = &sample_ref[..sample_ref.len() - trim_suffix];
+    let min_alt = &sample_alt[..sample_alt.len() - trim_suffix];
+
+    // Must be a net deletion whose trimmed reference span reaches `target_pos`
+    if min_alt.len() >= min_ref.len() {
+        return false;
+    }
+    let true_end = var_pos + (min_ref.len() as u32).saturating_sub(1);
+    if target_pos > true_end {
+        return false;
+    }
+
+    // 2. Strip any shared unchanged leading prefix (anchor bases)
+    let mut prefix_len = 0usize;
+    while prefix_len < min_alt.len() && min_ref[prefix_len] == min_alt[prefix_len] {
+        prefix_len += 1;
+    }
+    let del_start = var_pos + (prefix_len.max(1) as u32);
+    target_pos >= del_start
 }
 
 /// Right-pads a sample's alternate allele with trailing reference bases from `cohort_ref`.
@@ -249,6 +301,142 @@ pub fn aggregate_ref_blocks(
             if !any_haploid { agg_ps } else { None },
         ))
     }
+}
+
+/// Synthesizes a conservative `RefBlock` representing the coverage and non-`<*>` confidence
+/// of a `VariantRecord` over its reference span `[v.pos, v.end_pos()]`.
+#[inline]
+pub fn variant_to_ref_block(v: &VariantRecord) -> RefBlock {
+    let start = v.pos;
+    let end = v.end_pos();
+    let is_haploid = v.is_haploid();
+    let is_missing = v.gt[0].is_missing() || (!is_haploid && v.gt[1].is_missing());
+    let mut flags = 0u8;
+    if is_missing {
+        flags |= REF_FLAG_MISSING_GT;
+    }
+    if is_haploid {
+        flags |= REF_FLAG_HAPLOID;
+    }
+    if v.phased && !is_haploid && !is_missing {
+        flags |= REF_FLAG_PHASED;
+    }
+
+    let m_s = v.alt_alleles.len();
+    let non_ref_idx = m_s + 1;
+    let total_alleles = v.total_gvcf_alleles();
+    let (pl_01, pl_11) = if is_missing {
+        (0, 0)
+    } else if is_haploid && v.pl.len() >= haploid_pl_count(total_alleles) {
+        let p = v.pl[non_ref_idx];
+        (p, p)
+    } else if v.pl.len() >= diploid_pl_count(total_alleles) {
+        let mut min_01 = u16::MAX;
+        for a in 0..=m_s {
+            min_01 = min_01.min(v.pl[diploid_pl_index(a, non_ref_idx)]);
+        }
+        if min_01 == u16::MAX {
+            min_01 = u16::from(v.gq);
+        }
+        let p11 = v.pl[diploid_pl_index(non_ref_idx, non_ref_idx)];
+        (min_01, p11)
+    } else {
+        let gq = u16::from(v.gq);
+        (gq, gq.saturating_mul(10))
+    };
+
+    RefBlock::new_full(
+        start,
+        end,
+        v.dp,
+        v.min_dp.unwrap_or(v.dp),
+        pl_01,
+        pl_11,
+        v.gq,
+        flags,
+        v.filter,
+        v.ps,
+    )
+}
+
+/// Conservatively aggregates sorted `RefBlock`s and any overlapping/interior `VariantRecord`s
+/// across `[span_start, span_end]`.
+///
+/// When a multi-base variant (such as a deletion `1000..=1003` in Sample 0) overlaps a downstream
+/// `VariantRecord` (such as a SNP at `1002` in Sample 1), Sample 1's `RefBlock`s are split into
+/// `..=1001` and `1003..=`. Including `variants` in the span walk bridges `1002` so Sample 1 is
+/// called `0/0` across `1000..=1003` instead of missing (`./.`).
+pub fn aggregate_ref_blocks_with_variants(
+    blocks: &[RefBlock],
+    variants: &[VariantRecord],
+    span_start: u32,
+    span_end: u32,
+) -> Option<RefBlock> {
+    if span_start > span_end {
+        return None;
+    }
+    // Fast path when no `VariantRecord` overlaps `[span_start, span_end]`
+    let has_var_overlap = variants
+        .iter()
+        .take_while(|v| v.pos <= span_end)
+        .any(|v| v.end_pos() >= span_start);
+    if !has_var_overlap {
+        return aggregate_ref_blocks(blocks, span_start, span_end);
+    }
+
+    let mut combined: SmallVec<[RefBlock; 4]> = SmallVec::new();
+    let mut b_idx = 0usize;
+    let mut v_idx = 0usize;
+
+    while b_idx < blocks.len() && blocks[b_idx].end < span_start {
+        b_idx += 1;
+    }
+    while v_idx < variants.len() && variants[v_idx].end_pos() < span_start {
+        v_idx += 1;
+    }
+
+    loop {
+        let next_b = blocks.get(b_idx).filter(|b| b.start <= span_end);
+        let next_v = variants
+            .get(v_idx)
+            .filter(|v| v.pos <= span_end && v.end_pos() >= span_start);
+
+        match (next_b, next_v) {
+            (Some(b), Some(v)) => {
+                if b.start <= v.pos {
+                    combined.push(*b);
+                    b_idx += 1;
+                } else {
+                    combined.push(variant_to_ref_block(v));
+                    v_idx += 1;
+                    // Advance past any subsequent variants that ended before `span_start`
+                    while v_idx < variants.len()
+                        && variants[v_idx].pos <= span_end
+                        && variants[v_idx].end_pos() < span_start
+                    {
+                        v_idx += 1;
+                    }
+                }
+            }
+            (Some(b), None) => {
+                combined.push(*b);
+                b_idx += 1;
+            }
+            (None, Some(v)) => {
+                combined.push(variant_to_ref_block(v));
+                v_idx += 1;
+                while v_idx < variants.len()
+                    && variants[v_idx].pos <= span_end
+                    && variants[v_idx].end_pos() < span_start
+                {
+                    v_idx += 1;
+                }
+            }
+            (None, None) => break,
+        }
+    }
+
+    aggregate_ref_blocks(&combined, span_start, span_end)
 }
 
 /// Projects a `RefBlock`'s likelihoods into a cohort site with `num_cohort_alts` concrete
@@ -485,6 +673,163 @@ pub fn project_variant_record_pl_with_ploidy(
     }
 
     remapped_gt
+}
+
+/// Projects an upstream spanning deletion `VariantRecord` (`span_var.pos < target_pos`)
+/// into the downstream cohort site at `target_pos` with alternate alleles `cohort_alts`
+/// (which includes `*` at some index), under `target_ploidy` (`0`, `1`, or `2`).
+///
+/// Returns `(remapped_gt, primary_del_local_idx)` where `primary_del_local_idx` (`1..=m_s`)
+/// is the 1-based local alternate allele index in `span_var` that deletes `target_pos`.
+pub fn project_spanning_variant_pl_with_ploidy(
+    span_var: &VariantRecord,
+    target_pos: u32,
+    cohort_alts: &[AlleleBytes],
+    target_ploidy: u8,
+    out_pl: &mut SmallVec<[u16; 6]>,
+) -> ([GenotypeAllele; 2], Option<usize>) {
+    out_pl.clear();
+    if target_ploidy == 0 {
+        return ([GenotypeAllele::MISSING, GenotypeAllele::NONE], None);
+    }
+
+    let m_s = span_var.alt_alleles.len();
+    let non_ref_idx = m_s + 1;
+    let k_cohort = cohort_alts.len();
+    let total_cohort_alleles = 1 + k_cohort;
+
+    let star_cohort_idx = cohort_alts
+        .iter()
+        .position(|a| a.as_slice() == b"*")
+        .map(|idx| idx + 1);
+    let star_allele = star_cohort_idx
+        .filter(|&idx| idx < GenotypeAllele::NONE.0 as usize)
+        .map(|idx| GenotypeAllele::allele(idx as u8))
+        .unwrap_or(GenotypeAllele::MISSING);
+
+    // Identify which local alleles (1..=m_s) in `span_var` delete `target_pos`
+    let mut primary_del_local_idx: Option<usize> = None;
+    let mut sample_to_cohort: SmallVec<[GenotypeAllele; 4]> = SmallVec::with_capacity(m_s + 1);
+    sample_to_cohort.push(GenotypeAllele::REF);
+
+    for (s_idx, s_alt) in span_var.alt_alleles.iter().enumerate() {
+        let local_idx = s_idx + 1;
+        if allele_deletes_pos(span_var.pos, &span_var.ref_allele, s_alt, target_pos) {
+            if primary_del_local_idx.is_none()
+                || span_var.gt[0].index() == Some(local_idx)
+                || span_var.gt[1].index() == Some(local_idx)
+            {
+                primary_del_local_idx = Some(local_idx);
+            }
+            sample_to_cohort.push(star_allele);
+        } else {
+            // Non-deleting allele at `span_var.pos` carries reference base at `target_pos`
+            sample_to_cohort.push(GenotypeAllele::REF);
+        }
+    }
+
+    let del_local = primary_del_local_idx.unwrap_or(non_ref_idx);
+    let mut cohort_to_sample: SmallVec<[usize; 8]> = SmallVec::with_capacity(total_cohort_alleles);
+    cohort_to_sample.push(0); // REF -> 0
+    for c_alt in cohort_alts {
+        if c_alt.as_slice() == b"*" {
+            cohort_to_sample.push(del_local);
+        } else {
+            cohort_to_sample.push(non_ref_idx);
+        }
+    }
+
+    let remap_gt = |g: GenotypeAllele| -> GenotypeAllele {
+        match g.index() {
+            None => GenotypeAllele::MISSING,
+            Some(0) => GenotypeAllele::REF,
+            Some(local_idx) if local_idx <= m_s => sample_to_cohort[local_idx],
+            Some(_) => GenotypeAllele::MISSING,
+        }
+    };
+
+    let sample_total_gvcf_alleles = span_var.total_gvcf_alleles();
+    let expected_diploid_sample_pl = diploid_pl_count(sample_total_gvcf_alleles);
+    let expected_haploid_sample_pl = haploid_pl_count(sample_total_gvcf_alleles);
+
+    if target_ploidy == 1 {
+        let h0 = if span_var.is_haploid() {
+            remap_gt(span_var.gt[0])
+        } else {
+            let g0 = remap_gt(span_var.gt[0]);
+            let g1 = remap_gt(span_var.gt[1]);
+            if g0 == g1 {
+                g0
+            } else {
+                GenotypeAllele::MISSING
+            }
+        };
+        let remapped_gt = [h0, GenotypeAllele::NONE];
+
+        let num_out_pl = haploid_pl_count(total_cohort_alleles);
+        out_pl.reserve(num_out_pl);
+
+        if span_var.pl.len() == expected_haploid_sample_pl {
+            for k in 0..total_cohort_alleles {
+                let sk = cohort_to_sample[k];
+                out_pl.push(span_var.pl[sk]);
+            }
+        } else if span_var.pl.len() >= expected_diploid_sample_pl {
+            let mut min_pl = u16::MAX;
+            for k in 0..total_cohort_alleles {
+                let sk = cohort_to_sample[k];
+                let p = span_var.pl[diploid_pl_index(sk, sk)];
+                min_pl = min_pl.min(p);
+                out_pl.push(p);
+            }
+            if min_pl > 0 && min_pl < u16::MAX {
+                for p in out_pl.iter_mut() {
+                    *p = p.saturating_sub(min_pl);
+                }
+            }
+        } else {
+            out_pl.resize(num_out_pl, 0);
+        }
+
+        return (remapped_gt, primary_del_local_idx);
+    }
+
+    let remapped_gt = if span_var.is_haploid() {
+        let g0 = remap_gt(span_var.gt[0]);
+        [g0, g0]
+    } else {
+        [remap_gt(span_var.gt[0]), remap_gt(span_var.gt[1])]
+    };
+
+    let num_out_pl = diploid_pl_count(total_cohort_alleles);
+    out_pl.reserve(num_out_pl);
+
+    if span_var.pl.len() >= expected_diploid_sample_pl {
+        for k in 0..total_cohort_alleles {
+            let sk = cohort_to_sample[k];
+            for j in 0..=k {
+                let sj = cohort_to_sample[j];
+                let src_idx = diploid_pl_index(sj, sk);
+                out_pl.push(span_var.pl[src_idx]);
+            }
+        }
+    } else if span_var.pl.len() == expected_haploid_sample_pl {
+        for k in 0..total_cohort_alleles {
+            let sk = cohort_to_sample[k];
+            for j in 0..=k {
+                let sj = cohort_to_sample[j];
+                if sj == sk {
+                    out_pl.push(span_var.pl[sk]);
+                } else {
+                    out_pl.push(span_var.pl[sj].max(span_var.pl[sk]));
+                }
+            }
+        }
+    } else {
+        out_pl.resize(num_out_pl, 0);
+    }
+
+    (remapped_gt, primary_del_local_idx)
 }
 
 #[cfg(test)]
