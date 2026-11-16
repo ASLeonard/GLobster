@@ -1,4 +1,5 @@
 /target
 /test_data
+/full_data
 *.swp
 .DS_Store
