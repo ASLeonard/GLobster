@@ -2,10 +2,9 @@ use crate::index::TargetInterval;
 use crate::pl::{
     allele_deletes_pos, allele_matches_padded, normalize_allele, trim_common_allele_suffix,
 };
-use crate::ploidy::{EffectivePloidy, PloidyConfig};
+use crate::ploidy::{ContigPloidyContext, EffectivePloidy, PloidyConfig};
 use crate::schema::{AlleleBytes, FilterStatus, PackedWindowBuffer, VariantRecord};
 use smallvec::SmallVec;
-use std::collections::BTreeMap;
 
 /// A unified cohort variant site discovered within a Micro-Window.
 #[derive(Debug, Clone, PartialEq)]
@@ -226,32 +225,51 @@ pub fn unify_window_sites_with_ploidy(
     target_intervals: Option<&[TargetInterval]>,
     ploidy_context: Option<(&str, &[String], &PloidyConfig)>,
 ) -> Vec<UnifiedSite> {
+    let owned_ctx = ploidy_context
+        .map(|(contig_name, sample_names, cfg)| ContigPloidyContext::new(contig_name, sample_names, cfg));
+    unify_window_sites_with_context(
+        sample_windows,
+        window_start,
+        window_end,
+        target_intervals,
+        owned_ctx.as_ref(),
+    )
+}
+
+/// Discovers and unifies cohort variant sites within `[window_start, window_end]` using a
+/// pre-resolved [`ContigPloidyContext`] and flat sorted vector grouping (zero `BTreeMap` or
+/// `HashMap` allocations).
+pub fn unify_window_sites_with_context(
+    sample_windows: &[PackedWindowBuffer],
+    window_start: u32,
+    window_end: u32,
+    target_intervals: Option<&[TargetInterval]>,
+    contig_ploidy: Option<&ContigPloidyContext>,
+) -> Vec<UnifiedSite> {
     if let Some(ivs) = target_intervals {
         if ivs.is_empty() {
             return Vec::new();
         }
     }
 
-    // Map from `pos` -> list of `(VariantRecord, EffectivePloidy)` at `pos`
-    let mut site_records: BTreeMap<u32, SmallVec<[(&VariantRecord, EffectivePloidy); 4]>> =
-        BTreeMap::new();
+    let total_variants: usize = sample_windows.iter().map(|b| b.variants.len()).sum();
+    if total_variants == 0 {
+        return Vec::new();
+    }
+
+    // Flat buffer of `(pos, sample_idx, var_idx, var, eff_ploidy)` sorted deterministically
+    let mut flat_records: Vec<(u32, u32, u32, &VariantRecord, EffectivePloidy)> =
+        Vec::with_capacity(total_variants);
     let mut multi_base_records: Vec<(usize, &VariantRecord)> = Vec::new();
 
     for (s_idx, sample_buf) in sample_windows.iter().enumerate() {
-        for var in &sample_buf.variants {
+        for (v_idx, var) in sample_buf.variants.iter().enumerate() {
             let var_end = var.end_pos();
             if var_end < window_start || var.pos > window_end {
                 continue;
             }
-            let eff_ploidy = if let Some((contig_name, sample_names, ploidy_cfg)) = ploidy_context {
-                let s_name = sample_names.get(s_idx).map_or("", String::as_str);
-                ploidy_cfg.effective_ploidy(
-                    contig_name,
-                    var.pos,
-                    var_end,
-                    s_name,
-                    var.is_haploid(),
-                )
+            let eff_ploidy = if let Some(ctx) = contig_ploidy {
+                ctx.effective_ploidy_for_sample(s_idx, var.pos, var_end, var.is_haploid())
             } else if var.is_haploid() {
                 EffectivePloidy::Haploid
             } else {
@@ -264,25 +282,39 @@ pub fn unify_window_sites_with_ploidy(
                 multi_base_records.push((s_idx, var));
             }
             if var.pos >= window_start {
-                site_records.entry(var.pos).or_default().push((var, eff_ploidy));
+                flat_records.push((var.pos, s_idx as u32, v_idx as u32, var, eff_ploidy));
             }
         }
     }
 
-    let mut unified_sites = Vec::with_capacity(site_records.len());
+    if flat_records.is_empty() {
+        return Vec::new();
+    }
 
-    for (pos, records) in site_records {
+    flat_records.sort_unstable_by_key(|&(pos, s_idx, v_idx, _, _)| (pos, s_idx, v_idx));
+
+    let mut unified_sites = Vec::with_capacity(flat_records.len().min(4096));
+    let mut group_start = 0usize;
+
+    while group_start < flat_records.len() {
+        let pos = flat_records[group_start].0;
+        let mut group_end = group_start + 1;
+        while group_end < flat_records.len() && flat_records[group_end].0 == pos {
+            group_end += 1;
+        }
+        let records = &flat_records[group_start..group_end];
+        group_start = group_end;
+
         // 1. Find the longest REF allele and max QUAL across qualifying records at `pos`
         let mut qualifying_iter = records
             .iter()
-            .copied()
-            .filter(|&(r, _)| is_qualifying_variant(r));
-        let Some((first_q, _)) = qualifying_iter.next() else {
+            .filter(|&&(_, _, _, r, _)| is_qualifying_variant(r));
+        let Some(&(_, _, _, first_q, _)) = qualifying_iter.next() else {
             continue;
         };
         let mut longest_ref: &[u8] = &first_q.ref_allele;
         let mut max_qual: f32 = first_q.qual.max(0.0);
-        for (r, _) in qualifying_iter {
+        for &(_, _, _, r, _) in qualifying_iter {
             if r.ref_allele.len() > longest_ref.len() {
                 longest_ref = &r.ref_allele;
             }
@@ -295,7 +327,7 @@ pub fn unify_window_sites_with_ploidy(
 
         // 2. Collect called concrete ALT alleles (pruning uncalled candidate alleles)
         let mut cohort_alts: SmallVec<[AlleleBytes; 2]> = SmallVec::new();
-        for &(r, eff_ploidy) in &records {
+        for &(_, _, _, r, eff_ploidy) in records {
             for (alt_idx, alt) in r.alt_alleles.iter().enumerate() {
                 if !is_local_allele_called(r, alt_idx + 1, eff_ploidy) {
                     continue;
@@ -315,7 +347,7 @@ pub fn unify_window_sites_with_ploidy(
         let mut used_uncalled_fallback = false;
         if cohort_alts.is_empty() {
             used_uncalled_fallback = true;
-            for &(r, _) in &records {
+            for &(_, _, _, r, _) in records {
                 if r.filter != FilterStatus::Pass {
                     continue;
                 }
@@ -341,7 +373,7 @@ pub fn unify_window_sites_with_ploidy(
         // 4. Record any pruned uncalled candidate ALT alleles for `INFO/UNCALLED`
         let mut uncalled_alts: SmallVec<[AlleleBytes; 1]> = SmallVec::new();
         if !used_uncalled_fallback {
-            for &(r, eff_ploidy) in &records {
+            for &(_, _, _, r, eff_ploidy) in records {
                 for (alt_idx, alt) in r.alt_alleles.iter().enumerate() {
                     if is_local_allele_called(r, alt_idx + 1, eff_ploidy) {
                         continue;
@@ -418,21 +450,18 @@ pub fn unify_window_sites_with_ploidy(
                 if site.pos > var_end {
                     break;
                 }
-                let eff_ploidy =
-                    if let Some((contig_name, sample_names, ploidy_cfg)) = ploidy_context {
-                        let s_name = sample_names.get(s_idx).map_or("", String::as_str);
-                        ploidy_cfg.effective_ploidy(
-                            contig_name,
-                            site.pos,
-                            site.end_pos(),
-                            s_name,
-                            var.is_haploid(),
-                        )
-                    } else if var.is_haploid() {
-                        EffectivePloidy::Haploid
-                    } else {
-                        EffectivePloidy::Diploid
-                    };
+                let eff_ploidy = if let Some(ctx) = contig_ploidy {
+                    ctx.effective_ploidy_for_sample(
+                        s_idx,
+                        site.pos,
+                        site.end_pos(),
+                        var.is_haploid(),
+                    )
+                } else if var.is_haploid() {
+                    EffectivePloidy::Haploid
+                } else {
+                    EffectivePloidy::Diploid
+                };
                 if has_called_spanning_deletion(var, site.pos, eff_ploidy) {
                     if !site.alt_alleles.iter().any(|a| a.as_slice() == b"*") {
                         site.alt_alleles.push(AlleleBytes::from_slice(b"*"));
