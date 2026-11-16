@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use noodles::bgzf;
@@ -9,8 +12,11 @@ use noodles::core::Position;
 use noodles::core::region::Interval;
 use noodles::csi::{self, BinningIndex, binning_index::index::reference_sequence::bin::Chunk};
 use noodles::tabix;
+use rayon::prelude::*;
 
-use crate::parser::{ParsedGvcfRecord, RegionWindowPacker, parse_gvcf_line};
+use crate::parser::{
+    ParsedGvcfRecord, RegionWindowPacker, find_byte, parse_gvcf_line_after_chrom,
+};
 use crate::schema::PackedWindowBuffer;
 
 /// In-memory representation of a sample's `.tbi` or `.csi` index.
@@ -165,6 +171,10 @@ pub struct ContigInfo {
     pub length: Option<u32>,
 }
 
+/// Maximum number of input samples for which open `File` descriptors are cached in memory
+/// to eliminate per-region `open`/`close` syscalls while staying safely below typical `ulimit -n`.
+const MAX_CACHED_SAMPLE_FDS: usize = 512;
+
 /// Metadata and in-memory index for a single input sample gVCF.
 #[derive(Debug, Clone)]
 pub struct SampleDataset {
@@ -172,6 +182,8 @@ pub struct SampleDataset {
     pub sample_name: String,
     pub vcf_path: PathBuf,
     pub index: LoadedIndex,
+    /// Cached open file handle for stateless concurrent `pread` (`read_at`) across worker threads.
+    pub file: Option<Arc<File>>,
 }
 
 /// Unified metadata across the entire cohort of input gVCFs.
@@ -487,11 +499,12 @@ fn parse_contig_header_line(line: &str) -> Option<(String, Option<u32>)> {
     id.map(|name| (name, length))
 }
 
-/// Reads the header of a single BGZF-compressed `.g.vcf.gz` file to extract its sample name
-/// and `##contig` lines, then immediately closes the file descriptor.
-fn inspect_gvcf_header(vcf_path: &Path) -> Result<(String, Vec<(String, Option<u32>)>)> {
-    let file = File::open(vcf_path)
-        .with_context(|| format!("failed to open gVCF {}", vcf_path.display()))?;
+/// Reads the header of an open BGZF-compressed `.g.vcf.gz` file to extract its sample name
+/// and `##contig` lines.
+fn inspect_gvcf_header_from_file(
+    file: &File,
+    vcf_path: &Path,
+) -> Result<(String, Vec<(String, Option<u32>)>)> {
     let mut reader = bgzf::io::Reader::new(BufReader::new(file));
     let mut line_buf = String::new();
     let mut contigs = Vec::new();
@@ -541,21 +554,38 @@ fn inspect_gvcf_header(vcf_path: &Path) -> Result<(String, Vec<(String, Option<u
     Ok((sample_name, contigs))
 }
 
-/// Loads all sample `.tbi`/`.csi` indexes into memory and extracts sample names and contigs.
+/// Loads all sample `.tbi`/`.csi` indexes into memory and extracts sample names and contigs
+/// in parallel across all input files while preserving deterministic sample and contig order.
 pub fn load_cohort_metadata(vcf_paths: &[PathBuf]) -> Result<CohortMetadata> {
     if vcf_paths.is_empty() {
         bail!("no input gVCF files provided");
     }
+
+    let cache_fds = vcf_paths.len() <= MAX_CACHED_SAMPLE_FDS;
+    let loaded_per_sample: Vec<_> = vcf_paths
+        .par_iter()
+        .map(|path| -> Result<_> {
+            let index = LoadedIndex::load_for_vcf(path)?;
+            let file = File::open(path)
+                .with_context(|| format!("failed to open gVCF {}", path.display()))?;
+            let (sample_name, header_contigs) = inspect_gvcf_header_from_file(&file, path)?;
+            let cached_file = if cache_fds {
+                Some(Arc::new(file))
+            } else {
+                None
+            };
+            Ok((sample_name, header_contigs, index, cached_file))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     let mut samples = Vec::with_capacity(vcf_paths.len());
     let mut contig_order: Vec<String> = Vec::new();
     let mut contig_lengths: HashMap<String, Option<u32>> = HashMap::new();
     let mut seen_samples: HashMap<String, PathBuf> = HashMap::new();
 
-    for (idx, path) in vcf_paths.iter().enumerate() {
-        let index = LoadedIndex::load_for_vcf(path)?;
-        let (sample_name, header_contigs) = inspect_gvcf_header(path)?;
-
+    for (idx, (path, (sample_name, header_contigs, index, cached_file))) in
+        vcf_paths.iter().zip(loaded_per_sample).enumerate()
+    {
         if let Some(prev_path) = seen_samples.insert(sample_name.clone(), path.clone()) {
             bail!(
                 "duplicate sample name '{}' found in both {} and {}",
@@ -587,6 +617,7 @@ pub fn load_cohort_metadata(vcf_paths: &[PathBuf]) -> Result<CohortMetadata> {
             sample_name,
             vcf_path: path.clone(),
             index,
+            file: cached_file,
         });
     }
 
@@ -676,43 +707,223 @@ pub fn plan_macro_regions_with_targets(
     regions
 }
 
-/// Seeks directly to the BGZF chunks overlapping `region` in `sample.vcf_path`, parses all
-/// overlapping DeepVariant records (`RefBlock` and `VariantRecord`), and packs them into
-/// 100 kb `PackedWindowBuffer`s. The file handle is closed upon return.
-pub fn read_sample_macro_region(
+const PREAD_BUF_CAP: usize = 64 * 1024;
+
+enum PreadSource<'a> {
+    Borrowed(&'a File),
+    Owned(File),
+}
+
+impl PreadSource<'_> {
+    #[inline]
+    fn as_file(&self) -> &File {
+        match self {
+            Self::Borrowed(f) => f,
+            Self::Owned(f) => f,
+        }
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+fn pread_once(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    loop {
+        match file.read_at(buf, offset) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Stateless positional file reader backed by `pread` (`read_at`) with a 64 KiB read-ahead buffer.
+/// Allows multiple Rayon worker threads to concurrently seek and decompress disjoint BGZF byte
+/// ranges from the same cached `File` without sharing an OS file offset or issuing `open`/`close`.
+struct PreadFileReader<'a> {
+    source: PreadSource<'a>,
+    pos: u64,
+    buf: Vec<u8>,
+    buf_pos: usize,
+    buf_len: usize,
+}
+
+impl<'a> PreadFileReader<'a> {
+    fn from_sample(sample: &'a SampleDataset) -> Result<Self> {
+        let source = match &sample.file {
+            Some(f) => PreadSource::Borrowed(f.as_ref()),
+            None => {
+                let file = File::open(&sample.vcf_path)
+                    .with_context(|| format!("failed to open {}", sample.vcf_path.display()))?;
+                PreadSource::Owned(file)
+            }
+        };
+        Ok(Self {
+            source,
+            pos: 0,
+            buf: Vec::new(),
+            buf_pos: 0,
+            buf_len: 0,
+        })
+    }
+}
+
+impl Read for PreadFileReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.buf_pos < self.buf_len {
+            let avail = self.buf_len - self.buf_pos;
+            let n = avail.min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + n]);
+            self.buf_pos += n;
+            self.pos += n as u64;
+            return Ok(n);
+        }
+
+        #[cfg(unix)]
+        {
+            if out.len() >= PREAD_BUF_CAP {
+                let n = pread_once(self.source.as_file(), out, self.pos)?;
+                self.pos += n as u64;
+                return Ok(n);
+            }
+            if self.buf.len() != PREAD_BUF_CAP {
+                self.buf.resize(PREAD_BUF_CAP, 0);
+            }
+            let n = pread_once(self.source.as_file(), &mut self.buf, self.pos)?;
+            self.buf_pos = 0;
+            self.buf_len = n;
+            if n == 0 {
+                return Ok(0);
+            }
+            let to_copy = n.min(out.len());
+            out[..to_copy].copy_from_slice(&self.buf[..to_copy]);
+            self.buf_pos = to_copy;
+            self.pos += to_copy as u64;
+            Ok(to_copy)
+        }
+
+        #[cfg(not(unix))]
+        {
+            let mut f = self.source.as_file();
+            f.seek(SeekFrom::Start(self.pos))?;
+            let n = f.read(out)?;
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+}
+
+impl Seek for PreadFileReader<'_> {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let target: u64 = match style {
+            SeekFrom::Start(p) => p,
+            SeekFrom::Current(delta) => self
+                .pos
+                .checked_add_signed(delta)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before byte 0"))?,
+            SeekFrom::End(delta) => {
+                let len = self.source.as_file().metadata()?.len();
+                len.checked_add_signed(delta)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before byte 0"))?
+            }
+        };
+        let buf_start = self.pos - (self.buf_pos as u64);
+        let buf_end = buf_start + (self.buf_len as u64);
+        if self.buf_len > 0 && target >= buf_start && target <= buf_end {
+            self.buf_pos = (target - buf_start) as usize;
+        } else {
+            self.buf_pos = 0;
+            self.buf_len = 0;
+        }
+        self.pos = target;
+        Ok(self.pos)
+    }
+}
+
+#[inline]
+fn process_gvcf_line_bytes(
+    line_slice: &[u8],
+    contig_bytes: &[u8],
+    effective_end: u32,
+    packer: &mut RegionWindowPacker,
+) -> Result<bool> {
+    if line_slice.is_empty() || line_slice[0] == b'#' {
+        return Ok(false);
+    }
+    let Some(tab_idx) = find_byte(line_slice, b'\t') else {
+        return Ok(false);
+    };
+    let chrom = &line_slice[..tab_idx];
+    if chrom != contig_bytes {
+        return Ok(false);
+    }
+    match parse_gvcf_line_after_chrom(chrom, &line_slice[tab_idx + 1..])? {
+        Some(ParsedGvcfRecord::RefBlock { block: rb, .. }) => {
+            if rb.start > effective_end {
+                // Coordinate-sorted within contig: can stop reading this chunk
+                return Ok(true);
+            }
+            packer.push_ref_block(rb);
+        }
+        Some(ParsedGvcfRecord::Variant { record: var, .. }) => {
+            if var.pos > effective_end {
+                return Ok(true);
+            }
+            packer.push_variant(var);
+        }
+        None => {}
+    }
+    Ok(false)
+}
+
+/// Seeks directly to the BGZF chunks overlapping `[sub_start, sub_end]` on `contig_name`
+/// in `sample`, parses all overlapping DeepVariant records (`RefBlock` and `VariantRecord`),
+/// and packs them into `window_size` `PackedWindowBuffer`s.
+pub fn read_sample_sub_region(
     sample: &SampleDataset,
-    region: &MacroRegion,
+    contig_name: &str,
+    sub_start: u32,
+    sub_end: u32,
+    window_size: u32,
+    target_intervals: Option<&[TargetInterval]>,
 ) -> Result<Vec<(u32, PackedWindowBuffer)>> {
-    let chunks = match &region.target_intervals {
-        None => sample
-            .index
-            .query_chunks(&region.contig_name, region.start, region.end)?,
+    let (chunks, effective_end) = match target_intervals {
+        None => (
+            sample.index.query_chunks(contig_name, sub_start, sub_end)?,
+            sub_end,
+        ),
         Some(intervals) => {
             let mut all_chunks = Vec::new();
+            let mut max_end = 0u32;
+            let mut has_overlap = false;
             for iv in intervals {
-                let sub = sample
-                    .index
-                    .query_chunks(&region.contig_name, iv.start, iv.end)?;
+                if !iv.overlaps(sub_start, sub_end) {
+                    continue;
+                }
+                has_overlap = true;
+                let cs = iv.start.max(sub_start);
+                let ce = iv.end.min(sub_end);
+                max_end = max_end.max(ce);
+                let sub = sample.index.query_chunks(contig_name, cs, ce)?;
                 all_chunks.extend(sub);
             }
-            coalesce_chunks(&mut all_chunks)
+            if !has_overlap {
+                return Ok(Vec::new());
+            }
+            (coalesce_chunks(&mut all_chunks), max_end.min(sub_end))
         }
     };
     if chunks.is_empty() {
         return Ok(Vec::new());
     }
-    let effective_end = region
-        .target_intervals
-        .as_ref()
-        .and_then(|ivs| ivs.last().map(|iv| iv.end))
-        .unwrap_or(region.end)
-        .min(region.end);
 
-    let file = File::open(&sample.vcf_path)
-        .with_context(|| format!("failed to open {}", sample.vcf_path.display()))?;
-    let mut reader = bgzf::io::Reader::new(BufReader::new(file));
-    let mut packer = RegionWindowPacker::new(region.start, region.end, region.window_size);
+    let pread_reader = PreadFileReader::from_sample(sample)?;
+    let mut reader = bgzf::io::Reader::new(pread_reader);
+    let mut packer = RegionWindowPacker::new(sub_start, sub_end, window_size);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+    let contig_bytes = contig_name.as_bytes();
 
     // Track the highest virtual position already consumed so coalesced or adjacent chunks
     // never re-parse a line that crossed a chunk boundary.
@@ -730,50 +941,81 @@ pub fn read_sample_macro_region(
             reader.seek(chunk.start())?;
         }
 
-        while reader.virtual_position() < chunk.end() {
-            line_buf.clear();
-            let n = reader.read_until(b'\n', &mut line_buf)?;
-            if n == 0 {
+        while !line_buf.is_empty() || reader.virtual_position() < chunk.end() {
+            let avail = reader.fill_buf()?;
+            if avail.is_empty() {
+                if !line_buf.is_empty() {
+                    let line_slice = line_buf.strip_suffix(b"\r").unwrap_or(&line_buf);
+                    let _ = process_gvcf_line_bytes(
+                        line_slice,
+                        contig_bytes,
+                        effective_end,
+                        &mut packer,
+                    )?;
+                    line_buf.clear();
+                }
                 break;
             }
-            if line_buf.first() == Some(&b'#') {
-                continue;
-            }
 
-            // Quick contig check before full parse in case a BGZF block spans a contig boundary
-            let line_slice = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
-            let line_slice = line_slice.strip_suffix(b"\r").unwrap_or(line_slice);
-            if line_slice.is_empty() {
-                continue;
-            }
-            let Some(tab_idx) = line_slice.iter().position(|&b| b == b'\t') else {
-                continue;
-            };
-            if &line_slice[..tab_idx] != region.contig_name.as_bytes() {
-                continue;
-            }
-
-            match parse_gvcf_line(line_slice)? {
-                Some(ParsedGvcfRecord::RefBlock { block: rb, .. }) => {
-                    if rb.start > effective_end {
-                        // Coordinate-sorted within contig: can stop reading this chunk
+            if line_buf.is_empty() {
+                if let Some(nl_idx) = find_byte(avail, b'\n') {
+                    let raw = &avail[..nl_idx];
+                    let line_slice = raw.strip_suffix(b"\r").unwrap_or(raw);
+                    let stop = process_gvcf_line_bytes(
+                        line_slice,
+                        contig_bytes,
+                        effective_end,
+                        &mut packer,
+                    )?;
+                    reader.consume(nl_idx + 1);
+                    if stop {
                         break;
                     }
-                    packer.push_ref_block(rb);
+                    continue;
                 }
-                Some(ParsedGvcfRecord::Variant { record: var, .. }) => {
-                    if var.pos > effective_end {
-                        break;
-                    }
-                    packer.push_variant(var);
+            }
+
+            if let Some(nl_idx) = find_byte(avail, b'\n') {
+                line_buf.extend_from_slice(&avail[..nl_idx]);
+                reader.consume(nl_idx + 1);
+                let line_slice = line_buf.strip_suffix(b"\r").unwrap_or(&line_buf);
+                let stop = process_gvcf_line_bytes(
+                    line_slice,
+                    contig_bytes,
+                    effective_end,
+                    &mut packer,
+                )?;
+                line_buf.clear();
+                if stop {
+                    break;
                 }
-                None => {}
+            } else {
+                line_buf.extend_from_slice(avail);
+                let len = avail.len();
+                reader.consume(len);
             }
         }
         highest_vpos = Some(reader.virtual_position());
     }
 
     Ok(packer.into_non_empty_windows())
+}
+
+/// Seeks directly to the BGZF chunks overlapping `region` in `sample.vcf_path`, parses all
+/// overlapping DeepVariant records (`RefBlock` and `VariantRecord`), and packs them into
+/// 100 kb `PackedWindowBuffer`s.
+pub fn read_sample_macro_region(
+    sample: &SampleDataset,
+    region: &MacroRegion,
+) -> Result<Vec<(u32, PackedWindowBuffer)>> {
+    read_sample_sub_region(
+        sample,
+        &region.contig_name,
+        region.start,
+        region.end,
+        region.window_size,
+        region.target_intervals.as_deref(),
+    )
 }
 
 /// Utility helper to write a BGZF-compressed `.g.vcf.gz` file and its `.tbi` Tabix index
