@@ -29,6 +29,101 @@ impl UnifiedSite {
     pub fn end_pos(&self) -> u32 {
         self.pos + (self.ref_allele.len() as u32).saturating_sub(1)
     }
+
+    /// Returns the maximum number of distinct single-base homopolymer indel alleles (across both
+    /// called `alt_alleles` and pruned `uncalled_alts`) that expand or contract the same 1-bp
+    /// nucleotide motif (`A`, `C`, `G`, or `T`).
+    ///
+    /// PacBio HiFi polymerase stutter artifacts typically produce `>= 2` alleles of varying length
+    /// for the same single-base motif (either across samples in `ALT` or as uncalled pileup
+    /// candidates in `INFO/UNCALLED`).
+    pub fn max_homopolymer_indel_alleles(&self) -> usize {
+        let mut counts = [0usize; 4]; // [A, C, G, T]
+        let mut record_base = |b: u8| {
+            let idx = match b {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                b'T' => 3,
+                _ => return,
+            };
+            counts[idx] += 1;
+        };
+
+        for alt in &self.alt_alleles {
+            if let Some(base) = homopolymer_indel_base(&self.ref_allele, alt) {
+                record_base(base);
+            }
+        }
+
+        for u_alt in &self.uncalled_alts {
+            let (u_ref, u_seq) = match u_alt.iter().position(|&b| b == b'>') {
+                Some(sep) => (&u_alt[..sep], &u_alt[sep + 1..]),
+                None => (self.ref_allele.as_slice(), u_alt.as_slice()),
+            };
+            if let Some(base) = homopolymer_indel_base(u_ref, u_seq) {
+                record_base(base);
+            }
+        }
+
+        counts.into_iter().max().unwrap_or(0)
+    }
+}
+
+/// If `(ref_bytes, alt_bytes)` is a pure insertion or deletion whose inserted/deleted sequence
+/// consists entirely of a single repeated nucleotide (`A`, `C`, `G`, or `T`), returns that
+/// uppercase nucleotide byte (`Some(b'A' | b'C' | b'G' | b'T')`).
+#[inline]
+pub fn homopolymer_indel_base(ref_bytes: &[u8], alt_bytes: &[u8]) -> Option<u8> {
+    if alt_bytes.is_empty()
+        || ref_bytes.is_empty()
+        || alt_bytes.starts_with(b"<")
+        || alt_bytes == b"*"
+        || ref_bytes.len() == alt_bytes.len()
+    {
+        return None;
+    }
+
+    let min_len = ref_bytes.len().min(alt_bytes.len());
+    let mut prefix = 0usize;
+    while prefix < min_len
+        && ref_bytes[prefix].to_ascii_uppercase() == alt_bytes[prefix].to_ascii_uppercase()
+    {
+        prefix += 1;
+    }
+    if prefix == 0 {
+        return None;
+    }
+
+    let ref_rem = &ref_bytes[prefix..];
+    let alt_rem = &alt_bytes[prefix..];
+    let rem_min = ref_rem.len().min(alt_rem.len());
+    let mut suffix = 0usize;
+    while suffix < rem_min
+        && ref_rem[ref_rem.len() - 1 - suffix].to_ascii_uppercase()
+            == alt_rem[alt_rem.len() - 1 - suffix].to_ascii_uppercase()
+    {
+        suffix += 1;
+    }
+
+    let ref_mid = &ref_rem[..ref_rem.len() - suffix];
+    let alt_mid = &alt_rem[..alt_rem.len() - suffix];
+
+    let delta = match (ref_mid.is_empty(), alt_mid.is_empty()) {
+        (false, true) => ref_mid,
+        (true, false) => alt_mid,
+        _ => return None,
+    };
+
+    let base = delta[0].to_ascii_uppercase();
+    if !matches!(base, b'A' | b'C' | b'G' | b'T') {
+        return None;
+    }
+    if delta.iter().all(|b| b.to_ascii_uppercase() == base) {
+        Some(base)
+    } else {
+        None
+    }
 }
 
 /// Returns true if a `VariantRecord` qualifies to trigger a cohort variant site and contribute

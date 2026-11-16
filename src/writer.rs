@@ -239,6 +239,9 @@ pub fn format_vcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec
         b"##FILTER=<ID=LowCallRate,Description=\"Fraction of samples with called genotypes is below minimum threshold\">\n",
     );
     out.extend_from_slice(
+        b"##FILTER=<ID=Homopolymer,Description=\"Homopolymer indel site with multiple single-base repeat length alleles\">\n",
+    );
+    out.extend_from_slice(
         b"##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Combined depth across samples\">\n",
     );
     out.extend_from_slice(
@@ -334,6 +337,7 @@ fn format_site_filter(filter: SiteFilter, out: &mut Vec<u8>) {
         (SiteFilter::LOW_QUAL, &b"LowQual"[..]),
         (SiteFilter::LOW_DP, &b"LowDP"[..]),
         (SiteFilter::LOW_CALL_RATE, &b"LowCallRate"[..]),
+        (SiteFilter::HOMOPOLYMER, &b"Homopolymer"[..]),
     ] {
         if filter.contains(flag) {
             if !first {
@@ -555,28 +559,29 @@ pub fn format_window_records(contig_name: &str, records: &[MergedSiteRecord]) ->
 }
 
 /// BCF v2.2 string map dictionary indices matching the deterministic header order in [`format_vcf_header`]:
-/// `0 = PASS`, `1 = RefCall`, `2 = LowQual`, `3 = LowDP`, `4 = LowCallRate`,
-/// `5 = DP`, `6 = NS`, `7 = AN`, `8 = AC`, `9 = AF`, `10 = UNCALLED`,
-/// `11 = GT`, `12 = GQ`, `13 = MIN_DP`, `14 = AD`, `15 = VAF`, `16 = PL`, `17 = FT`, `18 = PS`.
+/// `0 = PASS`, `1 = RefCall`, `2 = LowQual`, `3 = LowDP`, `4 = LowCallRate`, `5 = Homopolymer`,
+/// `6 = DP`, `7 = NS`, `8 = AN`, `9 = AC`, `10 = AF`, `11 = UNCALLED`,
+/// `12 = GT`, `13 = GQ`, `14 = MIN_DP`, `15 = AD`, `16 = VAF`, `17 = PL`, `18 = FT`, `19 = PS`.
 const BCF_STR_PASS: u8 = 0;
 const BCF_STR_REF_CALL: u8 = 1;
 const BCF_STR_LOW_QUAL: u8 = 2;
 const BCF_STR_LOW_DP: u8 = 3;
 const BCF_STR_LOW_CALL_RATE: u8 = 4;
-const BCF_STR_DP: u8 = 5;
-const BCF_STR_NS: u8 = 6;
-const BCF_STR_AN: u8 = 7;
-const BCF_STR_AC: u8 = 8;
-const BCF_STR_AF: u8 = 9;
-const BCF_STR_UNCALLED: u8 = 10;
-const BCF_STR_GT: u8 = 11;
-const BCF_STR_GQ: u8 = 12;
-const BCF_STR_MIN_DP: u8 = 13;
-const BCF_STR_AD: u8 = 14;
-const BCF_STR_VAF: u8 = 15;
-const BCF_STR_PL: u8 = 16;
-const BCF_STR_FT: u8 = 17;
-const BCF_STR_PS: u8 = 18;
+const BCF_STR_HOMOPOLYMER: u8 = 5;
+const BCF_STR_DP: u8 = 6;
+const BCF_STR_NS: u8 = 7;
+const BCF_STR_AN: u8 = 8;
+const BCF_STR_AC: u8 = 9;
+const BCF_STR_AF: u8 = 10;
+const BCF_STR_UNCALLED: u8 = 11;
+const BCF_STR_GT: u8 = 12;
+const BCF_STR_GQ: u8 = 13;
+const BCF_STR_MIN_DP: u8 = 14;
+const BCF_STR_AD: u8 = 15;
+const BCF_STR_VAF: u8 = 16;
+const BCF_STR_PL: u8 = 17;
+const BCF_STR_FT: u8 = 18;
+const BCF_STR_PS: u8 = 19;
 
 const BCF_FLOAT_MISSING_BITS: u32 = 0x7f80_0001;
 const BCF_FLOAT_EOV_BITS: u32 = 0x7f80_0002;
@@ -796,13 +801,14 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
     if record.filter.is_pass() {
         out.extend_from_slice(&[0x11, BCF_STR_PASS]);
     } else {
-        let mut filter_ids = [0u8; 4];
+        let mut filter_ids = [0u8; 5];
         let mut n_filters = 0usize;
         for (flag, bcf_idx) in [
             (SiteFilter::REF_CALL, BCF_STR_REF_CALL),
             (SiteFilter::LOW_QUAL, BCF_STR_LOW_QUAL),
             (SiteFilter::LOW_DP, BCF_STR_LOW_DP),
             (SiteFilter::LOW_CALL_RATE, BCF_STR_LOW_CALL_RATE),
+            (SiteFilter::HOMOPOLYMER, BCF_STR_HOMOPOLYMER),
         ] {
             if record.filter.contains(flag) {
                 filter_ids[n_filters] = bcf_idx;

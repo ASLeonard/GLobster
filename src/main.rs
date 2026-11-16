@@ -62,6 +62,10 @@ struct Cli {
     #[arg(long = "min-call-rate", default_value_t = 0.0, value_name = "FLOAT")]
     min_call_rate: f32,
 
+    /// Minimum number of single-base homopolymer indel alleles (across ALT and INFO/UNCALLED) of the same 1-bp motif that triggers FILTER=Homopolymer (0 = disabled).
+    #[arg(long = "max-homopolymer-alleles", default_value_t = 2, value_name = "N")]
+    max_homopolymer_alleles: usize,
+
     /// Write a CSI (`.csi`) index instead of the default Tabix (`.tbi`) index for `.vcf.gz` output.
     #[arg(long = "csi", conflicts_with = "no_index")]
     csi: bool,
@@ -153,6 +157,7 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
         min_qual: cli.min_qual,
         min_dp: cli.min_dp,
         min_call_rate: cli.min_call_rate,
+        max_homopolymer_alleles: cli.max_homopolymer_alleles,
     })
 }
 
@@ -305,6 +310,8 @@ mod tests {
             "20",
             "--min-call-rate",
             "0.9",
+            "--max-homopolymer-alleles",
+            "3",
             "-o",
             "out.vcf.gz",
         ]);
@@ -315,6 +322,7 @@ mod tests {
                 min_qual: 25.5,
                 min_dp: 20,
                 min_call_rate: 0.9,
+                max_homopolymer_alleles: 3,
             }
         );
         Ok(())
