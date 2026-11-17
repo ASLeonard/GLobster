@@ -39,7 +39,12 @@ struct Cli {
     regions_file: Option<PathBuf>,
 
     /// Sample sex map file (`sample\tsex` with `M`/`F`/`1`/`2`) or 6-column PLINK `.ped`/`.fam` file for `chrX`/`chrY` ploidy.
-    #[arg(short = 'S', long = "sex-map", visible_alias = "ped", value_name = "FILE")]
+    #[arg(
+        short = 'S',
+        long = "sex-map",
+        visible_alias = "ped",
+        value_name = "FILE"
+    )]
     sex_map: Option<PathBuf>,
 
     /// Reference genome build (`GRCh38`/`hg38` or `GRCh37`/`hg19`) defining built-in `chrX`/`chrY` PAR1 and PAR2 coordinates.
@@ -67,7 +72,11 @@ struct Cli {
     min_call_rate: f32,
 
     /// Minimum number of single-base homopolymer indel alleles (across ALT and INFO/UNCALLED) of the same 1-bp motif that triggers FILTER=Homopolymer (0 = disabled).
-    #[arg(long = "max-homopolymer-alleles", default_value_t = 2, value_name = "N")]
+    #[arg(
+        long = "max-homopolymer-alleles",
+        default_value_t = 2,
+        value_name = "N"
+    )]
     max_homopolymer_alleles: usize,
 
     /// Minimum maximum per-allele Phred quality (INFO/AQ) required for PASS (0 = disabled).
@@ -153,7 +162,10 @@ fn build_ploidy_config(cli: &Cli) -> Result<PloidyConfig> {
 
 fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
     if cli.min_qual < 0.0 || !cli.min_qual.is_finite() {
-        bail!("--min-qual must be a non-negative finite number (got {})", cli.min_qual);
+        bail!(
+            "--min-qual must be a non-negative finite number (got {})",
+            cli.min_qual
+        );
     }
     if !(0.0..=1.0).contains(&cli.min_call_rate) || !cli.min_call_rate.is_finite() {
         bail!(
@@ -215,14 +227,18 @@ fn main() -> Result<()> {
         None => String::new(),
     };
     eprintln!(
-        "[globster] Merged {} samples across {} contigs ({} macro-regions, {} variant sites) into {}{} in {:.2}s",
+        "[globster] Merged {} samples across {} contigs ({} macro-regions, {} variant sites) into {}{} in {:.2}s (meta {:.2}s | ingest {:.2}s | genotype+bgzf {:.2}s | write+index {:.2}s)",
         stats.num_samples,
         stats.num_contigs,
         stats.num_macro_regions,
         stats.total_variant_sites,
         cli.output.display(),
         index_note,
-        elapsed.as_secs_f64()
+        elapsed.as_secs_f64(),
+        stats.metadata_load_secs,
+        stats.ingest_parse_secs,
+        stats.genotype_encode_secs,
+        stats.write_index_secs,
     );
 
     Ok(())
@@ -237,7 +253,10 @@ mod tests {
     fn test_cli_file_list_parsing() -> Result<()> {
         let dir = tempdir()?;
         let list_path = dir.path().join("samples.txt");
-        fs::write(&list_path, "# cohort list\n/tmp/a.g.vcf.gz\n\n/tmp/b.g.vcf.gz\n")?;
+        fs::write(
+            &list_path,
+            "# cohort list\n/tmp/a.g.vcf.gz\n\n/tmp/b.g.vcf.gz\n",
+        )?;
 
         let cli = Cli::parse_from([
             "globster",

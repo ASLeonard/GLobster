@@ -25,12 +25,12 @@ use crate::index::{
     ContigInfo, LoadedIndex, MacroRegion, TargetInterval, TargetRegions, coalesce_chunks,
     overlaps_sorted_intervals, parse_contig_header_line,
 };
-use crate::pl::allele_matches_padded;
-use crate::ploidy::{EffectivePloidy, PloidyConfig};
 use crate::parser::{
     parse_ad_slice, parse_f32_fast, parse_filter_status, parse_gt, parse_pl_slice,
     parse_u8_clamped, parse_u16_clamped, parse_u32_fast, parse_vaf_slice,
 };
+use crate::pl::allele_matches_padded;
+use crate::ploidy::{EffectivePloidy, PloidyConfig};
 use crate::schema::{
     AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
     REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, VariantRecord,
@@ -151,12 +151,8 @@ fn inspect_pvcf_bgzf_header(
         })
         .collect();
 
-    let samples = sample_names.ok_or_else(|| {
-        anyhow!(
-            "missing #CHROM header line in --pvcf {}",
-            path.display()
-        )
-    })?;
+    let samples = sample_names
+        .ok_or_else(|| anyhow!("missing #CHROM header line in --pvcf {}", path.display()))?;
     Ok((samples, contigs))
 }
 
@@ -375,9 +371,12 @@ fn read_pvcf_bcf_chunks(
     let file = File::open(&pvcf.path)
         .with_context(|| format!("failed to open --pvcf {}", pvcf.path.display()))?;
     let mut reader = bcf::io::Reader::new(file);
-    let header = reader
-        .read_header()
-        .with_context(|| format!("failed reading BCF header from --pvcf {}", pvcf.path.display()))?;
+    let header = reader.read_header().with_context(|| {
+        format!(
+            "failed reading BCF header from --pvcf {}",
+            pvcf.path.display()
+        )
+    })?;
     let expected_samples = pvcf.sample_names.len();
     let mut raw_rec = bcf::Record::default();
     let mut highest_vpos: Option<bgzf::VirtualPosition> = None;
@@ -529,15 +528,31 @@ fn parse_pvcf_sample_col(format_col: &[u8], sample_col: &[u8]) -> SampleGenotype
 pub fn parse_pvcf_line(line: &[u8], expected_num_samples: usize) -> Result<MergedSiteRecord> {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let mut cols = line.splitn(10, |&b| b == b'\t');
-    let _chrom = cols.next().ok_or_else(|| anyhow!("missing CHROM in --pvcf"))?;
-    let pos_b = cols.next().ok_or_else(|| anyhow!("missing POS in --pvcf"))?;
+    let _chrom = cols
+        .next()
+        .ok_or_else(|| anyhow!("missing CHROM in --pvcf"))?;
+    let pos_b = cols
+        .next()
+        .ok_or_else(|| anyhow!("missing POS in --pvcf"))?;
     let _id = cols.next().ok_or_else(|| anyhow!("missing ID in --pvcf"))?;
-    let ref_b = cols.next().ok_or_else(|| anyhow!("missing REF in --pvcf"))?;
-    let alt_b = cols.next().ok_or_else(|| anyhow!("missing ALT in --pvcf"))?;
-    let qual_b = cols.next().ok_or_else(|| anyhow!("missing QUAL in --pvcf"))?;
-    let filter_b = cols.next().ok_or_else(|| anyhow!("missing FILTER in --pvcf"))?;
-    let info_b = cols.next().ok_or_else(|| anyhow!("missing INFO in --pvcf"))?;
-    let format_b = cols.next().ok_or_else(|| anyhow!("missing FORMAT in --pvcf"))?;
+    let ref_b = cols
+        .next()
+        .ok_or_else(|| anyhow!("missing REF in --pvcf"))?;
+    let alt_b = cols
+        .next()
+        .ok_or_else(|| anyhow!("missing ALT in --pvcf"))?;
+    let qual_b = cols
+        .next()
+        .ok_or_else(|| anyhow!("missing QUAL in --pvcf"))?;
+    let filter_b = cols
+        .next()
+        .ok_or_else(|| anyhow!("missing FILTER in --pvcf"))?;
+    let info_b = cols
+        .next()
+        .ok_or_else(|| anyhow!("missing INFO in --pvcf"))?;
+    let format_b = cols
+        .next()
+        .ok_or_else(|| anyhow!("missing FORMAT in --pvcf"))?;
     let samples_rest = cols
         .next()
         .ok_or_else(|| anyhow!("missing sample columns in --pvcf"))?;
@@ -801,9 +816,10 @@ fn bcf_record_buf_to_merged(
 
         let ft = match sample.get("FT").and_then(|v| v) {
             Some(SampleValue::String(s)) => parse_sample_ft(s.as_bytes()),
-            Some(SampleValue::Array(SampleArray::String(vals))) => {
-                vals.first().and_then(|o| o.as_ref()).and_then(|s| parse_sample_ft(s.as_bytes()))
-            }
+            Some(SampleValue::Array(SampleArray::String(vals))) => vals
+                .first()
+                .and_then(|o| o.as_ref())
+                .and_then(|s| parse_sample_ft(s.as_bytes())),
             _ => None,
         };
 
@@ -863,8 +879,10 @@ fn finalize_parsed_merged_record(
     samples: Vec<SampleGenotypeCall>,
     k: usize,
 ) -> Result<MergedSiteRecord> {
-    let need_derived_counts =
-        info_dp_opt.is_none() || info_ns_opt.is_none() || info_an_opt.is_none() || info_ac.len() != k;
+    let need_derived_counts = info_dp_opt.is_none()
+        || info_ns_opt.is_none()
+        || info_an_opt.is_none()
+        || info_ac.len() != k;
     let mut derived_dp = 0u32;
     let mut derived_ns = 0u32;
     let mut derived_an = 0u32;
@@ -979,7 +997,9 @@ pub fn classify_window_dirty_intervals(
                     Err(_) => {
                         if is_qualifying_variant(var) {
                             let iv_w = TargetInterval::new(var.pos, var_end.min(win_end));
-                            if win_targets.is_none_or(|t| overlaps_sorted_intervals(t, iv_w.start, iv_w.end)) {
+                            if win_targets
+                                .is_none_or(|t| overlaps_sorted_intervals(t, iv_w.start, iv_w.end))
+                            {
                                 window_dirty.push(iv_w);
                                 macro_dirty.push(TargetInterval::new(var.pos, var_end));
                             }
@@ -989,7 +1009,8 @@ pub fn classify_window_dirty_intervals(
                         let base = &base_records[b_idx];
                         let qualifying = is_qualifying_variant(var);
                         let base_all_ac_zero = base.info_ac.iter().all(|&ac| ac == 0);
-                        let ref_extended = qualifying && var.ref_allele.len() > base.site.ref_allele.len();
+                        let ref_extended =
+                            qualifying && var.ref_allele.len() > base.site.ref_allele.len();
                         let novel_called_alt = (0..var.alt_alleles.len()).any(|alt_idx| {
                             is_local_allele_called(var, alt_idx + 1, eff_ploidy)
                                 && !base.site.alt_alleles.iter().any(|c_alt| {
@@ -1005,7 +1026,9 @@ pub fn classify_window_dirty_intervals(
                         if (base_all_ac_zero && qualifying) || ref_extended || novel_called_alt {
                             let end_full = base.site.end_pos().max(var_end);
                             let iv_w = TargetInterval::new(base.site.pos, end_full.min(win_end));
-                            if win_targets.is_none_or(|t| overlaps_sorted_intervals(t, iv_w.start, iv_w.end)) {
+                            if win_targets
+                                .is_none_or(|t| overlaps_sorted_intervals(t, iv_w.start, iv_w.end))
+                            {
                                 window_dirty.push(iv_w);
                                 macro_dirty.push(TargetInterval::new(base.site.pos, end_full));
                             }
@@ -1032,7 +1055,9 @@ pub fn classify_window_dirty_intervals(
                     {
                         let end_full = base.site.end_pos();
                         let iv_w = TargetInterval::new(base.site.pos, end_full.min(win_end));
-                        if win_targets.is_none_or(|t| overlaps_sorted_intervals(t, iv_w.start, iv_w.end)) {
+                        if win_targets
+                            .is_none_or(|t| overlaps_sorted_intervals(t, iv_w.start, iv_w.end))
+                        {
                             window_dirty.push(iv_w);
                             macro_dirty.push(TargetInterval::new(base.site.pos, end_full));
                         }
@@ -1058,7 +1083,8 @@ pub fn classify_window_dirty_intervals(
             let r_end = rec.site.end_pos();
             let r_start_w = r_start.max(win_start);
             let r_end_w = r_end.min(win_end);
-            if r_start_w <= r_end_w && overlaps_sorted_intervals(&window_dirty, r_start_w, r_end_w) {
+            if r_start_w <= r_end_w && overlaps_sorted_intervals(&window_dirty, r_start_w, r_end_w)
+            {
                 if !interval_fully_covered(&window_dirty, r_start_w, r_end_w) {
                     window_dirty.push(TargetInterval::new(r_start_w, r_end_w));
                     changed = true;
@@ -1267,8 +1293,7 @@ pub fn synthesize_existing_sample_window_buffer(
             .gt
             .iter()
             .any(|g| matches!(g.index(), Some(idx) if idx >= 1));
-        let is_ref_block_call =
-            call.ad.is_empty() && call.vaf.is_empty() && !has_called_alt;
+        let is_ref_block_call = call.ad.is_empty() && call.vaf.is_empty() && !has_called_alt;
 
         if is_ref_block_call {
             let mut flags = 0u8;
@@ -1287,11 +1312,11 @@ pub fn synthesize_existing_sample_window_buffer(
 
             let pl_00 = call.pl.first().copied().unwrap_or(0);
             let pl_01 = call.pl.get(1).copied().unwrap_or(0);
-            let pl_11 = call
-                .pl
-                .get(2)
-                .copied()
-                .unwrap_or(if call.is_haploid() { pl_01 } else { 0 });
+            let pl_11 =
+                call.pl
+                    .get(2)
+                    .copied()
+                    .unwrap_or(if call.is_haploid() { pl_01 } else { 0 });
 
             let block = RefBlock::new_with_pl00(
                 rec.site.pos,
@@ -1346,7 +1371,8 @@ pub fn synthesize_existing_sample_window_buffer(
                         let uu_idx = (u * (u + 1)) / 2 + u;
                         pl.push(pl[uu_idx]);
                     } else {
-                        let is_hom_ref = call.gt[0].index() == Some(0) && call.gt[1].index() == Some(0);
+                        let is_hom_ref =
+                            call.gt[0].index() == Some(0) && call.gt[1].index() == Some(0);
                         pl.push(if is_hom_ref { gq_u16 } else { fallback_high });
                         for _ in 1..=k {
                             pl.push(fallback_high);
@@ -1383,7 +1409,9 @@ mod tests {
     use super::*;
     use crate::genotyper::DefaultDeepVariantAggregator;
     use crate::index::write_indexed_gvcf_from_str;
-    use crate::writer::{CohortVcfWriter, OutputIndexFormat, encode_indexed_window_records_for_format};
+    use crate::writer::{
+        CohortVcfWriter, OutputIndexFormat, encode_indexed_window_records_for_format,
+    };
     use smallvec::smallvec;
     use tempfile::tempdir;
 
@@ -1443,7 +1471,10 @@ mod tests {
             ],
         };
 
-        for (path, fmt) in [(&vcf_path, OutputFormat::VcfBgzf), (&bcf_path, OutputFormat::Bcf)] {
+        for (path, fmt) in [
+            (&vcf_path, OutputFormat::VcfBgzf),
+            (&bcf_path, OutputFormat::Bcf),
+        ] {
             let mut writer = CohortVcfWriter::create_with_index(
                 path,
                 &contigs,

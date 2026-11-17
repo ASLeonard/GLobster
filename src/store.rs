@@ -22,7 +22,10 @@ pub const fn encode_window_key(contig_id: u16, window_id: u32, sample_id: u32) -
 #[inline]
 pub fn decode_window_key(key: &[u8]) -> Result<(u16, u32, u32)> {
     if key.len() != 10 {
-        bail!("Invalid WindowSampleKey length: {} (expected 10)", key.len());
+        bail!(
+            "Invalid WindowSampleKey length: {} (expected 10)",
+            key.len()
+        );
     }
     let contig_id = u16::from_be_bytes([key[0], key[1]]);
     let window_id = u32::from_be_bytes([key[2], key[3], key[4], key[5]]);

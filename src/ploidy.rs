@@ -421,6 +421,146 @@ impl PloidyConfig {
             EffectivePloidy::Diploid
         }
     }
+
+    /// Pre-resolves ploidy rules and per-sample biological sex for a single `contig` across
+    /// `sample_names` so inner Micro-Window genotyping loops require zero `HashMap`/`HashSet` lookups.
+    pub fn for_contig(&self, contig: &str, sample_names: &[String]) -> ContigPloidyContext {
+        ContigPloidyContext::new(contig, sample_names, self)
+    }
+}
+
+/// Pre-classified contig type for fast inner-loop ploidy lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContigPloidyKind {
+    Autosomal,
+    Haploid,
+    SexX,
+    SexY,
+}
+
+/// Per-contig pre-resolved ploidy context eliminating `HashMap` / `HashSet` string hashing
+/// during Micro-Window site unification and genotyping.
+#[derive(Debug, Clone)]
+pub struct ContigPloidyContext {
+    kind: ContigPloidyKind,
+    has_sex_or_par_rules: bool,
+    par_intervals: Vec<TargetInterval>,
+    sample_sexes: Vec<SampleSex>,
+}
+
+impl ContigPloidyContext {
+    pub fn new(contig: &str, sample_names: &[String], config: &PloidyConfig) -> Self {
+        let kind = if config.is_haploid_contig(contig) {
+            ContigPloidyKind::Haploid
+        } else if is_x_contig(contig) {
+            ContigPloidyKind::SexX
+        } else if is_y_contig(contig) {
+            ContigPloidyKind::SexY
+        } else {
+            ContigPloidyKind::Autosomal
+        };
+
+        let (par_intervals, sample_sexes) = match kind {
+            ContigPloidyKind::SexX | ContigPloidyKind::SexY => {
+                let pars = if let Some(custom) = &config.custom_par_regions {
+                    custom
+                        .contig_intervals(contig)
+                        .map(|s| s.to_vec())
+                        .unwrap_or_default()
+                } else if let Some(build) = config.genome_build {
+                    build
+                        .par_intervals(contig)
+                        .map(|arr| arr.to_vec())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let sexes = sample_names
+                    .iter()
+                    .map(|name| config.get_sample_sex(name))
+                    .collect();
+                (pars, sexes)
+            }
+            ContigPloidyKind::Autosomal | ContigPloidyKind::Haploid => (Vec::new(), Vec::new()),
+        };
+
+        Self {
+            kind,
+            has_sex_or_par_rules: config.has_sex_or_par_rules(),
+            par_intervals,
+            sample_sexes,
+        }
+    }
+
+    #[inline]
+    pub fn kind(&self) -> ContigPloidyKind {
+        self.kind
+    }
+
+    #[inline]
+    fn is_par(&self, start_pos: u32, end_pos: u32) -> bool {
+        self.par_intervals
+            .iter()
+            .any(|iv| iv.overlaps(start_pos, end_pos))
+    }
+
+    #[inline]
+    fn sample_sex(&self, sample_idx: usize) -> SampleSex {
+        self.sample_sexes
+            .get(sample_idx)
+            .copied()
+            .unwrap_or(SampleSex::Unknown)
+    }
+
+    /// Computes [`EffectivePloidy`] for `sample_idx` over `[start_pos, end_pos]` in O(1) without hashing.
+    #[inline]
+    pub fn effective_ploidy_for_sample(
+        &self,
+        sample_idx: usize,
+        start_pos: u32,
+        end_pos: u32,
+        record_is_haploid: bool,
+    ) -> EffectivePloidy {
+        match self.kind {
+            ContigPloidyKind::Autosomal => {
+                if record_is_haploid {
+                    EffectivePloidy::Haploid
+                } else {
+                    EffectivePloidy::Diploid
+                }
+            }
+            ContigPloidyKind::Haploid => EffectivePloidy::Haploid,
+            ContigPloidyKind::SexX => {
+                if self.is_par(start_pos, end_pos) {
+                    return EffectivePloidy::Diploid;
+                }
+                match self.sample_sex(sample_idx) {
+                    SampleSex::Female => EffectivePloidy::Diploid,
+                    SampleSex::Male => EffectivePloidy::Haploid,
+                    SampleSex::Unknown => {
+                        if record_is_haploid {
+                            EffectivePloidy::Haploid
+                        } else {
+                            EffectivePloidy::Diploid
+                        }
+                    }
+                }
+            }
+            ContigPloidyKind::SexY => {
+                let sex = self.sample_sex(sample_idx);
+                if sex == SampleSex::Female {
+                    return EffectivePloidy::Zero;
+                }
+                if self.is_par(start_pos, end_pos) {
+                    return EffectivePloidy::Diploid;
+                }
+                if sex == SampleSex::Male || record_is_haploid || self.has_sex_or_par_rules {
+                    return EffectivePloidy::Haploid;
+                }
+                EffectivePloidy::Diploid
+            }
+        }
+    }
 }
 
 #[cfg(test)]
