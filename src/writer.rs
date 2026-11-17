@@ -15,9 +15,13 @@ use noodles::csi::{
 };
 use noodles::tabix;
 
-use crate::genotyper::{MergedSiteRecord, SOA_FT_MISSING, SampleColumns, SiteFilter};
-use crate::index::ContigInfo;
-use crate::schema::{FilterStatus, GenotypeAllele};
+use crate::genotyper::{
+    FilterConfig, FormatAggregator, MergedSiteRecord, SOA_FT_MISSING, SampleColumns, SiteFilter,
+    for_each_genotyped_site_with_context,
+};
+use crate::index::{ContigInfo, TargetInterval};
+use crate::ploidy::ContigPloidyContext;
+use crate::schema::{FilterStatus, GenotypeAllele, PackedWindowBuffer};
 
 /// Output file format for the merged population dataset, auto-detected from the file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,8 +176,8 @@ impl OnTheFlyIndexer {
                 indexer,
                 ..
             } => {
-                let (ref_seq_id, _) = reference_sequence_names
-                    .insert_full(contig_name.as_bytes().to_vec().into());
+                let (ref_seq_id, _) =
+                    reference_sequence_names.insert_full(contig_name.as_bytes().to_vec().into());
                 indexer
                     .add_record(Some((ref_seq_id, start, end, true)), chunk)
                     .with_context(|| {
@@ -282,9 +286,7 @@ pub fn format_vcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec
     out.extend_from_slice(
         b"##FORMAT=<ID=FT,Number=1,Type=String,Description=\"Sample genotype filter\">\n",
     );
-    out.extend_from_slice(
-        b"##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set\">\n",
-    );
+    out.extend_from_slice(b"##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set\">\n");
 
     let mut itoa_buf = itoa::Buffer::new();
     for contig in contigs {
@@ -322,6 +324,47 @@ fn round_clean_float(val: f32) -> f32 {
 
 #[inline]
 fn format_clean_float(val: f32, ryu_buf: &mut ryu::Buffer, out: &mut Vec<u8>) {
+    if val == 0.0 {
+        if val.is_sign_negative() {
+            out.extend_from_slice(b"-0");
+        } else {
+            out.push(b'0');
+        }
+        return;
+    }
+    if val == 1.0 {
+        out.push(b'1');
+        return;
+    }
+    if val == 0.5 {
+        out.extend_from_slice(b"0.5");
+        return;
+    }
+    if (0.001..1.0).contains(&val) {
+        let scaled = ((val as f64) * 10_000.0).round() as u32;
+        if scaled == 10_000 {
+            out.push(b'1');
+            return;
+        }
+        let d0 = (scaled / 1000) as u8;
+        let r0 = scaled % 1000;
+        let d1 = (r0 / 100) as u8;
+        let r1 = r0 % 100;
+        let d2 = (r1 / 10) as u8;
+        let d3 = (r1 % 10) as u8;
+        let buf = [b'0', b'.', b'0' + d0, b'0' + d1, b'0' + d2, b'0' + d3];
+        let len = if d3 != 0 {
+            6
+        } else if d2 != 0 {
+            5
+        } else if d1 != 0 {
+            4
+        } else {
+            3
+        };
+        out.extend_from_slice(&buf[..len]);
+        return;
+    }
     let rounded = round_clean_float(val);
     let s = ryu_buf.format_finite(rounded);
     let s = s.strip_suffix(".0").unwrap_or(s);
@@ -550,7 +593,11 @@ fn format_sample_from_columns(
             if i > 0 {
                 out.push(b',');
             }
-            out.extend_from_slice(itoa_buf.format(val).as_bytes());
+            if val == 0 {
+                out.push(b'0');
+            } else {
+                out.extend_from_slice(itoa_buf.format(val).as_bytes());
+            }
         }
     }
     out.push(b':');
@@ -574,12 +621,29 @@ fn format_sample_from_columns(
     let pl = cols.pl_slice(idx);
     if pl.is_empty() {
         out.push(b'.');
+    } else if pl.len() == 3 && pl[0] == 0 {
+        out.extend_from_slice(b"0,");
+        if pl[1] == 0 {
+            out.push(b'0');
+        } else {
+            out.extend_from_slice(itoa_buf.format(pl[1]).as_bytes());
+        }
+        out.push(b',');
+        if pl[2] == 0 {
+            out.push(b'0');
+        } else {
+            out.extend_from_slice(itoa_buf.format(pl[2]).as_bytes());
+        }
     } else {
         for (i, &val) in pl.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
-            out.extend_from_slice(itoa_buf.format(val).as_bytes());
+            if val == 0 {
+                out.push(b'0');
+            } else {
+                out.extend_from_slice(itoa_buf.format(val).as_bytes());
+            }
         }
     }
     out.push(b':');
@@ -1090,9 +1154,8 @@ pub fn encode_indexed_window_records_for_format(
         }
         OutputFormat::VcfBgzf => {
             let approx_line_len = 64 + records[0].samples.len() * 28;
-            let mut writer = bgzf::io::Writer::new(Vec::with_capacity(
-                records.len() * approx_line_len / 2 + 64,
-            ));
+            let mut writer =
+                bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_line_len / 2 + 64));
             let mut line_buf = Vec::with_capacity(approx_line_len);
             let mut index_entries = Vec::with_capacity(records.len());
 
@@ -1120,9 +1183,8 @@ pub fn encode_indexed_window_records_for_format(
         }
         OutputFormat::Bcf => {
             let approx_rec_len = 64 + records[0].samples.len() * 20;
-            let mut writer = bgzf::io::Writer::new(Vec::with_capacity(
-                records.len() * approx_rec_len / 2 + 64,
-            ));
+            let mut writer =
+                bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_rec_len / 2 + 64));
             let mut rec_buf = Vec::with_capacity(approx_rec_len);
             let mut index_entries = Vec::with_capacity(records.len());
 
@@ -1164,6 +1226,134 @@ pub fn encode_indexed_window_records(
         OutputFormat::VcfText
     };
     encode_indexed_window_records_for_format(0, contig_name, records, format)
+}
+
+/// Streams genotyping and VCF/BCF2 encoding (plus optional BGZF compression & index coordinates)
+/// for a single Micro-Window without allocating a `Vec<MergedSiteRecord>` across all window sites.
+#[allow(clippy::too_many_arguments)]
+pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
+    contig_id: u16,
+    contig_name: &str,
+    sample_windows: &[PackedWindowBuffer],
+    window_start: u32,
+    window_end: u32,
+    target_intervals: Option<&[TargetInterval]>,
+    contig_ploidy: Option<&ContigPloidyContext>,
+    filter_config: &FilterConfig,
+    aggregator: &A,
+    output_format: OutputFormat,
+) -> Result<(usize, EncodedWindowChunk)> {
+    match output_format {
+        OutputFormat::VcfText => {
+            let approx_line_len = 64 + sample_windows.len() * 28;
+            let mut bytes = Vec::with_capacity(64 * approx_line_len);
+            let site_count = for_each_genotyped_site_with_context(
+                sample_windows,
+                window_start,
+                window_end,
+                target_intervals,
+                contig_ploidy,
+                filter_config,
+                aggregator,
+                |rec| {
+                    format_site_record(contig_name, rec, &mut bytes);
+                    Ok(())
+                },
+            )?;
+            if site_count == 0 {
+                return Ok((0, EncodedWindowChunk::default()));
+            }
+            Ok((
+                site_count,
+                EncodedWindowChunk {
+                    bytes,
+                    index_entries: Vec::new(),
+                },
+            ))
+        }
+        OutputFormat::VcfBgzf => {
+            let approx_line_len = 64 + sample_windows.len() * 28;
+            let mut writer = bgzf::io::Writer::new(Vec::with_capacity(32 * approx_line_len + 64));
+            let mut line_buf = Vec::with_capacity(approx_line_len);
+            let mut index_entries = Vec::new();
+            let site_count = for_each_genotyped_site_with_context(
+                sample_windows,
+                window_start,
+                window_end,
+                target_intervals,
+                contig_ploidy,
+                filter_config,
+                aggregator,
+                |rec| {
+                    let local_start_vpos = writer.virtual_position();
+                    line_buf.clear();
+                    format_site_record(contig_name, rec, &mut line_buf);
+                    writer.write_all(&line_buf)?;
+                    let local_end_vpos = writer.virtual_position();
+                    index_entries.push(WindowIndexEntry {
+                        start_pos: rec.site.pos,
+                        end_pos: rec.site.end_pos(),
+                        local_start_vpos,
+                        local_end_vpos,
+                    });
+                    Ok(())
+                },
+            )?;
+            if site_count == 0 {
+                return Ok((0, EncodedWindowChunk::default()));
+            }
+            writer.flush()?;
+            let bytes = writer.into_inner();
+            Ok((
+                site_count,
+                EncodedWindowChunk {
+                    bytes,
+                    index_entries,
+                },
+            ))
+        }
+        OutputFormat::Bcf => {
+            let approx_rec_len = 64 + sample_windows.len() * 20;
+            let mut writer = bgzf::io::Writer::new(Vec::with_capacity(32 * approx_rec_len + 64));
+            let mut rec_buf = Vec::with_capacity(approx_rec_len);
+            let mut index_entries = Vec::new();
+            let site_count = for_each_genotyped_site_with_context(
+                sample_windows,
+                window_start,
+                window_end,
+                target_intervals,
+                contig_ploidy,
+                filter_config,
+                aggregator,
+                |rec| {
+                    let local_start_vpos = writer.virtual_position();
+                    rec_buf.clear();
+                    format_bcf_site_record(contig_id, rec, &mut rec_buf);
+                    writer.write_all(&rec_buf)?;
+                    let local_end_vpos = writer.virtual_position();
+                    index_entries.push(WindowIndexEntry {
+                        start_pos: rec.site.pos,
+                        end_pos: rec.site.end_pos(),
+                        local_start_vpos,
+                        local_end_vpos,
+                    });
+                    Ok(())
+                },
+            )?;
+            if site_count == 0 {
+                return Ok((0, EncodedWindowChunk::default()));
+            }
+            writer.flush()?;
+            let bytes = writer.into_inner();
+            Ok((
+                site_count,
+                EncodedWindowChunk {
+                    bytes,
+                    index_entries,
+                },
+            ))
+        }
+    }
 }
 
 /// Formats and optionally BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a worker thread.
@@ -1452,9 +1642,11 @@ mod tests {
 
             assert!(decompressed.contains("##fileformat=VCFv4.5\n"));
             assert!(decompressed.contains("##contig=<ID=chr1,length=100000>\n"));
-            assert!(decompressed.contains(
-                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG001\tHG002\n"
-            ));
+            assert!(
+                decompressed.contains(
+                    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG001\tHG002\n"
+                )
+            );
             assert!(decompressed.contains(
                 "chr1\t100\t.\tA\tG\t50.0\tPASS\tDP=62;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:45:30:.:15,15:0.5:45,0,50:PASS\t0/0:50:32:28:28,0:.:0,60,600:PASS\n"
             ));
@@ -1663,5 +1855,45 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_format_clean_float_matches_ryu_across_unit_interval() {
+        let mut ryu_buf = ryu::Buffer::new();
+        let mut fast_out = Vec::new();
+        let mut ref_out = Vec::new();
+
+        for k in 0..=10_000u32 {
+            let val = (k as f64 / 10_000.0) as f32;
+            fast_out.clear();
+            ref_out.clear();
+
+            format_clean_float(val, &mut ryu_buf, &mut fast_out);
+
+            let rounded = round_clean_float(val);
+            let s = ryu_buf.format_finite(rounded);
+            let s = s.strip_suffix(".0").unwrap_or(s);
+            ref_out.extend_from_slice(s.as_bytes());
+
+            assert_eq!(
+                std::str::from_utf8(&fast_out).unwrap(),
+                std::str::from_utf8(&ref_out).unwrap(),
+                "mismatch for k={} (val={})",
+                k,
+                val
+            );
+        }
+
+        // Also verify rare < 0.001 values and edge cases
+        for val in [0.0f32, 0.000123, 0.0005, 0.000999, 0.5, 0.99999, 1.0, 2.5] {
+            fast_out.clear();
+            ref_out.clear();
+            format_clean_float(val, &mut ryu_buf, &mut fast_out);
+            let rounded = round_clean_float(val);
+            let s = ryu_buf.format_finite(rounded);
+            let s = s.strip_suffix(".0").unwrap_or(s);
+            ref_out.extend_from_slice(s.as_bytes());
+            assert_eq!(fast_out, ref_out, "mismatch for val={val}");
+        }
     }
 }

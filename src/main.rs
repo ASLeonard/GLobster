@@ -26,6 +26,10 @@ struct Cli {
     #[arg(short = 'o', long = "output", value_name = "PATH")]
     output: PathBuf,
 
+    /// Optional existing indexed population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`) for incremental `N+M` cohort updates.
+    #[arg(long = "pvcf", visible_alias = "pVCF", value_name = "PATH")]
+    pvcf: Option<PathBuf>,
+
     /// Restrict merge to comma-separated target genomic regions (e.g., `chr1`, `chr1:1000-2000`, `chr1:1000,chr2:500-900`).
     #[arg(short = 'r', long = "regions", value_name = "REGIONS")]
     regions: Option<String>,
@@ -35,7 +39,12 @@ struct Cli {
     regions_file: Option<PathBuf>,
 
     /// Sample sex map file (`sample\tsex` with `M`/`F`/`1`/`2`) or 6-column PLINK `.ped`/`.fam` file for `chrX`/`chrY` ploidy (requires sex-aware upstream gVCFs).
-    #[arg(short = 'S', long = "sex-map", visible_alias = "ped", value_name = "FILE")]
+    #[arg(
+        short = 'S',
+        long = "sex-map",
+        visible_alias = "ped",
+        value_name = "FILE"
+    )]
     sex_map: Option<PathBuf>,
 
     /// Custom BED file (0-based half-open) defining Pseudoautosomal Regions (`PAR1`, `PAR2`) on `chrX`/`chrY`.
@@ -59,7 +68,11 @@ struct Cli {
     min_call_rate: f32,
 
     /// Minimum number of single-base homopolymer indel alleles (across ALT and INFO/UNCALLED) of the same 1-bp motif that triggers FILTER=Homopolymer (0 = disabled).
-    #[arg(long = "max-homopolymer-alleles", default_value_t = 2, value_name = "N")]
+    #[arg(
+        long = "max-homopolymer-alleles",
+        default_value_t = 2,
+        value_name = "N"
+    )]
     max_homopolymer_alleles: usize,
 
     /// Minimum maximum per-allele Phred quality (INFO/AQ) required for PASS (0 = disabled).
@@ -142,7 +155,10 @@ fn build_ploidy_config(cli: &Cli) -> Result<PloidyConfig> {
 
 fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
     if cli.min_qual < 0.0 || !cli.min_qual.is_finite() {
-        bail!("--min-qual must be a non-negative finite number (got {})", cli.min_qual);
+        bail!(
+            "--min-qual must be a non-negative finite number (got {})",
+            cli.min_qual
+        );
     }
     if !(0.0..=1.0).contains(&cli.min_call_rate) || !cli.min_call_rate.is_finite() {
         bail!(
@@ -185,6 +201,7 @@ fn main() -> Result<()> {
     let config = MergeConfig {
         input_gvcfs,
         output_vcf: cli.output.clone(),
+        base_pvcf: cli.pvcf.clone(),
         index_format,
         target_regions,
         ploidy_config,
@@ -203,14 +220,18 @@ fn main() -> Result<()> {
         None => String::new(),
     };
     eprintln!(
-        "[globster] Merged {} samples across {} contigs ({} macro-regions, {} variant sites) into {}{} in {:.2}s",
+        "[globster] Merged {} samples across {} contigs ({} macro-regions, {} variant sites) into {}{} in {:.2}s (meta {:.2}s | ingest {:.2}s | genotype+bgzf {:.2}s | write+index {:.2}s)",
         stats.num_samples,
         stats.num_contigs,
         stats.num_macro_regions,
         stats.total_variant_sites,
         cli.output.display(),
         index_note,
-        elapsed.as_secs_f64()
+        elapsed.as_secs_f64(),
+        stats.metadata_load_secs,
+        stats.ingest_parse_secs,
+        stats.genotype_encode_secs,
+        stats.write_index_secs,
     );
 
     Ok(())
@@ -225,7 +246,10 @@ mod tests {
     fn test_cli_file_list_parsing() -> Result<()> {
         let dir = tempdir()?;
         let list_path = dir.path().join("samples.txt");
-        fs::write(&list_path, "# cohort list\n/tmp/a.g.vcf.gz\n\n/tmp/b.g.vcf.gz\n")?;
+        fs::write(
+            &list_path,
+            "# cohort list\n/tmp/a.g.vcf.gz\n\n/tmp/b.g.vcf.gz\n",
+        )?;
 
         let cli = Cli::parse_from([
             "globster",
@@ -331,5 +355,28 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_cli_pvcf_flag_and_alias_parsing() {
+        let cli_lower = Cli::parse_from([
+            "globster",
+            "--pvcf",
+            "/tmp/cohort_n.vcf.gz",
+            "/tmp/new_sample.g.vcf.gz",
+            "-o",
+            "/tmp/cohort_n1.vcf.gz",
+        ]);
+        assert_eq!(cli_lower.pvcf, Some(PathBuf::from("/tmp/cohort_n.vcf.gz")));
+
+        let cli_alias = Cli::parse_from([
+            "globster",
+            "--pVCF",
+            "/tmp/cohort_n.bcf",
+            "/tmp/new_sample.g.vcf.gz",
+            "-o",
+            "/tmp/cohort_n1.bcf",
+        ]);
+        assert_eq!(cli_alias.pvcf, Some(PathBuf::from("/tmp/cohort_n.bcf")));
     }
 }

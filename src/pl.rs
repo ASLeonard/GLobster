@@ -167,11 +167,7 @@ pub fn allele_deletes_pos(
 
 /// Right-pads a sample's alternate allele with trailing reference bases from `cohort_ref`.
 #[inline]
-pub fn normalize_allele(
-    sample_ref: &[u8],
-    sample_alt: &[u8],
-    cohort_ref: &[u8],
-) -> AlleleBytes {
+pub fn normalize_allele(sample_ref: &[u8], sample_alt: &[u8], cohort_ref: &[u8]) -> AlleleBytes {
     if sample_alt.starts_with(b"<") || sample_alt == b"*" || sample_ref.len() >= cohort_ref.len() {
         return AlleleBytes::from_slice(sample_alt);
     }

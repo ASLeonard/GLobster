@@ -3,28 +3,39 @@ pub mod index;
 pub mod parser;
 pub mod pl;
 pub mod ploidy;
+pub mod pvcf;
 pub mod schema;
 pub mod store;
 pub mod unifier;
 pub mod writer;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rayon::prelude::*;
 
 use crate::genotyper::{
-    DefaultDeepVariantAggregator, FilterConfig, genotype_window_with_config,
+    DefaultDeepVariantAggregator, FilterConfig, MergedSiteRecord, genotype_window_with_config,
 };
+use crate::index::MacroRegion;
 use crate::index::{
-    TargetRegions, load_cohort_metadata, plan_macro_regions_with_targets, read_sample_macro_region,
+    ContigInfo, SampleDataset, TargetInterval, TargetRegions, load_cohort_metadata,
+    overlaps_sorted_intervals, plan_macro_regions_with_targets, read_sample_intervals,
+    read_sample_macro_region, read_sample_sub_region,
 };
-use crate::ploidy::PloidyConfig;
+use crate::ploidy::{ContigPloidyContext, PloidyConfig};
+use crate::pvcf::{
+    BasePvcfDataset, classify_window_dirty_intervals, read_pvcf_macro_region,
+    synthesize_existing_sample_window_buffer, update_clean_sites_with_new_samples,
+};
+use crate::schema::PackedWindowBuffer;
 use crate::store::RegionStore;
 use crate::writer::{
     CohortVcfWriter, EncodedWindowChunk, OutputIndexFormat,
-    encode_indexed_window_records_for_format,
+    encode_indexed_window_records_for_format, genotype_and_encode_window_for_format,
 };
 
 /// Maximum coordinate supported by the Tabix (`.tbi`) linear/binning index ($2^{29}$ bp).
@@ -37,6 +48,9 @@ pub struct MergeConfig {
     pub input_gvcfs: Vec<PathBuf>,
     /// Output population VCF path (`.vcf.gz` / `.bgz` for BGZF-compressed, or `.vcf` for plain text).
     pub output_vcf: PathBuf,
+    /// Optional path to an existing indexed population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`)
+    /// for incremental `N+M` cohort updates.
+    pub base_pvcf: Option<PathBuf>,
     /// On-the-fly index format to write alongside `.vcf.gz` output (default: `Tbi`).
     pub index_format: OutputIndexFormat,
     /// Optional target genomic regions (`-r` / `-R`) to restrict merging.
@@ -58,6 +72,7 @@ impl Default for MergeConfig {
         Self {
             input_gvcfs: Vec::new(),
             output_vcf: PathBuf::from("merged.vcf.gz"),
+            base_pvcf: None,
             index_format: OutputIndexFormat::Tbi,
             target_regions: None,
             ploidy_config: PloidyConfig::new(),
@@ -70,17 +85,217 @@ impl Default for MergeConfig {
 }
 
 /// Summary statistics returned upon completing a cohort merge.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MergeStats {
     pub num_samples: usize,
     pub num_contigs: usize,
     pub num_macro_regions: usize,
     pub total_variant_sites: usize,
     pub output_index_path: Option<PathBuf>,
+    pub metadata_load_secs: f64,
+    pub ingest_parse_secs: f64,
+    pub genotype_encode_secs: f64,
+    pub write_index_secs: f64,
+}
+
+const SUB_REGION_WINDOWS: u32 = 32;
+const EST_BYTES_PER_SAMPLE_WINDOW: usize = 32 * 1024;
+
+struct WindowSlot {
+    batch_contig_idx: usize,
+    contig_id: u16,
+    contig_name: String,
+    win_id: u32,
+    win_start: u32,
+    win_end: u32,
+    win_targets: Option<Vec<TargetInterval>>,
+    overlaps_targets: bool,
+}
+
+struct IngestTask<'a> {
+    sample: &'a SampleDataset,
+    sample_idx: usize,
+    contig_id: u16,
+    contig_name: &'a str,
+    window_size: u32,
+    sub_start: u32,
+    sub_end: u32,
+    target_intervals: Option<&'a [TargetInterval]>,
+    region_slot_base: usize,
+    region_start_win: u32,
+}
+
+fn split_regions_for_batch_budget(
+    macro_regions: &[MacroRegion],
+    max_batch_windows: usize,
+) -> Vec<MacroRegion> {
+    let step_windows = max_batch_windows.max(1) as u32;
+    let mut out = Vec::with_capacity(macro_regions.len());
+    for region in macro_regions {
+        let (start_win, end_win) = region.window_id_range();
+        let num_win = end_win - start_win + 1;
+        if num_win <= step_windows {
+            out.push(region.clone());
+            continue;
+        }
+        let mut cur_win = start_win;
+        while cur_win <= end_win {
+            let chunk_end_win = cur_win.saturating_add(step_windows - 1).min(end_win);
+            let (sub_start, _) = region.window_bounds(cur_win);
+            let (_, sub_end) = region.window_bounds(chunk_end_win);
+            let sub_targets = region.target_intervals.as_ref().map(|ivs| {
+                ivs.iter()
+                    .filter(|iv| iv.overlaps(sub_start, sub_end))
+                    .map(|iv| TargetInterval {
+                        start: iv.start.max(sub_start),
+                        end: iv.end.min(sub_end),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if sub_targets.as_ref().is_none_or(|ivs| !ivs.is_empty()) {
+                out.push(MacroRegion {
+                    contig_id: region.contig_id,
+                    contig_name: region.contig_name.clone(),
+                    start: sub_start,
+                    end: sub_end,
+                    window_size: region.window_size,
+                    target_intervals: sub_targets,
+                });
+            }
+            if chunk_end_win == end_win {
+                break;
+            }
+            cur_win = chunk_end_win + 1;
+        }
+    }
+    out
+}
+
+fn build_macro_batches<'a>(
+    macro_regions: &'a [MacroRegion],
+    max_batch_windows: usize,
+) -> Vec<&'a [MacroRegion]> {
+    let mut batches = Vec::new();
+    let mut start_idx = 0usize;
+    let mut cur_windows = 0usize;
+
+    for (i, region) in macro_regions.iter().enumerate() {
+        let (sw, ew) = region.window_id_range();
+        let r_windows = (ew - sw + 1) as usize;
+        if cur_windows > 0 && cur_windows + r_windows > max_batch_windows {
+            batches.push(&macro_regions[start_idx..i]);
+            start_idx = i;
+            cur_windows = 0;
+        }
+        cur_windows += r_windows;
+    }
+    if start_idx < macro_regions.len() {
+        batches.push(&macro_regions[start_idx..]);
+    }
+    batches
+}
+
+fn build_batch_slots_and_tasks<'a>(
+    batch_regions: &'a [MacroRegion],
+    samples: &'a [SampleDataset],
+    sample_names: &[String],
+    ploidy_config: &PloidyConfig,
+    split_large_regions: bool,
+) -> (
+    Vec<WindowSlot>,
+    Vec<ContigPloidyContext>,
+    Vec<IngestTask<'a>>,
+) {
+    let mut slots = Vec::new();
+    let mut ploidy_contexts = Vec::new();
+    let mut tasks = Vec::new();
+    let mut last_contig_id: Option<u16> = None;
+
+    for region in batch_regions {
+        let batch_contig_idx = if last_contig_id == Some(region.contig_id) {
+            ploidy_contexts.len() - 1
+        } else {
+            last_contig_id = Some(region.contig_id);
+            ploidy_contexts.push(ContigPloidyContext::new(
+                &region.contig_name,
+                sample_names,
+                ploidy_config,
+            ));
+            ploidy_contexts.len() - 1
+        };
+
+        let (start_win, end_win) = region.window_id_range();
+        let region_slot_base = slots.len();
+
+        for win_id in start_win..=end_win {
+            let (win_start, win_end) = region.window_bounds(win_id);
+            let overlaps_targets = region.window_overlaps_targets(win_id);
+            let win_targets = if overlaps_targets {
+                region.window_target_intervals(win_id)
+            } else {
+                None
+            };
+            slots.push(WindowSlot {
+                batch_contig_idx,
+                contig_id: region.contig_id,
+                contig_name: region.contig_name.clone(),
+                win_id,
+                win_start,
+                win_end,
+                win_targets,
+                overlaps_targets,
+            });
+        }
+
+        let num_win = end_win - start_win + 1;
+        let step = if split_large_regions && num_win > SUB_REGION_WINDOWS {
+            SUB_REGION_WINDOWS
+        } else {
+            num_win
+        };
+
+        let mut chunk_start_win = start_win;
+        while chunk_start_win <= end_win {
+            let chunk_end_win = chunk_start_win.saturating_add(step - 1).min(end_win);
+            let (sub_start, _) = region.window_bounds(chunk_start_win);
+            let (_, sub_end) = region.window_bounds(chunk_end_win);
+
+            let chunk_overlaps = region
+                .target_intervals
+                .as_ref()
+                .is_none_or(|ivs| ivs.iter().any(|iv| iv.overlaps(sub_start, sub_end)));
+            if chunk_overlaps {
+                for (sample_idx, sample) in samples.iter().enumerate() {
+                    tasks.push(IngestTask {
+                        sample,
+                        sample_idx,
+                        contig_id: region.contig_id,
+                        contig_name: &region.contig_name,
+                        window_size: region.window_size,
+                        sub_start,
+                        sub_end,
+                        target_intervals: region.target_intervals.as_deref(),
+                        region_slot_base,
+                        region_start_win: start_win,
+                    });
+                }
+            }
+            if chunk_end_win == end_win {
+                break;
+            }
+            chunk_start_win = chunk_end_win + 1;
+        }
+    }
+
+    (slots, ploidy_contexts, tasks)
 }
 
 /// Executes the end-to-end `GLobster` parallel Macro-Region gVCF merge pipeline.
 pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
+    if let Some(pvcf_path) = &config.base_pvcf {
+        return run_pvcf_update_pipeline(config, pvcf_path);
+    }
+    let t_meta = Instant::now();
     let cohort = load_cohort_metadata(&config.input_gvcfs)?;
     let active_contigs = cohort.active_contigs();
     let macro_regions = plan_macro_regions_with_targets(
@@ -89,6 +304,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         config.window_size,
         config.target_regions.as_ref(),
     );
+    let metadata_load_secs = t_meta.elapsed().as_secs_f64();
 
     let sample_names: Vec<String> = cohort
         .samples
@@ -118,66 +334,580 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let aggregator = DefaultDeepVariantAggregator;
 
     let mut total_variant_sites = 0usize;
+    let mut ingest_parse_secs = 0.0f64;
+    let mut genotype_encode_secs = 0.0f64;
+    let mut write_index_secs = 0.0f64;
+
     let memtable_bytes = config.max_memtable_mb.max(16) * 1024 * 1024;
+    let raw_max_windows = (config.macro_region_size / config.window_size.max(1)).max(1) as usize;
+    let num_samples = cohort.samples.len();
+    let max_batch_windows = if config.max_memtable_mb > 0 {
+        let per_win_bytes = num_samples
+            .max(1)
+            .saturating_mul(EST_BYTES_PER_SAMPLE_WINDOW);
+        (memtable_bytes / per_win_bytes).clamp(1, raw_max_windows)
+    } else {
+        raw_max_windows
+    };
+    let exec_regions = split_regions_for_batch_budget(&macro_regions, max_batch_windows);
+    let batches = build_macro_batches(&exec_regions, max_batch_windows);
+    let num_threads = rayon::current_num_threads().max(1);
+    let split_large_regions = num_samples < num_threads * 4;
+    let mut fallback_store: Option<RegionStore> = None;
 
-    for region in &macro_regions {
-        let (start_win, end_win) = region.window_id_range();
-        let num_windows = (end_win - start_win + 1) as usize;
-        let window_has_variants: Vec<AtomicBool> =
-            (0..num_windows).map(|_| AtomicBool::new(false)).collect();
+    for batch_regions in batches {
+        let (slots, ploidy_contexts, tasks) = build_batch_slots_and_tasks(
+            batch_regions,
+            &cohort.samples,
+            &sample_names,
+            &config.ploidy_config,
+            split_large_regions,
+        );
+        let num_slots = slots.len();
+        if num_slots == 0 {
+            continue;
+        }
 
-        let store = RegionStore::new_ephemeral(memtable_bytes)?;
+        let estimated_batch_bytes = num_samples
+            .saturating_mul(num_slots)
+            .saturating_mul(EST_BYTES_PER_SAMPLE_WINDOW);
+        let use_in_memory = config.max_memtable_mb > 0 && estimated_batch_bytes <= memtable_bytes;
 
-        // Phase 1: Parallel sample ingest across the Macro-Region via in-memory Tabix/CSI index seeks
-        cohort
-            .samples
-            .par_iter()
-            .try_for_each(|sample| -> Result<()> {
-                let sparse_windows = read_sample_macro_region(sample, region)?;
+        let encoded_windows: Vec<(usize, EncodedWindowChunk)> = if use_in_memory {
+            // Phase 1: Parallel sub-region ingest directly into in-memory Micro-Window slots
+            let t_ingest = Instant::now();
+            let task_outputs: Vec<(usize, usize, u32, Vec<(u32, PackedWindowBuffer)>)> = tasks
+                .into_par_iter()
+                .map(|task| -> Result<_> {
+                    let sparse = read_sample_sub_region(
+                        task.sample,
+                        task.contig_name,
+                        task.sub_start,
+                        task.sub_end,
+                        task.window_size,
+                        task.target_intervals,
+                    )?;
+                    for (_, buf) in &sparse {
+                        config.ploidy_config.validate_sample_window(
+                            task.contig_name,
+                            &task.sample.sample_name,
+                            buf,
+                        )?;
+                    }
+                    Ok((
+                        task.sample_idx,
+                        task.region_slot_base,
+                        task.region_start_win,
+                        sparse,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            let mut slot_has_variants = vec![false; num_slots];
+            let mut table: Vec<Vec<PackedWindowBuffer>> = (0..num_slots)
+                .map(|_| vec![PackedWindowBuffer::new(); num_samples])
+                .collect();
+
+            for (sample_idx, region_slot_base, region_start_win, sparse) in task_outputs {
+                for (win_id, buf) in sparse {
+                    let slot_idx = region_slot_base + (win_id - region_start_win) as usize;
+                    if !buf.variants.is_empty() {
+                        slot_has_variants[slot_idx] = true;
+                    }
+                    table[slot_idx][sample_idx] = buf;
+                }
+            }
+            ingest_parse_secs += t_ingest.elapsed().as_secs_f64();
+
+            // Phase 2: Parallel Micro-Window unification, streaming genotyping, VCF/BCF2 & BGZF encoding
+            let t_geno = Instant::now();
+            let encoded = table
+                .into_par_iter()
+                .enumerate()
+                .map(
+                    |(slot_idx, sample_buffers)| -> Result<(usize, EncodedWindowChunk)> {
+                        let slot = &slots[slot_idx];
+                        if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
+                            return Ok((0, EncodedWindowChunk::default()));
+                        }
+                        genotype_and_encode_window_for_format(
+                            slot.contig_id,
+                            &slot.contig_name,
+                            &sample_buffers,
+                            slot.win_start,
+                            slot.win_end,
+                            slot.win_targets.as_deref(),
+                            Some(&ploidy_contexts[slot.batch_contig_idx]),
+                            &config.filter_config,
+                            &aggregator,
+                            output_format,
+                        )
+                    },
+                )
+                .collect::<Result<Vec<_>>>()?;
+            genotype_encode_secs += t_geno.elapsed().as_secs_f64();
+            encoded
+        } else {
+            // Bounded-RAM SurrealKV fallback for massive cohorts exceeding `max_memtable_mb`
+            let t_ingest = Instant::now();
+            if fallback_store.is_none() {
+                fallback_store = Some(RegionStore::new_ephemeral(memtable_bytes)?);
+            }
+            let store = fallback_store.as_ref().unwrap();
+            let slot_has_variants: Vec<AtomicBool> =
+                (0..num_slots).map(|_| AtomicBool::new(false)).collect();
+
+            tasks.into_par_iter().try_for_each(|task| -> Result<()> {
+                let sparse_windows = read_sample_sub_region(
+                    task.sample,
+                    task.contig_name,
+                    task.sub_start,
+                    task.sub_end,
+                    task.window_size,
+                    task.target_intervals,
+                )?;
                 for (win_id, buf) in &sparse_windows {
                     config.ploidy_config.validate_sample_window(
-                        &region.contig_name,
-                        &sample.sample_name,
+                        task.contig_name,
+                        &task.sample.sample_name,
                         buf,
                     )?;
-                    if !buf.variants.is_empty() && *win_id >= start_win && *win_id <= end_win {
-                        window_has_variants[(*win_id - start_win) as usize]
-                            .store(true, Ordering::Relaxed);
+                    if !buf.variants.is_empty() && *win_id >= task.region_start_win {
+                        let slot_idx =
+                            task.region_slot_base + (*win_id - task.region_start_win) as usize;
+                        if slot_idx < num_slots {
+                            slot_has_variants[slot_idx].store(true, Ordering::Relaxed);
+                        }
                     }
                 }
                 store.put_sparse_sample_windows(
-                    region.contig_id,
-                    sample.sample_id,
+                    task.contig_id,
+                    task.sample.sample_id,
                     &sparse_windows,
                 )?;
                 Ok(())
             })?;
+            ingest_parse_secs += t_ingest.elapsed().as_secs_f64();
 
-        // Phase 2: Parallel 100 kb Micro-Window prefix scan, allele unification, PL projection & BGZF compression
-        let window_ids: Vec<u32> = (start_win..=end_win).collect();
-        let encoded_windows: Vec<(usize, EncodedWindowChunk)> = window_ids
+            let t_geno = Instant::now();
+            let encoded = (0..num_slots)
+                .into_par_iter()
+                .map(|slot_idx| -> Result<(usize, EncodedWindowChunk)> {
+                    let slot = &slots[slot_idx];
+                    if !slot_has_variants[slot_idx].load(Ordering::Relaxed)
+                        || !slot.overlaps_targets
+                    {
+                        return Ok((0, EncodedWindowChunk::default()));
+                    }
+                    let sample_buffers =
+                        store.load_window(slot.contig_id, slot.win_id, num_samples)?;
+                    genotype_and_encode_window_for_format(
+                        slot.contig_id,
+                        &slot.contig_name,
+                        &sample_buffers,
+                        slot.win_start,
+                        slot.win_end,
+                        slot.win_targets.as_deref(),
+                        Some(&ploidy_contexts[slot.batch_contig_idx]),
+                        &config.filter_config,
+                        &aggregator,
+                        output_format,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            for region in batch_regions {
+                let (r_start, r_end) = region.window_id_range();
+                store.clear_window_range(region.contig_id, r_start, r_end)?;
+            }
+            genotype_encode_secs += t_geno.elapsed().as_secs_f64();
+            encoded
+        };
+
+        // Phase 3: Ordered BGZF block concatenation & on-the-fly index update
+        let t_write = Instant::now();
+        for (slot_idx, (site_count, chunk)) in encoded_windows.into_iter().enumerate() {
+            total_variant_sites += site_count;
+            vcf_writer.write_encoded_window(&slots[slot_idx].contig_name, &chunk)?;
+        }
+        write_index_secs += t_write.elapsed().as_secs_f64();
+    }
+
+    let t_finish = Instant::now();
+    let output_index_path = vcf_writer.finish_with_index()?;
+    write_index_secs += t_finish.elapsed().as_secs_f64();
+
+    Ok(MergeStats {
+        num_samples: cohort.samples.len(),
+        num_contigs: cohort.contigs.len(),
+        num_macro_regions: macro_regions.len(),
+        total_variant_sites,
+        output_index_path,
+        metadata_load_secs,
+        ingest_parse_secs,
+        genotype_encode_secs,
+        write_index_secs,
+    })
+}
+
+fn merge_sorted_site_records(
+    clean: Vec<MergedSiteRecord>,
+    dirty: Vec<MergedSiteRecord>,
+) -> Vec<MergedSiteRecord> {
+    if dirty.is_empty() {
+        return clean;
+    }
+    if clean.is_empty() {
+        return dirty;
+    }
+    let mut out = Vec::with_capacity(clean.len() + dirty.len());
+    let mut c_iter = clean.into_iter().peekable();
+    let mut d_iter = dirty.into_iter().peekable();
+    loop {
+        match (c_iter.peek(), d_iter.peek()) {
+            (Some(c), Some(d)) => {
+                if c.site.pos <= d.site.pos {
+                    out.push(c_iter.next().unwrap());
+                } else {
+                    out.push(d_iter.next().unwrap());
+                }
+            }
+            (Some(_), None) => {
+                out.extend(c_iter);
+                break;
+            }
+            (None, Some(_)) => {
+                out.extend(d_iter);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+fn unify_contigs_for_update(
+    pvcf_contigs: &[ContigInfo],
+    gvcf_contigs: &[ContigInfo],
+) -> Vec<ContigInfo> {
+    let mut order: Vec<String> = Vec::with_capacity(pvcf_contigs.len() + gvcf_contigs.len());
+    let mut lengths: HashMap<String, Option<u32>> = HashMap::new();
+
+    for c in pvcf_contigs.iter().chain(gvcf_contigs.iter()) {
+        if !lengths.contains_key(&c.name) {
+            order.push(c.name.clone());
+            lengths.insert(c.name.clone(), c.length);
+        } else if let Some(len) = c.length {
+            let entry = lengths.get_mut(&c.name).unwrap();
+            *entry = Some(entry.map_or(len, |prev| prev.max(len)));
+        }
+    }
+
+    order
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let length = lengths.get(&name).copied().flatten();
+            ContigInfo {
+                id: i as u16,
+                name,
+                length,
+            }
+        })
+        .collect()
+}
+
+/// Executes an incremental `N+M` cohort merge against an existing indexed population VCF/BCF
+/// (`pvcf_path`). Auto-detects Strategy 1 (sparse gVCF lookup on dirty intervals when existing
+/// sample gVCFs are provided) vs. Strategy 3 (fast pVCF-only update when omitted).
+fn run_pvcf_update_pipeline(
+    config: &MergeConfig,
+    pvcf_path: &std::path::Path,
+) -> Result<MergeStats> {
+    if let (Ok(in_canon), Ok(out_canon)) = (
+        std::fs::canonicalize(pvcf_path),
+        std::fs::canonicalize(&config.output_vcf),
+    ) && in_canon == out_canon
+    {
+        bail!(
+            "--pvcf input and --output path refer to the same file ({}); write updated output to a new path",
+            config.output_vcf.display()
+        );
+    }
+
+    let t_meta = Instant::now();
+    let pvcf = BasePvcfDataset::load(pvcf_path)?;
+    let cohort = load_cohort_metadata(&config.input_gvcfs)?;
+
+    let existing_idx_by_name: HashMap<&str, usize> = pvcf
+        .sample_names
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (name.as_str(), idx))
+        .collect();
+
+    let num_existing = pvcf.sample_names.len();
+    let mut existing_gvcfs: Vec<Option<SampleDataset>> = vec![None; num_existing];
+    let mut new_samples: Vec<SampleDataset> = Vec::new();
+
+    for mut sample in cohort.samples {
+        if let Some(&pvcf_idx) = existing_idx_by_name.get(sample.sample_name.as_str()) {
+            sample.sample_id = pvcf_idx as u32;
+            existing_gvcfs[pvcf_idx] = Some(sample);
+        } else {
+            sample.sample_id = (num_existing + new_samples.len()) as u32;
+            new_samples.push(sample);
+        }
+    }
+
+    let contigs = unify_contigs_for_update(&pvcf.contigs, &cohort.contigs);
+    let active_contigs: Vec<ContigInfo> = contigs
+        .iter()
+        .filter(|c| {
+            pvcf.index.has_contig_data(&c.name)
+                || existing_gvcfs
+                    .iter()
+                    .flatten()
+                    .any(|s| s.index.has_contig_data(&c.name))
+                || new_samples.iter().any(|s| s.index.has_contig_data(&c.name))
+        })
+        .cloned()
+        .collect();
+
+    let macro_regions = plan_macro_regions_with_targets(
+        &active_contigs,
+        config.macro_region_size,
+        config.window_size,
+        config.target_regions.as_ref(),
+    );
+    let metadata_load_secs = t_meta.elapsed().as_secs_f64();
+
+    let existing_sample_names = pvcf.sample_names.clone();
+    let new_sample_names: Vec<String> = new_samples.iter().map(|s| s.sample_name.clone()).collect();
+    let mut all_sample_names = Vec::with_capacity(num_existing + new_sample_names.len());
+    all_sample_names.extend(existing_sample_names.iter().cloned());
+    all_sample_names.extend(new_sample_names.iter().cloned());
+
+    let effective_index_format = if config.index_format == OutputIndexFormat::Tbi
+        && contigs
+            .iter()
+            .any(|c| c.length.unwrap_or(0) > TABIX_MAX_CONTIG_LEN)
+    {
+        OutputIndexFormat::Csi
+    } else {
+        config.index_format
+    };
+
+    let mut vcf_writer = CohortVcfWriter::create_with_index(
+        &config.output_vcf,
+        &contigs,
+        &all_sample_names,
+        effective_index_format,
+    )?;
+    let output_format = vcf_writer.output_format();
+    let aggregator = DefaultDeepVariantAggregator;
+
+    let mut total_variant_sites = 0usize;
+    let mut ingest_parse_secs = 0.0f64;
+    let mut genotype_encode_secs = 0.0f64;
+    let mut write_index_secs = 0.0f64;
+    let memtable_bytes = config.max_memtable_mb.max(16) * 1024 * 1024;
+    let has_any_existing_gvcf = existing_gvcfs.iter().any(|g| g.is_some());
+    let mut cached_contig_ploidy: Option<(u16, ContigPloidyContext, ContigPloidyContext)> = None;
+
+    for region in &macro_regions {
+        if cached_contig_ploidy
+            .as_ref()
+            .is_some_and(|(cid, _, _)| *cid != region.contig_id)
+        {
+            cached_contig_ploidy = None;
+        }
+        let (existing_contig_ploidy, new_contig_ploidy): (
+            &ContigPloidyContext,
+            &ContigPloidyContext,
+        ) = {
+            let (_, existing_ctx, new_ctx) = cached_contig_ploidy.get_or_insert_with(|| {
+                (
+                    region.contig_id,
+                    config
+                        .ploidy_config
+                        .for_contig(&region.contig_name, &existing_sample_names),
+                    config
+                        .ploidy_config
+                        .for_contig(&region.contig_name, &new_sample_names),
+                )
+            });
+            (&*existing_ctx, &*new_ctx)
+        };
+        let (start_win, end_win) = region.window_id_range();
+        let num_windows = (end_win - start_win + 1) as usize;
+
+        // Phase 1: Read existing --pVCF Macro-Region and ingest the M new samples in parallel
+        let t_ingest = Instant::now();
+        let (pvcf_res, new_samples_res) = rayon::join(
+            || read_pvcf_macro_region(&pvcf, region),
+            || {
+                new_samples
+                    .par_iter()
+                    .map(|sample| -> Result<Vec<(u32, PackedWindowBuffer)>> {
+                        let sparse_wins = read_sample_macro_region(sample, region)?;
+                        for (_, buf) in &sparse_wins {
+                            config.ploidy_config.validate_sample_window(
+                                &region.contig_name,
+                                &sample.sample_name,
+                                buf,
+                            )?;
+                        }
+                        Ok(sparse_wins)
+                    })
+                    .collect::<Result<Vec<Vec<(u32, PackedWindowBuffer)>>>>()
+            },
+        );
+        let pvcf_data = pvcf_res?;
+        let new_samples_sparse = new_samples_res?;
+
+        let num_new = new_samples.len();
+        let mut new_window_buffers: Vec<Vec<PackedWindowBuffer>> = (0..num_windows)
+            .map(|_| vec![PackedWindowBuffer::new(); num_new])
+            .collect();
+        for (m_idx, sparse_wins) in new_samples_sparse.into_iter().enumerate() {
+            for (win_id, buf) in sparse_wins {
+                if win_id >= start_win && win_id <= end_win {
+                    new_window_buffers[(win_id - start_win) as usize][m_idx] = buf;
+                }
+            }
+        }
+        ingest_parse_secs += t_ingest.elapsed().as_secs_f64();
+
+        // Phase 2: Classify Clean vs. Dirty intervals per Micro-Window in parallel
+        let t_classify = Instant::now();
+        let dirty_by_window: Vec<(Vec<TargetInterval>, Vec<TargetInterval>)> = (0..num_windows)
             .into_par_iter()
-            .map(|win_id| -> Result<(usize, EncodedWindowChunk)> {
-                let offset = (win_id - start_win) as usize;
-                if !window_has_variants[offset].load(Ordering::Relaxed)
-                    || !region.window_overlaps_targets(win_id)
-                {
+            .map(|w_idx| {
+                let win_id = start_win + (w_idx as u32);
+                if !region.window_overlaps_targets(win_id) {
+                    return (Vec::new(), Vec::new());
+                }
+                let (win_start, win_end) = region.window_bounds(win_id);
+                let win_targets = region.window_target_intervals(win_id);
+                classify_window_dirty_intervals(
+                    &pvcf_data.window_records[w_idx],
+                    &pvcf_data.spanning_records[w_idx],
+                    &new_window_buffers[w_idx],
+                    win_start,
+                    win_end,
+                    win_targets.as_deref(),
+                    Some(new_contig_ploidy),
+                )
+            })
+            .collect();
+
+        let mut per_window_dirty: Vec<Vec<TargetInterval>> = Vec::with_capacity(num_windows);
+        let mut macro_dirty_intervals: Vec<TargetInterval> = Vec::new();
+        for (w_dirty, m_dirty) in dirty_by_window {
+            per_window_dirty.push(w_dirty);
+            macro_dirty_intervals.extend(m_dirty);
+        }
+        TargetRegions::coalesce_in_place(&mut macro_dirty_intervals);
+        genotype_encode_secs += t_classify.elapsed().as_secs_f64();
+
+        // Phase 3: Sparse on-demand lookup on existing gVCFs (only if dirty intervals exist)
+        let t_sparse = Instant::now();
+        let store_opt = if !macro_dirty_intervals.is_empty() && has_any_existing_gvcf {
+            let store = RegionStore::new_ephemeral(memtable_bytes)?;
+            existing_gvcfs
+                .par_iter()
+                .flatten()
+                .try_for_each(|sample| -> Result<()> {
+                    let sparse_wins =
+                        read_sample_intervals(sample, region, &macro_dirty_intervals)?;
+                    for (_, buf) in &sparse_wins {
+                        config.ploidy_config.validate_sample_window(
+                            &region.contig_name,
+                            &sample.sample_name,
+                            buf,
+                        )?;
+                    }
+                    store.put_sparse_sample_windows(
+                        region.contig_id,
+                        sample.sample_id,
+                        &sparse_wins,
+                    )?;
+                    Ok(())
+                })?;
+            Some(store)
+        } else {
+            None
+        };
+        ingest_parse_secs += t_sparse.elapsed().as_secs_f64();
+
+        // Phase 4: Parallel Micro-Window clean update + dirty re-genotyping + BGZF compression
+        let t_geno = Instant::now();
+        let encoded_windows: Vec<(usize, EncodedWindowChunk)> = (0..num_windows)
+            .into_par_iter()
+            .map(|w_idx| -> Result<(usize, EncodedWindowChunk)> {
+                let win_id = start_win + (w_idx as u32);
+                if !region.window_overlaps_targets(win_id) {
+                    return Ok((0, EncodedWindowChunk::default()));
+                }
+                let win_dirty = &per_window_dirty[w_idx];
+                if pvcf_data.window_records[w_idx].is_empty() && win_dirty.is_empty() {
                     return Ok((0, EncodedWindowChunk::default()));
                 }
 
                 let (win_start, win_end) = region.window_bounds(win_id);
                 let win_targets = region.window_target_intervals(win_id);
-                let sample_buffers =
-                    store.load_window(region.contig_id, win_id, cohort.samples.len())?;
-                let merged_records = genotype_window_with_config(
-                    &sample_buffers,
-                    win_start,
+
+                let clean_records = update_clean_sites_with_new_samples(
+                    &pvcf_data.window_records[w_idx],
+                    win_dirty,
+                    &new_window_buffers[w_idx],
                     win_end,
                     win_targets.as_deref(),
-                    Some((&region.contig_name, &sample_names, &config.ploidy_config)),
+                    Some(existing_contig_ploidy),
+                    Some(new_contig_ploidy),
                     &config.filter_config,
                     &aggregator,
                 );
+
+                let dirty_records = if win_dirty.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut sample_buffers = match &store_opt {
+                        Some(store) => store.load_window(region.contig_id, win_id, num_existing)?,
+                        None => vec![PackedWindowBuffer::new(); num_existing],
+                    };
+                    for (s_idx, gvcf_opt) in existing_gvcfs.iter().enumerate() {
+                        if gvcf_opt.is_none() {
+                            sample_buffers[s_idx] = synthesize_existing_sample_window_buffer(
+                                &pvcf_data.window_records[w_idx],
+                                &pvcf_data.spanning_records[w_idx],
+                                s_idx,
+                                win_start,
+                                win_end,
+                            );
+                        }
+                    }
+                    sample_buffers.extend(new_window_buffers[w_idx].iter().cloned());
+
+                    let mut recs = genotype_window_with_config(
+                        &sample_buffers,
+                        win_start,
+                        win_end,
+                        Some(win_dirty),
+                        Some((&region.contig_name, &all_sample_names, &config.ploidy_config)),
+                        &config.filter_config,
+                        &aggregator,
+                    );
+                    if let Some(targets) = win_targets.as_deref() {
+                        recs.retain(|r| {
+                            overlaps_sorted_intervals(targets, r.site.pos, r.site.end_pos())
+                        });
+                    }
+                    recs
+                };
+
+                let merged_records = merge_sorted_site_records(clean_records, dirty_records);
                 if merged_records.is_empty() {
                     return Ok((0, EncodedWindowChunk::default()));
                 }
@@ -191,22 +921,31 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 Ok((site_count, encoded))
             })
             .collect::<Result<Vec<_>>>()?;
+        genotype_encode_secs += t_geno.elapsed().as_secs_f64();
 
-        // Phase 3: Ordered BGZF block concatenation, on-the-fly index update & teardown of `store`
+        // Phase 5: Ordered BGZF block concatenation & on-the-fly index update
+        let t_write = Instant::now();
         for (site_count, chunk) in encoded_windows {
             total_variant_sites += site_count;
             vcf_writer.write_encoded_window(&region.contig_name, &chunk)?;
         }
+        write_index_secs += t_write.elapsed().as_secs_f64();
     }
 
+    let t_finish = Instant::now();
     let output_index_path = vcf_writer.finish_with_index()?;
+    write_index_secs += t_finish.elapsed().as_secs_f64();
 
     Ok(MergeStats {
-        num_samples: cohort.samples.len(),
-        num_contigs: cohort.contigs.len(),
+        num_samples: all_sample_names.len(),
+        num_contigs: contigs.len(),
         num_macro_regions: macro_regions.len(),
         total_variant_sites,
         output_index_path,
+        metadata_load_secs,
+        ingest_parse_secs,
+        genotype_encode_secs,
+        write_index_secs,
     })
 }
 
@@ -277,6 +1016,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         let config = MergeConfig {
             input_gvcfs: vec![s1_path.clone(), s2_path.clone(), s3_path.clone()],
             output_vcf: out_path.clone(),
+            base_pvcf: None,
             index_format: OutputIndexFormat::Tbi,
             target_regions: None,
             ploidy_config: PloidyConfig::new(),
@@ -337,6 +1077,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         let filtered_config = MergeConfig {
             input_gvcfs: vec![s1_path.clone(), s2_path.clone(), s3_path.clone()],
             output_vcf: filtered_out_path.clone(),
+            base_pvcf: None,
             index_format: OutputIndexFormat::Tbi,
             target_regions: Some(target_regions.clone()),
             ploidy_config: PloidyConfig::new(),
@@ -361,6 +1102,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         let bcf_config = MergeConfig {
             input_gvcfs: vec![s1_path, s2_path, s3_path],
             output_vcf: bcf_out_path.clone(),
+            base_pvcf: None,
             index_format: OutputIndexFormat::Tbi,
             target_regions: None,
             ploidy_config: PloidyConfig::new(),
@@ -371,7 +1113,9 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         };
         let bcf_stats = run_merge_pipeline(&bcf_config)?;
         assert_eq!(bcf_stats.total_variant_sites, 2);
-        let bcf_idx = bcf_stats.output_index_path.expect("expected .bcf.csi index");
+        let bcf_idx = bcf_stats
+            .output_index_path
+            .expect("expected .bcf.csi index");
         assert!(bcf_idx.exists());
         assert!(bcf_idx.to_string_lossy().ends_with(".bcf.csi"));
 
@@ -389,8 +1133,10 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         {
             let mut vcf_writer = noodles::vcf::io::Writer::new(&mut vcf_reencoded);
             for bcf_rec in &bcf_records {
-                let rec_buf =
-                    noodles::vcf::variant::RecordBuf::try_from_variant_record(&bcf_header, bcf_rec)?;
+                let rec_buf = noodles::vcf::variant::RecordBuf::try_from_variant_record(
+                    &bcf_header,
+                    bcf_rec,
+                )?;
                 vcf_writer.write_variant_record(&bcf_header, &rec_buf)?;
             }
         }
@@ -486,6 +1232,7 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0:40:60:0,400
         let vcf_config = MergeConfig {
             input_gvcfs: vec![male_path.clone(), female_path.clone()],
             output_vcf: vcf_out_path.clone(),
+            base_pvcf: None,
             index_format: OutputIndexFormat::Tbi,
             target_regions: None,
             ploidy_config: ploidy_config.clone(),
@@ -534,6 +1281,7 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0:40:60:0,400
         let bcf_config = MergeConfig {
             input_gvcfs: vec![male_path, female_path],
             output_vcf: bcf_out_path.clone(),
+            base_pvcf: None,
             index_format: OutputIndexFormat::Csi,
             target_regions: None,
             ploidy_config,
@@ -557,17 +1305,28 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0:40:60:0,400
         {
             let mut vcf_writer = noodles::vcf::io::Writer::new(&mut vcf_reencoded);
             for bcf_rec in &bcf_records {
-                let rec_buf =
-                    noodles::vcf::variant::RecordBuf::try_from_variant_record(&bcf_header, bcf_rec)?;
+                let rec_buf = noodles::vcf::variant::RecordBuf::try_from_variant_record(
+                    &bcf_header,
+                    bcf_rec,
+                )?;
                 vcf_writer.write_variant_record(&bcf_header, &rec_buf)?;
             }
         }
         let bcf_as_vcf = String::from_utf8(vcf_reencoded)?;
         let bcf_lines: Vec<&str> = bcf_as_vcf.lines().collect();
         assert_eq!(bcf_lines.len(), 5);
-        assert!(bcf_lines[1].ends_with("\t1:60:25:.:0,25:1:800,0:PASS\t0/1:42:30:.:15,15:0.5:450,0,420:PASS"));
-        assert!(bcf_lines[2].ends_with("\t0:55:22:22:.:.:0,55:PASS\t1/1:60:30:.:0,30:1:700,90,0:PASS"));
-        assert!(bcf_lines[3].starts_with("chrY\t5000000\t.\tA\tG\t60\tPASS\tDP=20;NS=1;AN=1;AC=1;AF=1;AQ=600\t"));
+        assert!(
+            bcf_lines[1]
+                .ends_with("\t1:60:25:.:0,25:1:800,0:PASS\t0/1:42:30:.:15,15:0.5:450,0,420:PASS")
+        );
+        assert!(
+            bcf_lines[2].ends_with("\t0:55:22:22:.:.:0,55:PASS\t1/1:60:30:.:0,30:1:700,90,0:PASS")
+        );
+        assert!(
+            bcf_lines[3].starts_with(
+                "chrY\t5000000\t.\tA\tG\t60\tPASS\tDP=20;NS=1;AN=1;AC=1;AF=1;AQ=600\t"
+            )
+        );
         assert!(bcf_lines[4].ends_with("\t1:45:80:.:0,80:1:500,0:PASS\t0:40:60:60:.:.:0,400:PASS"));
 
         Ok(())
@@ -603,6 +1362,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
         let sex_cfg = MergeConfig {
             input_gvcfs: vec![male_dip_x_path.clone()],
             output_vcf: out_path.clone(),
+            base_pvcf: None,
             index_format: OutputIndexFormat::None,
             target_regions: None,
             ploidy_config: sex_ploidy,
@@ -622,6 +1382,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
         let hap_cfg = MergeConfig {
             input_gvcfs: vec![chrm_dip_path.clone()],
             output_vcf: out_path.clone(),
+            base_pvcf: None,
             index_format: OutputIndexFormat::None,
             target_regions: None,
             ploidy_config: hap_ploidy,
@@ -638,6 +1399,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
         let default_cfg = MergeConfig {
             input_gvcfs: vec![male_dip_x_path, chrm_dip_path],
             output_vcf: out_path,
+            base_pvcf: None,
             index_format: OutputIndexFormat::None,
             target_regions: None,
             ploidy_config: PloidyConfig::new(),
@@ -701,6 +1463,7 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
             let cfg = MergeConfig {
                 input_gvcfs: vec![s1_path.clone(), s2_path.clone()],
                 output_vcf: out_path.clone(),
+                base_pvcf: None,
                 index_format: OutputIndexFormat::Tbi,
                 target_regions: None,
                 ploidy_config: PloidyConfig::new(),
@@ -736,7 +1499,10 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
         }
         assert_eq!(parsed_bcf_records.len(), parsed_vcf_records.len());
         for (bcf_rec, vcf_rec) in parsed_bcf_records.iter().zip(parsed_vcf_records.iter()) {
-            assert_eq!(bcf_rec.reference_sequence_name(), vcf_rec.reference_sequence_name());
+            assert_eq!(
+                bcf_rec.reference_sequence_name(),
+                vcf_rec.reference_sequence_name()
+            );
             assert_eq!(bcf_rec.variant_start(), vcf_rec.variant_start());
             assert_eq!(bcf_rec.filters(), vcf_rec.filters());
             // Note: BCF v2.2 encodes a 1-element integer array with count=1 (`0x11`/`0x12`/`0x13`),
@@ -870,6 +1636,7 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
             let cfg = MergeConfig {
                 input_gvcfs: vec![s1_path.clone(), s2_path.clone()],
                 output_vcf: out_path.clone(),
+                base_pvcf: None,
                 index_format: OutputIndexFormat::Tbi,
                 target_regions: None,
                 ploidy_config: PloidyConfig::new(),
@@ -926,8 +1693,251 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
         let bcf_as_vcf = String::from_utf8(bcf_reencoded)?;
         let bcf_lines: Vec<&str> = bcf_as_vcf.lines().collect();
         assert_eq!(bcf_lines.len(), 4);
-        assert!(bcf_lines[1].starts_with("chr1\t502\t.\tG\tT,*\t50\tPASS\tDP=56;NS=2;AN=4;AC=1,1;AF=0.25,0.25;AQ=350,400\t"));
-        assert!(bcf_lines[3].starts_with("chr1\t1002\t.\tT\tC,*\t55\tPASS\tDP=52;NS=2;AN=4;AC=1,2;AF=0.25,0.5;AQ=360,800\t"));
+        assert!(bcf_lines[1].starts_with(
+            "chr1\t502\t.\tG\tT,*\t50\tPASS\tDP=56;NS=2;AN=4;AC=1,1;AF=0.25,0.25;AQ=350,400\t"
+        ));
+        assert!(bcf_lines[3].starts_with(
+            "chr1\t1002\t.\tT\tC,*\t55\tPASS\tDP=52;NS=2;AN=4;AC=1,2;AF=0.25,0.5;AQ=360,800\t"
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_pvcf_incremental_update_strategy1_exact_and_strategy3_fast() -> Result<()> {
+        let dir = tempdir()?;
+        let s1_path = dir.path().join("S1.g.vcf.gz");
+        let s2_path = dir.path().join("S2.g.vcf.gz");
+        let s3_path = dir.path().join("S3.g.vcf.gz");
+        let s4_clean_path = dir.path().join("S4_clean.g.vcf.gz");
+
+        // Window size = 1000 bp:
+        // - Window 0 (1..=1000):
+        //   * pos=500: S1 has 0/1 A->G; S2 has RefBlock; S3 has RefBlock -> CLEAN site
+        //   * pos=998..=1001: S1 has 0/1 3bp deletion ACGT->A spanning across window boundary!
+        // - Window 1 (1001..=2000):
+        //   * pos=1001: S2 has 0/1 C->T (overlapping S1's spanning deletion * -> ALT=T,*) -> CLEAN site for S3 RefBlock
+        //   * pos=1500: S1 has 0/1 G->A; S2 has RefBlock; S3 introduces novel allele G->C -> DIRTY allele-expansion site!
+        // - Window 2 (2001..=3000):
+        //   * pos=2500: S1 & S2 have RefBlocks; S3 introduces brand-new site T->G -> DIRTY new site!
+        let s1_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=4000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=499\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
+chr1\t500\t.\tA\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:500,0,480,550,520,990
+chr1\t501\t.\tN\t<*>\t0\t.\tEND=997\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
+chr1\t998\t.\tACGT\tA,<*>\t65.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:32:16,16,0:0.5,0:650,0,620,700,680,990
+chr1\t1002\t.\tN\t<*>\t0\t.\tEND=1499\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
+chr1\t1500\t.\tG\tA,C,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:28:14,14,0,0:0.5,0,0:550,0,520,580,560,990,610,600,980,990
+chr1\t1501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:52:29:0,55,550
+";
+
+        let s2_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=4000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=1000\tGT:DP:GQ:MIN_DP:PL\t0/0:26:42:22:0,42,420
+chr1\t1001\t.\tC\tT,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15,0:0.5,0:600,0,580,640,620,990
+chr1\t1002\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:46:24:0,46,460
+";
+
+        let s3_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=4000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS3
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=1499\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:27:0,50,500
+chr1\t1500\t.\tG\tC,<*>\t72.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:54:36:18,18,0:0.5,0:720,0,690,760,740,990
+chr1\t1501\t.\tN\t<*>\t0\t.\tEND=2499\tGT:DP:GQ:MIN_DP:PL\t0/0:31:48:25:0,48,480
+chr1\t2500\t.\tT\tG,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:800,120,0,840,140,990
+";
+
+        let s4_clean_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=4000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS4
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=499\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
+chr1\t500\t.\tA\tG,<*>\t48.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:44:28:14,14,0:0.5,0:480,0,450,520,500,990
+chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
+";
+
+        write_indexed_gvcf_from_str(&s1_path, s1_vcf)?;
+        write_indexed_gvcf_from_str(&s2_path, s2_vcf)?;
+        write_indexed_gvcf_from_str(&s3_path, s3_vcf)?;
+        write_indexed_gvcf_from_str(&s4_clean_path, s4_clean_vcf)?;
+
+        // 1. Build base 2-sample cohort in both .vcf.gz and .bcf formats
+        let base_vcf_path = dir.path().join("base_2.vcf.gz");
+        let base_bcf_path = dir.path().join("base_2.bcf");
+        for out_path in [&base_vcf_path, &base_bcf_path] {
+            let cfg = MergeConfig {
+                input_gvcfs: vec![s1_path.clone(), s2_path.clone()],
+                output_vcf: out_path.clone(),
+                base_pvcf: None,
+                index_format: OutputIndexFormat::Tbi,
+                target_regions: None,
+                ploidy_config: PloidyConfig::new(),
+                filter_config: FilterConfig::default(),
+                macro_region_size: 4_000,
+                window_size: 1_000,
+                max_memtable_mb: 32,
+            };
+            let stats = run_merge_pipeline(&cfg)?;
+            assert_eq!(stats.total_variant_sites, 4);
+        }
+
+        // 2. Full 3-sample merge from scratch (ground truth)
+        let full_vcf_path = dir.path().join("full_3.vcf.gz");
+        let full_bcf_path = dir.path().join("full_3.bcf");
+        for out_path in [&full_vcf_path, &full_bcf_path] {
+            let cfg = MergeConfig {
+                input_gvcfs: vec![s1_path.clone(), s2_path.clone(), s3_path.clone()],
+                output_vcf: out_path.clone(),
+                base_pvcf: None,
+                index_format: OutputIndexFormat::Tbi,
+                target_regions: None,
+                ploidy_config: PloidyConfig::new(),
+                filter_config: FilterConfig::default(),
+                macro_region_size: 4_000,
+                window_size: 1_000,
+                max_memtable_mb: 32,
+            };
+            let stats = run_merge_pipeline(&cfg)?;
+            assert_eq!(stats.total_variant_sites, 5);
+        }
+
+        // 3. Strategy 1: Incremental update from base_2 + [S1, S2, S3] (both VCF.GZ and BCF)
+        let inc_vcf_path = dir.path().join("inc_3.vcf.gz");
+        let inc_bcf_path = dir.path().join("inc_3.bcf");
+        for (base_path, inc_path) in [
+            (&base_vcf_path, &inc_vcf_path),
+            (&base_bcf_path, &inc_bcf_path),
+        ] {
+            let cfg = MergeConfig {
+                input_gvcfs: vec![s1_path.clone(), s2_path.clone(), s3_path.clone()],
+                output_vcf: inc_path.clone(),
+                base_pvcf: Some(base_path.clone()),
+                index_format: OutputIndexFormat::Tbi,
+                target_regions: None,
+                ploidy_config: PloidyConfig::new(),
+                filter_config: FilterConfig::default(),
+                macro_region_size: 4_000,
+                window_size: 1_000,
+                max_memtable_mb: 32,
+            };
+            let stats = run_merge_pipeline(&cfg)?;
+            assert_eq!(stats.num_samples, 3);
+            assert_eq!(stats.total_variant_sites, 5);
+        }
+
+        let read_vcf_text = |path: &std::path::Path| -> Result<String> {
+            let mut r = bgzf::io::Reader::new(File::open(path)?);
+            let mut txt = String::new();
+            r.read_to_string(&mut txt)?;
+            Ok(txt)
+        };
+        assert_eq!(
+            read_vcf_text(&inc_vcf_path)?,
+            read_vcf_text(&full_vcf_path)?
+        );
+
+        // Verify BCF Strategy 1 matches full 3-sample BCF record-for-record
+        let read_bcf_as_lines = |path: &std::path::Path| -> Result<Vec<String>> {
+            use noodles::vcf::variant::io::Write as _;
+            let mut reader = noodles::bcf::io::Reader::new(File::open(path)?);
+            let header = reader.read_header()?;
+            let mut out = Vec::new();
+            {
+                let mut writer = noodles::vcf::io::Writer::new(&mut out);
+                for res in reader.records() {
+                    let rec = res?;
+                    let rec_buf =
+                        noodles::vcf::variant::RecordBuf::try_from_variant_record(&header, &rec)?;
+                    writer.write_variant_record(&header, &rec_buf)?;
+                }
+            }
+            Ok(String::from_utf8(out)?
+                .lines()
+                .map(str::to_string)
+                .collect())
+        };
+        assert_eq!(
+            read_bcf_as_lines(&inc_bcf_path)?,
+            read_bcf_as_lines(&full_bcf_path)?
+        );
+
+        // 4. Clean-window only update: S4 only carries existing alleles/RefBlocks -> zero reads on S1/S2!
+        let clean_only_out = dir.path().join("clean_only_3.vcf.gz");
+        let clean_only_cfg = MergeConfig {
+            input_gvcfs: vec![s4_clean_path.clone()],
+            output_vcf: clean_only_out.clone(),
+            base_pvcf: Some(base_vcf_path.clone()),
+            index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
+            ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
+            macro_region_size: 4_000,
+            window_size: 1_000,
+            max_memtable_mb: 32,
+        };
+        let clean_only_stats = run_merge_pipeline(&clean_only_cfg)?;
+        assert_eq!(clean_only_stats.num_samples, 3);
+        assert_eq!(clean_only_stats.total_variant_sites, 4);
+
+        let full_clean_only = dir.path().join("full_clean_only_3.vcf.gz");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![s1_path, s2_path, s4_clean_path],
+            output_vcf: full_clean_only.clone(),
+            base_pvcf: None,
+            index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
+            ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
+            macro_region_size: 4_000,
+            window_size: 1_000,
+            max_memtable_mb: 32,
+        })?;
+        assert_eq!(
+            read_vcf_text(&clean_only_out)?,
+            read_vcf_text(&full_clean_only)?
+        );
+
+        // 5. Strategy 3 (Fast pVCF-Only Update Mode): pass ONLY S3.g.vcf.gz with --pVCF base_2.vcf.gz
+        let fast_out = dir.path().join("fast_3.vcf.gz");
+        let fast_stats = run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![s3_path],
+            output_vcf: fast_out.clone(),
+            base_pvcf: Some(base_vcf_path),
+            index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
+            ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
+            macro_region_size: 4_000,
+            window_size: 1_000,
+            max_memtable_mb: 32,
+        })?;
+        assert_eq!(fast_stats.num_samples, 3);
+        assert_eq!(fast_stats.total_variant_sites, 5);
+
+        let fast_text = read_vcf_text(&fast_out)?;
+        let fast_lines: Vec<&str> = fast_text.lines().filter(|l| !l.starts_with('#')).collect();
+        let full_text = read_vcf_text(&full_vcf_path)?;
+        let full_lines: Vec<&str> = full_text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(fast_lines.len(), 5);
+        // Clean sites (pos 500, 998, 1001) match full merge 100% identically!
+        assert_eq!(fast_lines[0], full_lines[0]);
+        assert_eq!(fast_lines[1], full_lines[1]);
+        assert_eq!(fast_lines[2], full_lines[2]);
+        // Allele-expanded site (pos 1500): S1 had uncalled candidate C in S1.g.vcf.gz (which was pruned to UNCALLED=C in base_2),
+        // and S2 was a RefBlock whose PLs expand identically to full merge!
+        assert!(fast_lines[3].starts_with("chr1\t1500\t.\tG\tA,C\t72.0\tPASS\tDP=92;NS=3;AN=6;AC=1,1;AF=0.1667,0.1667;AQ=550,720\t"));
+        assert!(fast_lines[3].contains("\t0/0:46:28:24:.:.:0,46,460,46,460,460:PASS\t"));
+        assert!(fast_lines[3].ends_with("\t0/2:54:36:.:18,0,18:0,0.5:720,760,990,0,740,690:PASS"));
+        // Brand-new site (pos 2500): S1 and S2 are missing (./.), S3 is 1/1 -> NS=1, AN=2, AC=2
+        assert_eq!(
+            fast_lines[4],
+            "chr1\t2500\t.\tT\tG\t80.0\tPASS\tDP=40;NS=1;AN=2;AC=2;AF=1;AQ=800\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t./.:.:.:.:.:.:0,0,0:.\t./.:.:.:.:.:.:0,0,0:.\t1/1:60:40:.:0,40:1:800,120,0:PASS"
+        );
 
         Ok(())
     }
