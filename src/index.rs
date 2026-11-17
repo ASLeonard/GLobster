@@ -827,12 +827,6 @@ pub fn load_cohort_metadata(vcf_paths: &[PathBuf]) -> Result<CohortMetadata> {
             let file = File::open(path)
                 .with_context(|| format!("failed to open gVCF {}", path.display()))?;
             let (sample_name, header_contigs) = inspect_gvcf_header_from_file(&file, path)?;
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let fd = file.as_raw_fd();
-                let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
-                let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_RANDOM);
-            }
             let cached_file = if cache_fds {
                 Some(Arc::new(file))
             } else {
@@ -1008,12 +1002,14 @@ struct PreadFileReader<'a> {
     buf: Vec<u8>,
     buf_pos: usize,
     buf_len: usize,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     first_read_offset: Option<u64>,
-    max_read_offset: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    evict_end_offset: u64,
 }
 
 impl<'a> PreadFileReader<'a> {
-    fn from_sample(sample: &'a SampleDataset) -> Result<Self> {
+    fn from_sample_with_bounds(sample: &'a SampleDataset, last_chunk_start: u64) -> Result<Self> {
         #[cfg(unix)]
         let source = match &sample.file {
             Some(f) => PreadSource::Borrowed(f.as_ref()),
@@ -1036,15 +1032,14 @@ impl<'a> PreadFileReader<'a> {
             buf_pos: 0,
             buf_len: 0,
             first_read_offset: None,
-            max_read_offset: 0,
+            evict_end_offset: last_chunk_start & !4095,
         })
     }
 
     #[inline]
-    fn record_read_span(&mut self, offset: u64, n: usize) {
+    fn record_read_offset(&mut self, offset: u64, n: usize) {
         if n > 0 {
             self.first_read_offset.get_or_insert(offset);
-            self.max_read_offset = self.max_read_offset.max(offset.saturating_add(n as u64));
         }
     }
 }
@@ -1052,16 +1047,18 @@ impl<'a> PreadFileReader<'a> {
 impl Drop for PreadFileReader<'_> {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        if let Some(start) = self.first_read_offset
-            && self.max_read_offset > start
-        {
-            unsafe {
-                let _ = libc::posix_fadvise(
-                    self.source.as_file().as_raw_fd(),
-                    0,
-                    0,
-                    libc::POSIX_FADV_DONTNEED,
-                );
+        if let Some(start) = self.first_read_offset {
+            let aligned_start = (start & !4095).saturating_sub(65_536);
+            let aligned_end = self.evict_end_offset;
+            if aligned_end > aligned_start {
+                unsafe {
+                    let _ = libc::posix_fadvise(
+                        self.source.as_file().as_raw_fd(),
+                        aligned_start as libc::off_t,
+                        (aligned_end - aligned_start) as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
             }
         }
     }
@@ -1086,7 +1083,7 @@ impl Read for PreadFileReader<'_> {
             if out.len() >= PREAD_BUF_CAP {
                 let read_off = self.pos;
                 let n = pread_once(self.source.as_file(), out, read_off)?;
-                self.record_read_span(read_off, n);
+                self.record_read_offset(read_off, n);
                 self.pos += n as u64;
                 return Ok(n);
             }
@@ -1095,7 +1092,7 @@ impl Read for PreadFileReader<'_> {
             }
             let read_off = self.pos;
             let n = pread_once(self.source.as_file(), &mut self.buf, read_off)?;
-            self.record_read_span(read_off, n);
+            self.record_read_offset(read_off, n);
             self.buf_pos = 0;
             self.buf_len = n;
             if n == 0 {
@@ -1114,7 +1111,7 @@ impl Read for PreadFileReader<'_> {
             let mut f = self.source.as_file();
             f.seek(SeekFrom::Start(read_off))?;
             let n = f.read(out)?;
-            self.record_read_span(read_off, n);
+            self.record_read_offset(read_off, n);
             self.pos += n as u64;
             Ok(n)
         }
@@ -1241,7 +1238,8 @@ pub fn read_sample_sub_region(
         return Ok(Vec::new());
     }
 
-    let pread_reader = PreadFileReader::from_sample(sample)?;
+    let last_chunk_start = chunks.last().map(|c| c.end().compressed()).unwrap_or(0);
+    let pread_reader = PreadFileReader::from_sample_with_bounds(sample, last_chunk_start)?;
     let mut reader = bgzf::io::Reader::new(pread_reader);
     let mut packer = RegionWindowPacker::new(sub_start, sub_end, window_size);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);

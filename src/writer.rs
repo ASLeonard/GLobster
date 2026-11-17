@@ -1251,8 +1251,10 @@ pub fn encode_indexed_window_records(
     encode_indexed_window_records_for_format(0, contig_name, records, format)
 }
 
+pub(crate) const SITE_PAR_CHUNK_SIZE: usize = 256;
+
 #[allow(clippy::too_many_arguments)]
-fn encode_site_slice_for_format<A: FormatAggregator>(
+pub(crate) fn encode_site_slice_for_format<A: FormatAggregator>(
     contig_id: u16,
     contig_name: &str,
     sample_windows: &[PackedWindowBuffer],
@@ -1396,8 +1398,6 @@ pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
     aggregator: &A,
     output_format: OutputFormat,
 ) -> Result<(usize, EncodedWindowChunk)> {
-    const SITE_PAR_CHUNK_SIZE: usize = 256;
-
     let unified_sites = unify_window_sites_with_options(
         sample_windows,
         window_start,
