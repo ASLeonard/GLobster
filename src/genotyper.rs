@@ -1073,20 +1073,17 @@ where
 }
 
 /// Resolves the effective ploidy of `s_idx` at `[site_pos, site_end]` given an optional
-/// `(contig_name, sample_names, ploidy_cfg)` context.
+/// pre-resolved [`ContigPloidyContext`].
 #[inline]
 pub(crate) fn resolve_effective_ploidy(
-    ploidy_context: Option<(&str, &[String], &PloidyConfig)>,
+    ploidy_context: Option<&ContigPloidyContext>,
     s_idx: usize,
     site_pos: u32,
     site_end: u32,
     record_is_haploid: bool,
 ) -> EffectivePloidy {
     match ploidy_context {
-        Some((contig_name, sample_names, ploidy_cfg)) => {
-            let s_name = sample_names.get(s_idx).map_or("", String::as_str);
-            ploidy_cfg.effective_ploidy(contig_name, site_pos, site_end, s_name, record_is_haploid)
-        }
+        Some(ctx) => ctx.effective_ploidy_for_sample(s_idx, site_pos, site_end, record_is_haploid),
         None => {
             if record_is_haploid {
                 EffectivePloidy::Haploid
@@ -1132,7 +1129,7 @@ pub(crate) fn genotype_sample_with_cursors<A: FormatAggregator>(
     var_overlap_cursor: usize,
     ref_cursor: usize,
     window_end: u32,
-    ploidy_context: Option<(&str, &[String], &PloidyConfig)>,
+    ploidy_context: Option<&ContigPloidyContext>,
     aggregator: &A,
 ) {
     let variants = &sample_buf.variants;

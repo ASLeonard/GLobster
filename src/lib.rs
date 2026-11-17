@@ -703,8 +703,28 @@ fn run_pvcf_update_pipeline(
     let mut write_index_secs = 0.0f64;
     let memtable_bytes = config.max_memtable_mb.max(16) * 1024 * 1024;
     let has_any_existing_gvcf = existing_gvcfs.iter().any(|g| g.is_some());
+    let mut cached_contig_ploidy: Option<(u16, ContigPloidyContext, ContigPloidyContext)> = None;
 
     for region in &macro_regions {
+        if cached_contig_ploidy
+            .as_ref()
+            .is_some_and(|(cid, _, _)| *cid != region.contig_id)
+        {
+            cached_contig_ploidy = None;
+        }
+        let (existing_contig_ploidy, new_contig_ploidy): (
+            &ContigPloidyContext,
+            &ContigPloidyContext,
+        ) = {
+            let (_, existing_ctx, new_ctx) = cached_contig_ploidy.get_or_insert_with(|| {
+                (
+                    region.contig_id,
+                    resolved_ploidy.for_contig(&region.contig_name, &existing_sample_names),
+                    resolved_ploidy.for_contig(&region.contig_name, &new_sample_names),
+                )
+            });
+            (&*existing_ctx, &*new_ctx)
+        };
         let (start_win, end_win) = region.window_id_range();
         let num_windows = (end_win - start_win + 1) as usize;
 
@@ -736,6 +756,7 @@ fn run_pvcf_update_pipeline(
         ingest_parse_secs += t_ingest.elapsed().as_secs_f64();
 
         // Phase 2: Classify Clean vs. Dirty intervals per Micro-Window in parallel
+        let t_classify = Instant::now();
         let dirty_by_window: Vec<(Vec<TargetInterval>, Vec<TargetInterval>)> = (0..num_windows)
             .into_par_iter()
             .map(|w_idx| {
@@ -752,7 +773,7 @@ fn run_pvcf_update_pipeline(
                     win_start,
                     win_end,
                     win_targets.as_deref(),
-                    Some((&region.contig_name, &new_sample_names, &resolved_ploidy)),
+                    Some(new_contig_ploidy),
                 )
             })
             .collect();
@@ -764,6 +785,7 @@ fn run_pvcf_update_pipeline(
             macro_dirty_intervals.extend(m_dirty);
         }
         TargetRegions::coalesce_in_place(&mut macro_dirty_intervals);
+        genotype_encode_secs += t_classify.elapsed().as_secs_f64();
 
         // Phase 3: Sparse on-demand lookup on existing gVCFs (only if dirty intervals exist)
         let t_sparse = Instant::now();
@@ -811,12 +833,8 @@ fn run_pvcf_update_pipeline(
                     &new_window_buffers[w_idx],
                     win_end,
                     win_targets.as_deref(),
-                    Some((
-                        &region.contig_name,
-                        &existing_sample_names,
-                        &resolved_ploidy,
-                    )),
-                    Some((&region.contig_name, &new_sample_names, &resolved_ploidy)),
+                    Some(existing_contig_ploidy),
+                    Some(new_contig_ploidy),
                     &config.filter_config,
                     &aggregator,
                 );

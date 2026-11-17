@@ -30,7 +30,7 @@ use crate::parser::{
     parse_u8_clamped, parse_u16_clamped, parse_u32_fast, parse_vaf_slice,
 };
 use crate::pl::allele_matches_padded;
-use crate::ploidy::{EffectivePloidy, PloidyConfig};
+use crate::ploidy::{ContigPloidyContext, EffectivePloidy};
 use crate::schema::{
     AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
     REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, VariantRecord,
@@ -963,7 +963,7 @@ pub fn classify_window_dirty_intervals(
     win_start: u32,
     win_end: u32,
     win_targets: Option<&[TargetInterval]>,
-    new_ploidy_context: Option<(&str, &[String], &PloidyConfig)>,
+    new_ploidy_context: Option<&ContigPloidyContext>,
 ) -> (Vec<TargetInterval>, Vec<TargetInterval>) {
     if let Some(targets) = win_targets {
         if targets.is_empty() {
@@ -1114,8 +1114,8 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
     new_sample_buffers: &[PackedWindowBuffer],
     win_end: u32,
     win_targets: Option<&[TargetInterval]>,
-    existing_ploidy_context: Option<(&str, &[String], &PloidyConfig)>,
-    new_ploidy_context: Option<(&str, &[String], &PloidyConfig)>,
+    existing_ploidy_context: Option<&ContigPloidyContext>,
+    new_ploidy_context: Option<&ContigPloidyContext>,
     filter_config: &FilterConfig,
     aggregator: &A,
 ) -> Vec<MergedSiteRecord> {

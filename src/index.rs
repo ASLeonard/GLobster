@@ -1041,7 +1041,9 @@ pub fn read_sample_sub_region(
     Ok(packer.into_non_empty_windows())
 }
 
-/// Reads only indexed records overlapping `intervals` within a macro-region.
+/// Reads only indexed records overlapping `intervals` within a macro-region, bounding
+/// window allocation to the tight window range covering `intervals` and dropping any
+/// intermediate non-overlapping windows spanned by multi-window records.
 pub fn read_sample_intervals(
     sample: &SampleDataset,
     region: &MacroRegion,
@@ -1051,14 +1053,39 @@ pub fn read_sample_intervals(
         return Ok(Vec::new());
     }
 
-    read_sample_sub_region(
+    let mut sorted_ivs: Vec<TargetInterval> = intervals
+        .iter()
+        .filter(|iv| iv.overlaps(region.start, region.end))
+        .map(|iv| TargetInterval {
+            start: iv.start.max(region.start),
+            end: iv.end.min(region.end),
+        })
+        .collect();
+    if sorted_ivs.is_empty() {
+        return Ok(Vec::new());
+    }
+    TargetRegions::coalesce_in_place(&mut sorted_ivs);
+
+    let first_pos = sorted_ivs[0].start;
+    let last_pos = sorted_ivs[sorted_ivs.len() - 1].end;
+    let first_win = (first_pos - 1) / region.window_size;
+    let last_win = (last_pos - 1) / region.window_size;
+    let sub_start = (first_win * region.window_size + 1).max(region.start);
+    let sub_end = ((last_win + 1) * region.window_size).min(region.end);
+
+    let mut windows = read_sample_sub_region(
         sample,
         &region.contig_name,
-        region.start,
-        region.end,
+        sub_start,
+        sub_end,
         region.window_size,
-        Some(intervals),
-    )
+        Some(&sorted_ivs),
+    )?;
+    windows.retain(|(win_id, _)| {
+        let (ws, we) = region.window_bounds(*win_id);
+        overlaps_sorted_intervals(&sorted_ivs, ws, we)
+    });
+    Ok(windows)
 }
 
 /// Seeks directly to the BGZF chunks overlapping `region` in `sample.vcf_path`, parses all
