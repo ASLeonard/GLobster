@@ -653,7 +653,7 @@ fn parse_variant_record(
     let filter = parse_filter_status(filter_col);
 
     let ref_allele = AlleleBytes::from_slice(ref_allele_col);
-    let mut alt_alleles: SmallVec<[AlleleBytes; 2]> = SmallVec::new();
+    let mut alt_alleles: SmallVec<[AlleleBytes; 1]> = SmallVec::new();
     while let Some(alt) = next_delim_field(&mut alt_col, b',') {
         if alt == b"<*>" || alt == b"<NON_REF>" {
             continue;
@@ -796,7 +796,23 @@ impl RegionWindowPacker {
         for w_idx in first_win..=last_win {
             let (w_start, w_end) = self.window_bounds(w_idx);
             if let Some(sub_block) = block.clamp(w_start, w_end) {
-                self.windows[w_idx].ref_blocks.push(sub_block);
+                let blocks = &mut self.windows[w_idx].ref_blocks;
+                if let Some(last) = blocks.last_mut()
+                    && last.end.saturating_add(1) == sub_block.start
+                    && last.dp == sub_block.dp
+                    && last.min_dp == sub_block.min_dp
+                    && last.pl_00 == sub_block.pl_00
+                    && last.pl_01 == sub_block.pl_01
+                    && last.pl_11 == sub_block.pl_11
+                    && last.gq == sub_block.gq
+                    && last.flags == sub_block.flags
+                    && last.filter == sub_block.filter
+                    && last.ps == sub_block.ps
+                {
+                    last.end = sub_block.end;
+                } else {
+                    blocks.push(sub_block);
+                }
             }
         }
     }
@@ -832,10 +848,12 @@ impl RegionWindowPacker {
         self.windows
             .into_iter()
             .enumerate()
-            .filter_map(|(w_idx, buf)| {
+            .filter_map(|(w_idx, mut buf)| {
                 if buf.is_empty() {
                     None
                 } else {
+                    buf.ref_blocks.shrink_to_fit();
+                    buf.variants.shrink_to_fit();
                     Some((base_window_id + w_idx as u32, buf))
                 }
             })

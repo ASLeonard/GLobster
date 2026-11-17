@@ -14,14 +14,16 @@ use noodles::csi::{
     },
 };
 use noodles::tabix;
+use rayon::prelude::*;
 
 use crate::genotyper::{
     FilterConfig, FormatAggregator, MergedSiteRecord, SOA_FT_MISSING, SampleColumns, SiteFilter,
-    for_each_genotyped_site_with_context,
+    for_each_genotyped_site_slice_with_context,
 };
 use crate::index::{ContigInfo, TargetInterval};
 use crate::ploidy::ContigPloidyContext;
 use crate::schema::{FilterStatus, GenotypeAllele, PackedWindowBuffer};
+use crate::unifier::{UnifiedSite, unify_window_sites_with_context};
 
 /// Output file format for the merged population dataset, auto-detected from the file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1228,16 +1230,13 @@ pub fn encode_indexed_window_records(
     encode_indexed_window_records_for_format(0, contig_name, records, format)
 }
 
-/// Streams genotyping and VCF/BCF2 encoding (plus optional BGZF compression & index coordinates)
-/// for a single Micro-Window without allocating a `Vec<MergedSiteRecord>` across all window sites.
 #[allow(clippy::too_many_arguments)]
-pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
+fn encode_site_slice_for_format<A: FormatAggregator>(
     contig_id: u16,
     contig_name: &str,
     sample_windows: &[PackedWindowBuffer],
-    window_start: u32,
+    sites_slice: &[UnifiedSite],
     window_end: u32,
-    target_intervals: Option<&[TargetInterval]>,
     contig_ploidy: Option<&ContigPloidyContext>,
     filter_config: &FilterConfig,
     aggregator: &A,
@@ -1246,12 +1245,11 @@ pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
     match output_format {
         OutputFormat::VcfText => {
             let approx_line_len = 64 + sample_windows.len() * 28;
-            let mut bytes = Vec::with_capacity(64 * approx_line_len);
-            let site_count = for_each_genotyped_site_with_context(
+            let mut bytes = Vec::with_capacity(sites_slice.len().max(1) * approx_line_len);
+            let site_count = for_each_genotyped_site_slice_with_context(
                 sample_windows,
-                window_start,
+                sites_slice,
                 window_end,
-                target_intervals,
                 contig_ploidy,
                 filter_config,
                 aggregator,
@@ -1273,14 +1271,15 @@ pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
         }
         OutputFormat::VcfBgzf => {
             let approx_line_len = 64 + sample_windows.len() * 28;
-            let mut writer = bgzf::io::Writer::new(Vec::with_capacity(32 * approx_line_len + 64));
+            let mut writer = bgzf::io::Writer::new(Vec::with_capacity(
+                sites_slice.len().max(1) * approx_line_len / 2 + 64,
+            ));
             let mut line_buf = Vec::with_capacity(approx_line_len);
-            let mut index_entries = Vec::new();
-            let site_count = for_each_genotyped_site_with_context(
+            let mut index_entries = Vec::with_capacity(sites_slice.len());
+            let site_count = for_each_genotyped_site_slice_with_context(
                 sample_windows,
-                window_start,
+                sites_slice,
                 window_end,
-                target_intervals,
                 contig_ploidy,
                 filter_config,
                 aggregator,
@@ -1314,14 +1313,15 @@ pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
         }
         OutputFormat::Bcf => {
             let approx_rec_len = 64 + sample_windows.len() * 20;
-            let mut writer = bgzf::io::Writer::new(Vec::with_capacity(32 * approx_rec_len + 64));
+            let mut writer = bgzf::io::Writer::new(Vec::with_capacity(
+                sites_slice.len().max(1) * approx_rec_len / 2 + 64,
+            ));
             let mut rec_buf = Vec::with_capacity(approx_rec_len);
-            let mut index_entries = Vec::new();
-            let site_count = for_each_genotyped_site_with_context(
+            let mut index_entries = Vec::with_capacity(sites_slice.len());
+            let site_count = for_each_genotyped_site_slice_with_context(
                 sample_windows,
-                window_start,
+                sites_slice,
                 window_end,
-                target_intervals,
                 contig_ploidy,
                 filter_config,
                 aggregator,
@@ -1354,6 +1354,95 @@ pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
             ))
         }
     }
+}
+
+/// Streams genotyping and VCF/BCF2 encoding (plus optional BGZF compression & index coordinates)
+/// for a single Micro-Window without allocating a `Vec<MergedSiteRecord>` across all window sites.
+/// When a window contains many unified sites, parallelizes genotyping and BGZF encoding across
+/// site slices so large cohorts with small batches saturate all worker threads.
+#[allow(clippy::too_many_arguments)]
+pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
+    contig_id: u16,
+    contig_name: &str,
+    sample_windows: &[PackedWindowBuffer],
+    window_start: u32,
+    window_end: u32,
+    target_intervals: Option<&[TargetInterval]>,
+    contig_ploidy: Option<&ContigPloidyContext>,
+    filter_config: &FilterConfig,
+    aggregator: &A,
+    output_format: OutputFormat,
+) -> Result<(usize, EncodedWindowChunk)> {
+    const SITE_PAR_CHUNK_SIZE: usize = 256;
+
+    let unified_sites = unify_window_sites_with_context(
+        sample_windows,
+        window_start,
+        window_end,
+        target_intervals,
+        contig_ploidy,
+    );
+    if unified_sites.is_empty() {
+        return Ok((0, EncodedWindowChunk::default()));
+    }
+
+    if unified_sites.len() <= SITE_PAR_CHUNK_SIZE || rayon::current_num_threads() <= 1 {
+        return encode_site_slice_for_format(
+            contig_id,
+            contig_name,
+            sample_windows,
+            &unified_sites,
+            window_end,
+            contig_ploidy,
+            filter_config,
+            aggregator,
+            output_format,
+        );
+    }
+
+    let sub_chunks: Vec<(usize, EncodedWindowChunk)> = unified_sites
+        .par_chunks(SITE_PAR_CHUNK_SIZE)
+        .map(|sites_slice| {
+            encode_site_slice_for_format(
+                contig_id,
+                contig_name,
+                sample_windows,
+                sites_slice,
+                window_end,
+                contig_ploidy,
+                filter_config,
+                aggregator,
+                output_format,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let total_bytes: usize = sub_chunks.iter().map(|(_, c)| c.bytes.len()).sum();
+    let total_entries: usize = sub_chunks.iter().map(|(_, c)| c.index_entries.len()).sum();
+    let mut combined = EncodedWindowChunk {
+        bytes: Vec::with_capacity(total_bytes),
+        index_entries: Vec::with_capacity(total_entries),
+    };
+    let mut total_sites = 0usize;
+
+    for (site_count, sub_chunk) in sub_chunks {
+        total_sites += site_count;
+        if sub_chunk.bytes.is_empty() {
+            continue;
+        }
+        let base_offset = combined.bytes.len() as u64;
+        for entry in sub_chunk.index_entries {
+            combined.index_entries.push(WindowIndexEntry {
+                start_pos: entry.start_pos,
+                end_pos: entry.end_pos,
+                local_start_vpos: shift_virtual_position(entry.local_start_vpos, base_offset)?,
+                local_end_vpos: shift_virtual_position(entry.local_end_vpos, base_offset)?,
+            });
+        }
+        combined.bytes.extend_from_slice(&sub_chunk.bytes);
+    }
+
+    Ok((total_sites, combined))
 }
 
 /// Formats and optionally BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a worker thread.

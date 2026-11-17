@@ -170,9 +170,43 @@ pub struct ContigInfo {
     pub length: Option<u32>,
 }
 
-/// Maximum number of input samples for which open `File` descriptors are cached in memory
-/// to eliminate per-region `open`/`close` syscalls while staying safely below typical `ulimit -n`.
-const MAX_CACHED_SAMPLE_FDS: usize = 512;
+/// Default sample FD cache cap when `RLIMIT_NOFILE` cannot be queried or on non-Unix platforms.
+const DEFAULT_MAX_CACHED_SAMPLE_FDS: usize = 512;
+const HARD_MAX_CACHED_SAMPLE_FDS: usize = 65_536;
+
+/// Determines how many sample file descriptors may safely remain cached in memory based on
+/// the process `RLIMIT_NOFILE` limit, raising the soft limit up to the hard limit when needed.
+fn max_cached_sample_fds(needed_samples: usize) -> usize {
+    #[cfg(unix)]
+    {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 {
+            let needed_with_headroom = needed_samples.saturating_add(256) as libc::rlim_t;
+            if needed_with_headroom > rlim.rlim_cur && rlim.rlim_cur < rlim.rlim_max {
+                let target = rlim.rlim_max.min(HARD_MAX_CACHED_SAMPLE_FDS as libc::rlim_t);
+                let raised = libc::rlimit {
+                    rlim_cur: target,
+                    rlim_max: rlim.rlim_max,
+                };
+                if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+                    let _ = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) };
+                }
+            }
+            let soft = rlim
+                .rlim_cur
+                .min(HARD_MAX_CACHED_SAMPLE_FDS as libc::rlim_t) as usize;
+            return (soft * 3 / 4)
+                .min(soft.saturating_sub(128))
+                .max(DEFAULT_MAX_CACHED_SAMPLE_FDS)
+                .min(HARD_MAX_CACHED_SAMPLE_FDS);
+        }
+    }
+    let _ = needed_samples;
+    DEFAULT_MAX_CACHED_SAMPLE_FDS
+}
 
 /// Metadata and in-memory index for a single input sample gVCF.
 #[derive(Debug, Clone)]
@@ -578,7 +612,7 @@ pub fn load_cohort_metadata(vcf_paths: &[PathBuf]) -> Result<CohortMetadata> {
         bail!("no input gVCF files provided");
     }
 
-    let cache_fds = vcf_paths.len() <= MAX_CACHED_SAMPLE_FDS;
+    let cache_fds = vcf_paths.len() <= max_cached_sample_fds(vcf_paths.len());
     let loaded_per_sample: Vec<_> = vcf_paths
         .par_iter()
         .map(|path| -> Result<_> {
@@ -871,6 +905,7 @@ fn process_gvcf_line_bytes(
     line_slice: &[u8],
     contig_bytes: &[u8],
     effective_end: u32,
+    saw_target_contig: &mut bool,
     packer: &mut RegionWindowPacker,
     filter_intervals: Option<&[TargetInterval]>,
 ) -> Result<bool> {
@@ -882,8 +917,9 @@ fn process_gvcf_line_bytes(
     };
     let chrom = &line_slice[..tab_idx];
     if chrom != contig_bytes {
-        return Ok(false);
+        return Ok(*saw_target_contig);
     }
+    *saw_target_contig = true;
     match parse_gvcf_line_after_chrom(chrom, &line_slice[tab_idx + 1..])? {
         Some(ParsedGvcfRecord::RefBlock { block: rb, .. }) => {
             if rb.start > effective_end {
@@ -965,8 +1001,9 @@ pub fn read_sample_sub_region(
     // Track the highest virtual position already consumed so coalesced or adjacent chunks
     // never re-parse a line that crossed a chunk boundary.
     let mut highest_vpos: Option<bgzf::VirtualPosition> = None;
+    let mut saw_target_contig = false;
 
-    for chunk in chunks {
+    'chunks: for chunk in chunks {
         if let Some(prev_vpos) = highest_vpos {
             if prev_vpos >= chunk.end() {
                 continue;
@@ -983,14 +1020,18 @@ pub fn read_sample_sub_region(
             if avail.is_empty() {
                 if !line_buf.is_empty() {
                     let line_slice = line_buf.strip_suffix(b"\r").unwrap_or(&line_buf);
-                    let _ = process_gvcf_line_bytes(
+                    let stop = process_gvcf_line_bytes(
                         line_slice,
                         contig_bytes,
                         effective_end,
+                        &mut saw_target_contig,
                         &mut packer,
                         target_intervals,
                     )?;
                     line_buf.clear();
+                    if stop {
+                        break 'chunks;
+                    }
                 }
                 break;
             }
@@ -1003,12 +1044,13 @@ pub fn read_sample_sub_region(
                         line_slice,
                         contig_bytes,
                         effective_end,
+                        &mut saw_target_contig,
                         &mut packer,
                         target_intervals,
                     )?;
                     reader.consume(nl_idx + 1);
                     if stop {
-                        break;
+                        break 'chunks;
                     }
                     continue;
                 }
@@ -1022,12 +1064,13 @@ pub fn read_sample_sub_region(
                     line_slice,
                     contig_bytes,
                     effective_end,
+                    &mut saw_target_contig,
                     &mut packer,
                     target_intervals,
                 )?;
                 line_buf.clear();
                 if stop {
-                    break;
+                    break 'chunks;
                 }
             } else {
                 line_buf.extend_from_slice(avail);

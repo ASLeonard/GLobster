@@ -1174,7 +1174,7 @@ pub fn for_each_genotyped_site_with_context<A, F>(
     contig_ploidy: Option<&ContigPloidyContext>,
     filter_config: &FilterConfig,
     aggregator: &A,
-    mut on_site: F,
+    on_site: F,
 ) -> Result<usize>
 where
     A: FormatAggregator,
@@ -1187,6 +1187,35 @@ where
         target_intervals,
         contig_ploidy,
     );
+    if unified_sites.is_empty() {
+        return Ok(0);
+    }
+    for_each_genotyped_site_slice_with_context(
+        sample_windows,
+        &unified_sites,
+        window_end,
+        contig_ploidy,
+        filter_config,
+        aggregator,
+        on_site,
+    )
+}
+
+/// Streams genotyped cohort sites for a pre-unified slice `unified_sites` into `on_site`,
+/// reusing a single [`MergedSiteRecord`] buffer across all sites in the slice.
+pub fn for_each_genotyped_site_slice_with_context<A, F>(
+    sample_windows: &[PackedWindowBuffer],
+    unified_sites: &[UnifiedSite],
+    window_end: u32,
+    contig_ploidy: Option<&ContigPloidyContext>,
+    filter_config: &FilterConfig,
+    aggregator: &A,
+    mut on_site: F,
+) -> Result<usize>
+where
+    A: FormatAggregator,
+    F: FnMut(&MergedSiteRecord) -> Result<()>,
+{
     if unified_sites.is_empty() {
         return Ok(0);
     }
@@ -1219,7 +1248,7 @@ where
         let site_pos = site.pos;
         let site_end = site.end_pos();
 
-        merged.site = site;
+        merged.site = site.clone();
         merged.filter = SiteFilter::PASS;
         merged.info_ns = 0;
         merged.info_an = 0;

@@ -9,6 +9,10 @@ use globster::index::TargetRegions;
 use globster::ploidy::PloidyConfig;
 use globster::writer::OutputIndexFormat;
 use globster::{MergeConfig, run_merge_pipeline};
+use mimalloc::MiMalloc;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 /// GLobster: High-performance, low-memory DeepVariant gVCF to population VCF merger.
 #[derive(Debug, Parser)]
@@ -102,6 +106,10 @@ struct Cli {
     /// Maximum SurrealKV in-memory memtable size in MiB per Macro-Region (default: 256 MiB).
     #[arg(long = "memtable-mb", default_value_t = 256)]
     memtable_mb: usize,
+
+    /// Print detailed per-batch progress (contig coordinates, active windows, phase timings, and running site totals) to stderr.
+    #[arg(short = 'v', long = "verbose")]
+    verbose: bool,
 }
 
 fn collect_input_paths(cli: &Cli) -> Result<Vec<PathBuf>> {
@@ -209,6 +217,7 @@ fn main() -> Result<()> {
         macro_region_size: cli.macro_region_size,
         window_size: cli.window_size,
         max_memtable_mb: cli.memtable_mb,
+        verbose: cli.verbose,
     };
 
     let start = Instant::now();
@@ -378,5 +387,27 @@ mod tests {
             "/tmp/cohort_n1.bcf",
         ]);
         assert_eq!(cli_alias.pvcf, Some(PathBuf::from("/tmp/cohort_n.bcf")));
+        assert!(!cli_alias.verbose);
+    }
+
+    #[test]
+    fn test_cli_verbose_flag_parsing() {
+        let cli_short = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.vcf.gz",
+            "-v",
+        ]);
+        assert!(cli_short.verbose);
+
+        let cli_long = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.vcf.gz",
+            "--verbose",
+        ]);
+        assert!(cli_long.verbose);
     }
 }

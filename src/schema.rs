@@ -289,7 +289,7 @@ pub struct VariantRecord {
     /// Reference allele bases.
     pub ref_allele: AlleleBytes,
     /// Concrete alternate alleles (excluding the implicit trailing `<*>` symbolic allele).
-    pub alt_alleles: SmallVec<[AlleleBytes; 2]>,
+    pub alt_alleles: SmallVec<[AlleleBytes; 1]>,
     /// Called diploid genotype alleles (`0` = REF, `1..=m` = concrete ALT).
     pub gt: [GenotypeAllele; 2],
     /// Whether the genotype separator was phased (`|`).

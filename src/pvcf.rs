@@ -1388,7 +1388,7 @@ pub fn synthesize_existing_sample_window_buffer(
                 qual: rec.site.qual,
                 filter: call.ft.unwrap_or(FilterStatus::Pass),
                 ref_allele: rec.site.ref_allele.clone(),
-                alt_alleles: rec.site.alt_alleles.clone(),
+                alt_alleles: rec.site.alt_alleles.iter().cloned().collect(),
                 gt: call.gt,
                 phased: call.phased,
                 gq: call.gq.unwrap_or(0),
