@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::marker::PhantomData;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -724,16 +725,18 @@ pub fn plan_macro_regions_with_targets(
 const PREAD_BUF_CAP: usize = 64 * 1024;
 
 enum PreadSource<'a> {
+    #[cfg(unix)]
     Borrowed(&'a File),
-    Owned(File),
+    Owned(File, PhantomData<&'a File>),
 }
 
 impl PreadSource<'_> {
     #[inline]
     fn as_file(&self) -> &File {
         match self {
+            #[cfg(unix)]
             Self::Borrowed(f) => f,
-            Self::Owned(f) => f,
+            Self::Owned(f, _) => f,
         }
     }
 }
@@ -750,9 +753,8 @@ fn pread_once(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-/// Stateless positional file reader backed by `pread` (`read_at`) with a 64 KiB read-ahead buffer.
-/// Allows multiple Rayon worker threads to concurrently seek and decompress disjoint BGZF byte
-/// ranges from the same cached `File` without sharing an OS file offset or issuing `open`/`close`.
+/// BGZF file reader with a 64 KiB read-ahead buffer. Unix uses positional reads on cached handles;
+/// other platforms open a per-reader file handle to avoid sharing a mutable OS file offset.
 struct PreadFileReader<'a> {
     source: PreadSource<'a>,
     pos: u64,
@@ -763,13 +765,20 @@ struct PreadFileReader<'a> {
 
 impl<'a> PreadFileReader<'a> {
     fn from_sample(sample: &'a SampleDataset) -> Result<Self> {
+        #[cfg(unix)]
         let source = match &sample.file {
             Some(f) => PreadSource::Borrowed(f.as_ref()),
             None => {
                 let file = File::open(&sample.vcf_path)
                     .with_context(|| format!("failed to open {}", sample.vcf_path.display()))?;
-                PreadSource::Owned(file)
+                PreadSource::Owned(file, PhantomData)
             }
+        };
+        #[cfg(not(unix))]
+        let source = {
+            let file = File::open(&sample.vcf_path)
+                .with_context(|| format!("failed to open {}", sample.vcf_path.display()))?;
+            PreadSource::Owned(file, PhantomData)
         };
         Ok(Self {
             source,
