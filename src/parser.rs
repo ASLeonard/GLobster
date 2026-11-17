@@ -334,19 +334,13 @@ pub fn parse_gvcf_line_after_chrom<'a>(
 
     // Otherwise, parse as a VariantRecord
     let record = parse_variant_record(
-        pos,
-        ref_allele,
-        alt_col,
-        qual_col,
-        filter_col,
-        format_col,
-        sample_col,
+        pos, ref_allele, alt_col, qual_col, filter_col, format_col, sample_col,
     )?;
     Ok(Some(ParsedGvcfRecord::Variant { chrom, record }))
 }
 
 #[inline]
-fn parse_filter_status(filter_col: &[u8]) -> FilterStatus {
+pub(crate) fn parse_filter_status(filter_col: &[u8]) -> FilterStatus {
     match filter_col {
         b"PASS" | b"." => FilterStatus::Pass,
         b"RefCall" => FilterStatus::RefCall,
@@ -478,12 +472,7 @@ fn consume_ref_block_gt_flags(rem: &mut &[u8]) -> u8 {
 }
 
 #[inline]
-fn parse_ref_block_med_dp(
-    pos: u32,
-    end: u32,
-    filter: FilterStatus,
-    mut rem: &[u8],
-) -> RefBlock {
+fn parse_ref_block_med_dp(pos: u32, end: u32, filter: FilterStatus, mut rem: &[u8]) -> RefBlock {
     let mut flags = consume_ref_block_gt_flags(&mut rem);
     let gq = match parse_u8_delim(&mut rem, b':').1 {
         Some(g) => {
@@ -507,12 +496,7 @@ fn parse_ref_block_med_dp(
 }
 
 #[inline]
-fn parse_ref_block_min_dp(
-    pos: u32,
-    end: u32,
-    filter: FilterStatus,
-    mut rem: &[u8],
-) -> RefBlock {
+fn parse_ref_block_min_dp(pos: u32, end: u32, filter: FilterStatus, mut rem: &[u8]) -> RefBlock {
     let mut flags = consume_ref_block_gt_flags(&mut rem);
     let gq = match parse_u8_delim(&mut rem, b':').1 {
         Some(g) => {
@@ -534,12 +518,7 @@ fn parse_ref_block_min_dp(
 }
 
 #[inline]
-fn parse_ref_block_dp(
-    pos: u32,
-    end: u32,
-    filter: FilterStatus,
-    mut rem: &[u8],
-) -> RefBlock {
+fn parse_ref_block_dp(pos: u32, end: u32, filter: FilterStatus, mut rem: &[u8]) -> RefBlock {
     let mut flags = consume_ref_block_gt_flags(&mut rem);
     let dp_opt = parse_u16_delim(&mut rem, b':').1;
     let gq = match parse_u8_delim(&mut rem, b':').1 {
@@ -625,7 +604,7 @@ fn parse_ref_block(
 }
 
 #[inline]
-fn parse_ad_slice(mut v: &[u8], ad: &mut SmallVec<[u16; 3]>) {
+pub(crate) fn parse_ad_slice(mut v: &[u8], ad: &mut SmallVec<[u16; 3]>) {
     if v != b"." && !v.is_empty() {
         let had_trailing = v.last() == Some(&b',');
         while !v.is_empty() {
@@ -639,7 +618,7 @@ fn parse_ad_slice(mut v: &[u8], ad: &mut SmallVec<[u16; 3]>) {
 }
 
 #[inline]
-fn parse_vaf_slice(mut v: &[u8], vaf: &mut SmallVec<[f32; 2]>) {
+pub(crate) fn parse_vaf_slice(mut v: &[u8], vaf: &mut SmallVec<[f32; 2]>) {
     if v != b"." && !v.is_empty() {
         while let Some(item) = next_delim_field(&mut v, b',') {
             vaf.push(parse_f32_fast(item).unwrap_or(0.0));
@@ -648,7 +627,7 @@ fn parse_vaf_slice(mut v: &[u8], vaf: &mut SmallVec<[f32; 2]>) {
 }
 
 #[inline]
-fn parse_pl_slice(mut v: &[u8], pl: &mut SmallVec<[u16; 6]>) {
+pub(crate) fn parse_pl_slice(mut v: &[u8], pl: &mut SmallVec<[u16; 6]>) {
     if v != b"." && !v.is_empty() {
         let had_trailing = v.last() == Some(&b',');
         while !v.is_empty() {
@@ -915,10 +894,7 @@ mod tests {
                 assert_eq!(record.ref_allele.as_slice(), b"C");
                 assert_eq!(record.alt_alleles.len(), 1);
                 assert_eq!(record.alt_alleles[0].as_slice(), b"T");
-                assert_eq!(
-                    record.gt,
-                    [GenotypeAllele::REF, GenotypeAllele::allele(1)]
-                );
+                assert_eq!(record.gt, [GenotypeAllele::REF, GenotypeAllele::allele(1)]);
                 assert!(record.phased);
                 assert_eq!(record.gq, 42);
                 assert_eq!(record.dp, 31);
@@ -952,7 +928,8 @@ mod tests {
 
     #[test]
     fn test_parse_med_dp_missing_ref_block_pl00_and_nocall_variant() {
-        let rb_line = b"25\t2701\t.\tC\t<*>\t0\t.\tEND=2701\tGT:GQ:MIN_DP:MED_DP:PL\t./.:0:448:448:29,0,2369";
+        let rb_line =
+            b"25\t2701\t.\tC\t<*>\t0\t.\tEND=2701\tGT:GQ:MIN_DP:MED_DP:PL\t./.:0:448:448:29,0,2369";
         match parse_gvcf_line(rb_line).unwrap().unwrap() {
             ParsedGvcfRecord::RefBlock { chrom, block } => {
                 assert_eq!(chrom, b"25");
@@ -968,7 +945,8 @@ mod tests {
             _ => panic!("Expected RefBlock"),
         }
 
-        let rb_med = b"25\t4\t.\tA\t<*>\t0\t.\tEND=18\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:314:325:0,300,2999";
+        let rb_med =
+            b"25\t4\t.\tA\t<*>\t0\t.\tEND=18\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:314:325:0,300,2999";
         match parse_gvcf_line(rb_med).unwrap().unwrap() {
             ParsedGvcfRecord::RefBlock { block, .. } => {
                 assert!(!block.is_missing());
@@ -986,7 +964,10 @@ mod tests {
                 assert_eq!(record.filter, FilterStatus::NoCall);
                 assert_eq!(record.gq, 3);
                 assert_eq!(record.dp, 330);
-                assert_eq!(record.gt, [GenotypeAllele::MISSING, GenotypeAllele::MISSING]);
+                assert_eq!(
+                    record.gt,
+                    [GenotypeAllele::MISSING, GenotypeAllele::MISSING]
+                );
                 assert_eq!(record.pl.as_slice(), &[0, 2, 7, 990, 990, 990]);
             }
             _ => panic!("Expected Variant"),

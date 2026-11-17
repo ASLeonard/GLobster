@@ -95,17 +95,7 @@ impl RefBlock {
             flags
         };
         Self::new_with_pl00(
-            start,
-            end,
-            dp,
-            min_dp,
-            0,
-            pl_01,
-            pl_11,
-            gq,
-            full_flags,
-            filter,
-            ps,
+            start, end, dp, min_dp, 0, pl_01, pl_11, gq, full_flags, filter, ps,
         )
     }
 
@@ -628,15 +618,8 @@ mod tests {
             FilterStatus::Pass,
             Some(100),
         ));
-        buf.ref_blocks.push(RefBlock::new(
-            252,
-            500,
-            0,
-            0,
-            0,
-            0,
-            REF_FLAG_MISSING_GT,
-        ));
+        buf.ref_blocks
+            .push(RefBlock::new(252, 500, 0, 0, 0, 0, REF_FLAG_MISSING_GT));
 
         buf.variants.push(VariantRecord {
             pos: 251,

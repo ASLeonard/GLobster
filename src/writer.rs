@@ -176,8 +176,8 @@ impl OnTheFlyIndexer {
                 indexer,
                 ..
             } => {
-                let (ref_seq_id, _) = reference_sequence_names
-                    .insert_full(contig_name.as_bytes().to_vec().into());
+                let (ref_seq_id, _) =
+                    reference_sequence_names.insert_full(contig_name.as_bytes().to_vec().into());
                 indexer
                     .add_record(Some((ref_seq_id, start, end, true)), chunk)
                     .with_context(|| {
@@ -286,9 +286,7 @@ pub fn format_vcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec
     out.extend_from_slice(
         b"##FORMAT=<ID=FT,Number=1,Type=String,Description=\"Sample genotype filter\">\n",
     );
-    out.extend_from_slice(
-        b"##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set\">\n",
-    );
+    out.extend_from_slice(b"##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set\">\n");
 
     let mut itoa_buf = itoa::Buffer::new();
     for contig in contigs {
@@ -750,11 +748,8 @@ fn write_bcf_u32_array(out: &mut Vec<u8>, values: &[u32]) {
     }
 }
 
-fn write_bcf_sample_u16_vectors<F>(
-    out: &mut Vec<u8>,
-    samples: &[SampleGenotypeCall],
-    get_slice: F,
-) where
+fn write_bcf_sample_u16_vectors<F>(out: &mut Vec<u8>, samples: &[SampleGenotypeCall], get_slice: F)
+where
     F: Fn(&SampleGenotypeCall) -> &[u16],
 {
     let mut max_len = 1usize;
@@ -1012,14 +1007,10 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
         }
 
         // GQ (Number=1, Integer)
-        write_bcf_sample_opt_u32_scalars(out, BCF_STR_GQ, &record.samples, |c| {
-            c.gq.map(u32::from)
-        });
+        write_bcf_sample_opt_u32_scalars(out, BCF_STR_GQ, &record.samples, |c| c.gq.map(u32::from));
 
         // DP (Number=1, Integer)
-        write_bcf_sample_opt_u32_scalars(out, BCF_STR_DP, &record.samples, |c| {
-            c.dp.map(u32::from)
-        });
+        write_bcf_sample_opt_u32_scalars(out, BCF_STR_DP, &record.samples, |c| c.dp.map(u32::from));
 
         // MIN_DP (Number=1, Integer)
         write_bcf_sample_opt_u32_scalars(out, BCF_STR_MIN_DP, &record.samples, |c| {
@@ -1138,9 +1129,8 @@ pub fn encode_indexed_window_records_for_format(
         }
         OutputFormat::VcfBgzf => {
             let approx_line_len = 64 + records[0].samples.len() * 28;
-            let mut writer = bgzf::io::Writer::new(Vec::with_capacity(
-                records.len() * approx_line_len / 2 + 64,
-            ));
+            let mut writer =
+                bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_line_len / 2 + 64));
             let mut line_buf = Vec::with_capacity(approx_line_len);
             let mut index_entries = Vec::with_capacity(records.len());
 
@@ -1168,9 +1158,8 @@ pub fn encode_indexed_window_records_for_format(
         }
         OutputFormat::Bcf => {
             let approx_rec_len = 64 + records[0].samples.len() * 20;
-            let mut writer = bgzf::io::Writer::new(Vec::with_capacity(
-                records.len() * approx_rec_len / 2 + 64,
-            ));
+            let mut writer =
+                bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_rec_len / 2 + 64));
             let mut rec_buf = Vec::with_capacity(approx_rec_len);
             let mut index_entries = Vec::with_capacity(records.len());
 
@@ -1621,9 +1610,11 @@ mod tests {
 
             assert!(decompressed.contains("##fileformat=VCFv4.2\n"));
             assert!(decompressed.contains("##contig=<ID=chr1,length=100000>\n"));
-            assert!(decompressed.contains(
-                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG001\tHG002\n"
-            ));
+            assert!(
+                decompressed.contains(
+                    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG001\tHG002\n"
+                )
+            );
             assert!(decompressed.contains(
                 "chr1\t100\t.\tA\tG\t50.0\tPASS\tDP=62;NS=2;AN=4;AC=1;AF=0.25\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:45:30:.:15,15:0.5:45,0,50:PASS\t0/0:50:32:28:28,0:.:0,60,600:PASS\n"
             ));

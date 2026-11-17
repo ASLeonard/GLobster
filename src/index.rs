@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::marker::PhantomData;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -14,9 +15,7 @@ use noodles::csi::{self, BinningIndex, binning_index::index::reference_sequence:
 use noodles::tabix;
 use rayon::prelude::*;
 
-use crate::parser::{
-    ParsedGvcfRecord, RegionWindowPacker, find_byte, parse_gvcf_line_after_chrom,
-};
+use crate::parser::{ParsedGvcfRecord, RegionWindowPacker, find_byte, parse_gvcf_line_after_chrom};
 use crate::schema::PackedWindowBuffer;
 
 /// In-memory representation of a sample's `.tbi` or `.csi` index.
@@ -139,7 +138,7 @@ impl LoadedIndex {
 
 /// Coalesces overlapping or contiguous BGZF virtual-offset chunks so we seek minimally
 /// and never re-read overlapping byte ranges.
-fn coalesce_chunks(chunks: &mut [Chunk]) -> Vec<Chunk> {
+pub(crate) fn coalesce_chunks(chunks: &mut [Chunk]) -> Vec<Chunk> {
     if chunks.is_empty() {
         return Vec::new();
     }
@@ -199,7 +198,11 @@ impl CohortMetadata {
     pub fn active_contigs(&self) -> Vec<ContigInfo> {
         self.contigs
             .iter()
-            .filter(|c| self.samples.iter().any(|s| s.index.has_contig_data(&c.name)))
+            .filter(|c| {
+                self.samples
+                    .iter()
+                    .any(|s| s.index.has_contig_data(&c.name))
+            })
             .cloned()
             .collect()
     }
@@ -402,7 +405,7 @@ impl TargetRegions {
             .collect()
     }
 
-    fn coalesce_in_place(intervals: &mut Vec<TargetInterval>) {
+    pub(crate) fn coalesce_in_place(intervals: &mut Vec<TargetInterval>) {
         if intervals.len() <= 1 {
             return;
         }
@@ -421,6 +424,20 @@ impl TargetRegions {
         }
         intervals.truncate(write_idx + 1);
     }
+}
+
+/// Returns true if `[start, end]` overlaps any interval in a sorted, disjoint `intervals` slice.
+#[inline]
+pub(crate) fn overlaps_sorted_intervals(
+    intervals: &[TargetInterval],
+    start: u32,
+    end: u32,
+) -> bool {
+    if intervals.is_empty() || end < start {
+        return false;
+    }
+    let idx = intervals.partition_point(|iv| iv.end < start);
+    idx < intervals.len() && intervals[idx].start <= end
 }
 
 /// A scheduled genomic Macro-Region (e.g., 30 Mb on a single contig) processed as an independent batch.
@@ -482,7 +499,7 @@ impl MacroRegion {
 }
 
 /// Parses a `##contig=<...>` VCF header line for `ID` and optional `length`.
-fn parse_contig_header_line(line: &str) -> Option<(String, Option<u32>)> {
+pub(crate) fn parse_contig_header_line(line: &str) -> Option<(String, Option<u32>)> {
     let inner = line.strip_prefix("##contig=<")?.strip_suffix('>')?;
     let mut id: Option<String> = None;
     let mut length: Option<u32> = None;
@@ -657,8 +674,8 @@ pub fn plan_macro_regions_with_targets(
 ) -> Vec<MacroRegion> {
     assert!(window_size > 0, "window_size must be > 0");
     // Ensure macro_region_size is an exact multiple of window_size
-    let aligned_macro_size = ((macro_region_size.max(window_size) + window_size - 1) / window_size)
-        * window_size;
+    let aligned_macro_size =
+        ((macro_region_size.max(window_size) + window_size - 1) / window_size) * window_size;
 
     let mut regions = Vec::new();
     for contig in contigs {
@@ -672,9 +689,7 @@ pub fn plan_macro_regions_with_targets(
         let total_len = contig.length.unwrap_or(250_000_000).max(1);
         let mut start = 1u32;
         while start <= total_len {
-            let end = start
-                .saturating_add(aligned_macro_size - 1)
-                .min(total_len);
+            let end = start.saturating_add(aligned_macro_size - 1).min(total_len);
             let target_intervals = match targets {
                 Some(target_regions) => {
                     let clipped = target_regions.clipped_intervals(&contig.name, start, end);
@@ -710,16 +725,18 @@ pub fn plan_macro_regions_with_targets(
 const PREAD_BUF_CAP: usize = 64 * 1024;
 
 enum PreadSource<'a> {
+    #[cfg(unix)]
     Borrowed(&'a File),
-    Owned(File),
+    Owned(File, PhantomData<&'a File>),
 }
 
 impl PreadSource<'_> {
     #[inline]
     fn as_file(&self) -> &File {
         match self {
+            #[cfg(unix)]
             Self::Borrowed(f) => f,
-            Self::Owned(f) => f,
+            Self::Owned(f, _) => f,
         }
     }
 }
@@ -736,9 +753,8 @@ fn pread_once(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-/// Stateless positional file reader backed by `pread` (`read_at`) with a 64 KiB read-ahead buffer.
-/// Allows multiple Rayon worker threads to concurrently seek and decompress disjoint BGZF byte
-/// ranges from the same cached `File` without sharing an OS file offset or issuing `open`/`close`.
+/// BGZF file reader with a 64 KiB read-ahead buffer. Unix uses positional reads on cached handles;
+/// other platforms open a per-reader file handle to avoid sharing a mutable OS file offset.
 struct PreadFileReader<'a> {
     source: PreadSource<'a>,
     pos: u64,
@@ -749,13 +765,20 @@ struct PreadFileReader<'a> {
 
 impl<'a> PreadFileReader<'a> {
     fn from_sample(sample: &'a SampleDataset) -> Result<Self> {
+        #[cfg(unix)]
         let source = match &sample.file {
             Some(f) => PreadSource::Borrowed(f.as_ref()),
             None => {
                 let file = File::open(&sample.vcf_path)
                     .with_context(|| format!("failed to open {}", sample.vcf_path.display()))?;
-                PreadSource::Owned(file)
+                PreadSource::Owned(file, PhantomData)
             }
+        };
+        #[cfg(not(unix))]
+        let source = {
+            let file = File::open(&sample.vcf_path)
+                .with_context(|| format!("failed to open {}", sample.vcf_path.display()))?;
+            PreadSource::Owned(file, PhantomData)
         };
         Ok(Self {
             source,
@@ -825,8 +848,9 @@ impl Seek for PreadFileReader<'_> {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before byte 0"))?,
             SeekFrom::End(delta) => {
                 let len = self.source.as_file().metadata()?.len();
-                len.checked_add_signed(delta)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before byte 0"))?
+                len.checked_add_signed(delta).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "seek before byte 0")
+                })?
             }
         };
         let buf_start = self.pos - (self.buf_pos as u64);
@@ -848,6 +872,7 @@ fn process_gvcf_line_bytes(
     contig_bytes: &[u8],
     effective_end: u32,
     packer: &mut RegionWindowPacker,
+    filter_intervals: Option<&[TargetInterval]>,
 ) -> Result<bool> {
     if line_slice.is_empty() || line_slice[0] == b'#' {
         return Ok(false);
@@ -865,13 +890,19 @@ fn process_gvcf_line_bytes(
                 // Coordinate-sorted within contig: can stop reading this chunk
                 return Ok(true);
             }
-            packer.push_ref_block(rb);
+            if filter_intervals.is_none_or(|ivs| overlaps_sorted_intervals(ivs, rb.start, rb.end)) {
+                packer.push_ref_block(rb);
+            }
         }
         Some(ParsedGvcfRecord::Variant { record: var, .. }) => {
             if var.pos > effective_end {
                 return Ok(true);
             }
-            packer.push_variant(var);
+            if filter_intervals
+                .is_none_or(|ivs| overlaps_sorted_intervals(ivs, var.pos, var.end_pos()))
+            {
+                packer.push_variant(var);
+            }
         }
         None => {}
     }
@@ -889,6 +920,12 @@ pub fn read_sample_sub_region(
     window_size: u32,
     target_intervals: Option<&[TargetInterval]>,
 ) -> Result<Vec<(u32, PackedWindowBuffer)>> {
+    let target_intervals = target_intervals.map(|intervals| {
+        let mut sorted = intervals.to_vec();
+        TargetRegions::coalesce_in_place(&mut sorted);
+        sorted
+    });
+    let target_intervals = target_intervals.as_deref();
     let (chunks, effective_end) = match target_intervals {
         None => (
             sample.index.query_chunks(contig_name, sub_start, sub_end)?,
@@ -951,6 +988,7 @@ pub fn read_sample_sub_region(
                         contig_bytes,
                         effective_end,
                         &mut packer,
+                        target_intervals,
                     )?;
                     line_buf.clear();
                 }
@@ -966,6 +1004,7 @@ pub fn read_sample_sub_region(
                         contig_bytes,
                         effective_end,
                         &mut packer,
+                        target_intervals,
                     )?;
                     reader.consume(nl_idx + 1);
                     if stop {
@@ -984,6 +1023,7 @@ pub fn read_sample_sub_region(
                     contig_bytes,
                     effective_end,
                     &mut packer,
+                    target_intervals,
                 )?;
                 line_buf.clear();
                 if stop {
@@ -999,6 +1039,53 @@ pub fn read_sample_sub_region(
     }
 
     Ok(packer.into_non_empty_windows())
+}
+
+/// Reads only indexed records overlapping `intervals` within a macro-region, bounding
+/// window allocation to the tight window range covering `intervals` and dropping any
+/// intermediate non-overlapping windows spanned by multi-window records.
+pub fn read_sample_intervals(
+    sample: &SampleDataset,
+    region: &MacroRegion,
+    intervals: &[TargetInterval],
+) -> Result<Vec<(u32, PackedWindowBuffer)>> {
+    if intervals.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut sorted_ivs: Vec<TargetInterval> = intervals
+        .iter()
+        .filter(|iv| iv.overlaps(region.start, region.end))
+        .map(|iv| TargetInterval {
+            start: iv.start.max(region.start),
+            end: iv.end.min(region.end),
+        })
+        .collect();
+    if sorted_ivs.is_empty() {
+        return Ok(Vec::new());
+    }
+    TargetRegions::coalesce_in_place(&mut sorted_ivs);
+
+    let first_pos = sorted_ivs[0].start;
+    let last_pos = sorted_ivs[sorted_ivs.len() - 1].end;
+    let first_win = (first_pos - 1) / region.window_size;
+    let last_win = (last_pos - 1) / region.window_size;
+    let sub_start = (first_win * region.window_size + 1).max(region.start);
+    let sub_end = ((last_win + 1) * region.window_size).min(region.end);
+
+    let mut windows = read_sample_sub_region(
+        sample,
+        &region.contig_name,
+        sub_start,
+        sub_end,
+        region.window_size,
+        Some(&sorted_ivs),
+    )?;
+    windows.retain(|(win_id, _)| {
+        let (ws, we) = region.window_bounds(*win_id);
+        overlaps_sorted_intervals(&sorted_ivs, ws, we)
+    });
+    Ok(windows)
 }
 
 /// Seeks directly to the BGZF chunks overlapping `region` in `sample.vcf_path`, parses all
@@ -1135,16 +1222,18 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         // chr1 intervals: BED 0-based [99, 200) -> 1-based [100, 200]; [1000, 2000] + [1800, 3000] + [3001, 3001] -> [1000, 3001]
         assert_eq!(
             targets.contig_intervals("chr1"),
-            Some(&[
-                TargetInterval {
-                    start: 100,
-                    end: 200
-                },
-                TargetInterval {
-                    start: 1000,
-                    end: 3001
-                }
-            ][..])
+            Some(
+                &[
+                    TargetInterval {
+                        start: 100,
+                        end: 200
+                    },
+                    TargetInterval {
+                        start: 1000,
+                        end: 3001
+                    }
+                ][..]
+            )
         );
         assert_eq!(
             targets.contig_intervals("chr3"),
