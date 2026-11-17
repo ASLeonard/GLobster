@@ -279,6 +279,26 @@ pub fn unify_window_sites_with_context(
     target_intervals: Option<&[TargetInterval]>,
     contig_ploidy: Option<&ContigPloidyContext>,
 ) -> Vec<UnifiedSite> {
+    unify_window_sites_with_options(
+        sample_windows,
+        window_start,
+        window_end,
+        target_intervals,
+        contig_ploidy,
+        true,
+    )
+}
+
+/// Discovers and unifies cohort variant sites within `[window_start, window_end]`, optionally
+/// injecting symbolic spanning deletion (`*`) alleles when `spanning_deletions` is `true`.
+pub fn unify_window_sites_with_options(
+    sample_windows: &[PackedWindowBuffer],
+    window_start: u32,
+    window_end: u32,
+    target_intervals: Option<&[TargetInterval]>,
+    contig_ploidy: Option<&ContigPloidyContext>,
+    spanning_deletions: bool,
+) -> Vec<UnifiedSite> {
     if let Some(ivs) = target_intervals {
         if ivs.is_empty() {
             return Vec::new();
@@ -311,7 +331,7 @@ pub fn unify_window_sites_with_context(
             if eff_ploidy == EffectivePloidy::Zero {
                 continue;
             }
-            if is_qualifying_variant(var) && var_end > var.pos {
+            if spanning_deletions && is_qualifying_variant(var) && var_end > var.pos {
                 multi_base_records.push((s_idx, var));
             }
             if var.pos >= window_start {
@@ -449,7 +469,7 @@ pub fn unify_window_sites_with_context(
 
     // 5. Inject spanning deletion allele `*` into any downstream `UnifiedSite` overlapped by
     //    an upstream called deletion.
-    if !multi_base_records.is_empty() && !unified_sites.is_empty() {
+    if spanning_deletions && !multi_base_records.is_empty() && !unified_sites.is_empty() {
         for (s_idx, var) in multi_base_records {
             let var_end = var.end_pos();
             let first_idx = unified_sites.partition_point(|s| s.pos <= var.pos);

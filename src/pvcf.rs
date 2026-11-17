@@ -964,6 +964,7 @@ pub fn classify_window_dirty_intervals(
     win_end: u32,
     win_targets: Option<&[TargetInterval]>,
     new_ploidy_context: Option<&ContigPloidyContext>,
+    spanning_deletions: bool,
 ) -> (Vec<TargetInterval>, Vec<TargetInterval>) {
     if let Some(targets) = win_targets {
         if targets.is_empty() {
@@ -1037,7 +1038,7 @@ pub fn classify_window_dirty_intervals(
                 }
             }
 
-            if is_qualifying_variant(var) && var_end > var.pos {
+            if spanning_deletions && is_qualifying_variant(var) && var_end > var.pos {
                 let first_idx = base_records.partition_point(|r| r.site.pos <= var.pos);
                 for base in &base_records[first_idx..] {
                     if base.site.pos > var_end {
@@ -1249,6 +1250,7 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
                 ref_cursor,
                 win_end,
                 new_ploidy_context,
+                filter_config.spanning_deletions,
                 aggregator,
             );
         }
@@ -1644,6 +1646,7 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
             10_000,
             None,
             None,
+            true,
         );
         assert_eq!(win_dirty, vec![TargetInterval::new(4500, 4500)]);
         assert_eq!(macro_dirty, vec![TargetInterval::new(4500, 4500)]);

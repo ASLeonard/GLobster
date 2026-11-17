@@ -23,7 +23,7 @@ use crate::genotyper::{
 use crate::index::{ContigInfo, TargetInterval};
 use crate::ploidy::ContigPloidyContext;
 use crate::schema::{FilterStatus, GenotypeAllele, PackedWindowBuffer};
-use crate::unifier::{UnifiedSite, unify_window_sites_with_context};
+use crate::unifier::{UnifiedSite, unify_window_sites_with_options};
 
 /// Output file format for the merged population dataset, auto-detected from the file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +112,7 @@ enum OnTheFlyIndexer {
         header: IndexHeader,
         reference_sequence_names: ReferenceSequenceNames,
         indexer: csi::binning_index::Indexer<BinnedIndex>,
+        last_contig: Option<(String, usize)>,
     },
 }
 
@@ -145,6 +146,7 @@ impl OnTheFlyIndexer {
                     header: IndexHeaderBuilder::vcf().build(),
                     reference_sequence_names,
                     indexer: csi::binning_index::Indexer::<BinnedIndex>::default(),
+                    last_contig: None,
                 })
             }
         }
@@ -176,10 +178,19 @@ impl OnTheFlyIndexer {
             Self::Csi {
                 reference_sequence_names,
                 indexer,
+                last_contig,
                 ..
             } => {
-                let (ref_seq_id, _) =
-                    reference_sequence_names.insert_full(contig_name.as_bytes().to_vec().into());
+                let ref_seq_id = if let Some((last_name, id)) = last_contig
+                    && last_name == contig_name
+                {
+                    *id
+                } else {
+                    let (id, _) =
+                        reference_sequence_names.insert_full(contig_name.as_bytes().to_vec().into());
+                    *last_contig = Some((contig_name.to_string(), id));
+                    id
+                };
                 indexer
                     .add_record(Some((ref_seq_id, start, end, true)), chunk)
                     .with_context(|| {
@@ -207,6 +218,7 @@ impl OnTheFlyIndexer {
                 mut header,
                 reference_sequence_names,
                 indexer,
+                ..
             } => {
                 let ref_count = reference_sequence_names.len();
                 *header.reference_sequence_names_mut() = reference_sequence_names;
@@ -1375,12 +1387,13 @@ pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
 ) -> Result<(usize, EncodedWindowChunk)> {
     const SITE_PAR_CHUNK_SIZE: usize = 256;
 
-    let unified_sites = unify_window_sites_with_context(
+    let unified_sites = unify_window_sites_with_options(
         sample_windows,
         window_start,
         window_end,
         target_intervals,
         contig_ploidy,
+        filter_config.spanning_deletions,
     );
     if unified_sites.is_empty() {
         return Ok((0, EncodedWindowChunk::default()));

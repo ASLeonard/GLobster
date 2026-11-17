@@ -102,7 +102,7 @@ pub struct MergeStats {
 }
 
 const SUB_REGION_WINDOWS: u32 = 32;
-const EST_BYTES_PER_SAMPLE_WINDOW: usize = 256 * 1024;
+const EST_BYTES_PER_SAMPLE_WINDOW: usize = 128 * 1024;
 
 #[inline]
 fn trim_allocator_memory() {
@@ -457,7 +457,25 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     } else {
         raw_max_windows
     };
-    let exec_regions = split_regions_for_batch_budget(&macro_regions, max_batch_windows);
+    let batch_span = (max_batch_windows as u32).saturating_mul(config.window_size);
+    let exec_source_regions = if config.max_memtable_mb > 0 && batch_span > 0 {
+        let aligned_macro_size = ((config.macro_region_size / batch_span).max(1))
+            .saturating_mul(batch_span)
+            .max(batch_span);
+        if aligned_macro_size == config.macro_region_size {
+            macro_regions.clone()
+        } else {
+            plan_macro_regions_with_targets(
+                &active_contigs,
+                aligned_macro_size,
+                config.window_size,
+                config.target_regions.as_ref(),
+            )
+        }
+    } else {
+        macro_regions.clone()
+    };
+    let exec_regions = split_regions_for_batch_budget(&exec_source_regions, max_batch_windows);
     let batches = build_macro_batches(&exec_regions, max_batch_windows);
     let total_batches = batches.len();
     let total_planned_windows: usize = exec_regions
@@ -494,6 +512,54 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let num_threads = rayon::current_num_threads().max(1);
     let split_large_regions = num_samples < num_threads * 4;
     let mut fallback_store: Option<RegionStore> = None;
+
+    struct PendingWriteBatch {
+        batch_idx: usize,
+        slots: Vec<WindowSlot>,
+        encoded_windows: Vec<(usize, EncodedWindowChunk)>,
+        batch_desc: String,
+        batch_geno_secs: f64,
+        completed_windows_after: usize,
+    }
+
+    let flush_pending_batch = |writer: &mut CohortVcfWriter,
+                               pending: PendingWriteBatch,
+                               total_sites: &mut usize,
+                               write_secs: &mut f64|
+     -> Result<()> {
+        let t_write = Instant::now();
+        let mut batch_sites = 0usize;
+        for (slot_idx, (site_count, chunk)) in pending.encoded_windows.into_iter().enumerate() {
+            batch_sites += site_count;
+            *total_sites += site_count;
+            writer.write_encoded_window(&pending.slots[slot_idx].contig_name, &chunk)?;
+        }
+        let batch_write_secs = t_write.elapsed().as_secs_f64();
+        *write_secs += batch_write_secs;
+        if config.verbose {
+            let pct_after = if total_planned_windows > 0 {
+                (pending.completed_windows_after as f64) * 100.0 / (total_planned_windows as f64)
+            } else {
+                100.0
+            };
+            eprintln!(
+                "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Completed {}: genotype+encode {:.2}s, write+index {:.2}s | +{} sites (total: {} sites){}",
+                pending.batch_idx + 1,
+                total_batches,
+                pct_after,
+                pipeline_start.elapsed().as_secs_f64(),
+                pending.batch_desc,
+                pending.batch_geno_secs,
+                batch_write_secs,
+                batch_sites,
+                *total_sites,
+                format_memory_usage()
+            );
+        }
+        Ok(())
+    };
+
+    let mut pending_write: Option<PendingWriteBatch> = None;
 
     for (batch_idx, batch_regions) in batches.iter().enumerate() {
         let batch_regions = *batch_regions;
@@ -541,178 +607,144 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             );
         }
 
-        let (batch_geno_secs, encoded_windows): (f64, Vec<(usize, EncodedWindowChunk)>) =
-            if use_in_memory {
-                // Phase 1: Parallel sub-region ingest directly into in-memory Micro-Window slots
-                let t_ingest = Instant::now();
-                let task_outputs: Vec<(usize, usize, u32, Vec<(u32, PackedWindowBuffer)>)> = tasks
-                    .into_par_iter()
-                    .map(|task| -> Result<_> {
-                        let sparse = read_sample_sub_region(
-                            task.sample,
-                            task.contig_name,
-                            task.sub_start,
-                            task.sub_end,
-                            task.window_size,
-                            task.target_intervals,
-                        )?;
-                        for (_, buf) in &sparse {
-                            config.ploidy_config.validate_sample_window(
+        if use_in_memory {
+            // Phase 1: Overlap Phase 3 write+index of previous batch with parallel ingest of current batch
+            let prev_pending = pending_write.take();
+            let t_ingest = Instant::now();
+            let (write_res, ingest_res) = rayon::join(
+                || -> Result<Option<(usize, String, f64, usize, usize, f64)>> {
+                    let Some(prev) = prev_pending else {
+                        return Ok(None);
+                    };
+                    let t_write = Instant::now();
+                    let mut batch_sites = 0usize;
+                    for (slot_idx, (site_count, chunk)) in
+                        prev.encoded_windows.into_iter().enumerate()
+                    {
+                        batch_sites += site_count;
+                        vcf_writer.write_encoded_window(&prev.slots[slot_idx].contig_name, &chunk)?;
+                    }
+                    let batch_write_secs = t_write.elapsed().as_secs_f64();
+                    Ok(Some((
+                        prev.batch_idx,
+                        prev.batch_desc,
+                        prev.batch_geno_secs,
+                        prev.completed_windows_after,
+                        batch_sites,
+                        batch_write_secs,
+                    )))
+                },
+                || -> Result<Vec<(usize, usize, u32, Vec<(u32, PackedWindowBuffer)>)>> {
+                    tasks
+                        .into_par_iter()
+                        .map(|task| -> Result<_> {
+                            let sparse = read_sample_sub_region(
+                                task.sample,
                                 task.contig_name,
-                                &task.sample.sample_name,
-                                buf,
+                                task.sub_start,
+                                task.sub_end,
+                                task.window_size,
+                                task.target_intervals,
                             )?;
-                        }
-                        Ok((
-                            task.sample_idx,
-                            task.region_slot_base,
-                            task.region_start_win,
-                            sparse,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                let mut slot_has_variants = vec![false; num_slots];
-                let mut table: Vec<Vec<PackedWindowBuffer>> = (0..num_slots)
-                    .map(|_| vec![PackedWindowBuffer::new(); num_samples])
-                    .collect();
-
-                for (sample_idx, region_slot_base, region_start_win, sparse) in task_outputs {
-                    for (win_id, buf) in sparse {
-                        let slot_idx = region_slot_base + (win_id - region_start_win) as usize;
-                        if !buf.variants.is_empty() {
-                            slot_has_variants[slot_idx] = true;
-                        }
-                        table[slot_idx][sample_idx] = buf;
-                    }
-                }
-                let batch_ingest_secs = t_ingest.elapsed().as_secs_f64();
-                ingest_parse_secs += batch_ingest_secs;
-
-                if config.verbose {
-                    let active_windows = (0..num_slots)
-                        .filter(|&i| slot_has_variants[i] && slots[i].overlaps_targets)
-                        .count();
-                    eprintln!(
-                        "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Ingested {} in {:.2}s ({}/{} active windows){}; genotyping & encoding...",
-                        batch_idx + 1,
-                        total_batches,
-                        pct_before,
-                        pipeline_start.elapsed().as_secs_f64(),
-                        batch_desc,
-                        batch_ingest_secs,
-                        active_windows,
-                        num_slots,
-                        format_memory_usage()
-                    );
-                }
-
-                // Phase 2: Parallel Micro-Window unification, streaming genotyping, VCF/BCF2 & BGZF encoding
-                let t_geno = Instant::now();
-                let encoded = table
-                    .par_iter_mut()
-                    .enumerate()
-                    .map(
-                        |(slot_idx, sample_buffers_slot)| -> Result<(usize, EncodedWindowChunk)> {
-                            let sample_buffers = std::mem::take(sample_buffers_slot);
-                            let slot = &slots[slot_idx];
-                            if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
-                                return Ok((0, EncodedWindowChunk::default()));
+                            for (_, buf) in &sparse {
+                                config.ploidy_config.validate_sample_window(
+                                    task.contig_name,
+                                    &task.sample.sample_name,
+                                    buf,
+                                )?;
                             }
-                            genotype_and_encode_window_for_format(
-                                slot.contig_id,
-                                &slot.contig_name,
-                                &sample_buffers,
-                                slot.win_start,
-                                slot.win_end,
-                                slot.win_targets.as_deref(),
-                                Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                &config.filter_config,
-                                &aggregator,
-                                output_format,
-                            )
-                        },
-                    )
-                    .collect::<Result<Vec<_>>>()?;
-                drop(table);
-                let batch_geno_secs = t_geno.elapsed().as_secs_f64();
-                genotype_encode_secs += batch_geno_secs;
-                (batch_geno_secs, encoded)
-            } else {
-                // Bounded-RAM SurrealKV fallback for massive cohorts exceeding `max_memtable_mb`
-                let t_ingest = Instant::now();
-                if fallback_store.is_none() {
-                    fallback_store = Some(RegionStore::new_ephemeral(memtable_bytes)?);
-                }
-                let store = fallback_store.as_ref().unwrap();
-                let slot_has_variants: Vec<AtomicBool> =
-                    (0..num_slots).map(|_| AtomicBool::new(false)).collect();
-
-                tasks.into_par_iter().try_for_each(|task| -> Result<()> {
-                    let sparse_windows = read_sample_sub_region(
-                        task.sample,
-                        task.contig_name,
-                        task.sub_start,
-                        task.sub_end,
-                        task.window_size,
-                        task.target_intervals,
-                    )?;
-                    for (win_id, buf) in &sparse_windows {
-                        config.ploidy_config.validate_sample_window(
-                            task.contig_name,
-                            &task.sample.sample_name,
-                            buf,
-                        )?;
-                        if !buf.variants.is_empty() && *win_id >= task.region_start_win {
-                            let slot_idx =
-                                task.region_slot_base + (*win_id - task.region_start_win) as usize;
-                            if slot_idx < num_slots {
-                                slot_has_variants[slot_idx].store(true, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    store.put_sparse_sample_windows(
-                        task.contig_id,
-                        task.sample.sample_id,
-                        &sparse_windows,
-                    )?;
-                    Ok(())
-                })?;
-                let batch_ingest_secs = t_ingest.elapsed().as_secs_f64();
-                ingest_parse_secs += batch_ingest_secs;
-
-                if config.verbose {
-                    let active_windows = (0..num_slots)
-                        .filter(|&i| {
-                            slot_has_variants[i].load(Ordering::Relaxed) && slots[i].overlaps_targets
+                            Ok((
+                                task.sample_idx,
+                                task.region_slot_base,
+                                task.region_start_win,
+                                sparse,
+                            ))
                         })
-                        .count();
+                        .collect()
+                },
+            );
+
+            if let Some((
+                prev_idx,
+                prev_desc,
+                prev_geno_secs,
+                prev_completed_windows,
+                prev_sites,
+                prev_write_secs,
+            )) = write_res?
+            {
+                total_variant_sites += prev_sites;
+                write_index_secs += prev_write_secs;
+                if config.verbose {
+                    let pct_after = if total_planned_windows > 0 {
+                        (prev_completed_windows as f64) * 100.0 / (total_planned_windows as f64)
+                    } else {
+                        100.0
+                    };
                     eprintln!(
-                        "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Ingested {} in {:.2}s ({}/{} active windows){}; genotyping & encoding...",
-                        batch_idx + 1,
+                        "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Completed {}: genotype+encode {:.2}s, write+index {:.2}s | +{} sites (total: {} sites){}",
+                        prev_idx + 1,
                         total_batches,
-                        pct_before,
+                        pct_after,
                         pipeline_start.elapsed().as_secs_f64(),
-                        batch_desc,
-                        batch_ingest_secs,
-                        active_windows,
-                        num_slots,
+                        prev_desc,
+                        prev_geno_secs,
+                        prev_write_secs,
+                        prev_sites,
+                        total_variant_sites,
                         format_memory_usage()
                     );
                 }
+            }
 
-                let t_geno = Instant::now();
-                let encoded = (0..num_slots)
-                    .into_par_iter()
-                    .map(|slot_idx| -> Result<(usize, EncodedWindowChunk)> {
+            let task_outputs = ingest_res?;
+            let mut slot_has_variants = vec![false; num_slots];
+            let mut table: Vec<Vec<PackedWindowBuffer>> = (0..num_slots)
+                .map(|_| vec![PackedWindowBuffer::new(); num_samples])
+                .collect();
+
+            for (sample_idx, region_slot_base, region_start_win, sparse) in task_outputs {
+                for (win_id, buf) in sparse {
+                    let slot_idx = region_slot_base + (win_id - region_start_win) as usize;
+                    if !buf.variants.is_empty() {
+                        slot_has_variants[slot_idx] = true;
+                    }
+                    table[slot_idx][sample_idx] = buf;
+                }
+            }
+            let batch_ingest_secs = t_ingest.elapsed().as_secs_f64();
+            ingest_parse_secs += batch_ingest_secs;
+
+            if config.verbose {
+                let active_windows = (0..num_slots)
+                    .filter(|&i| slot_has_variants[i] && slots[i].overlaps_targets)
+                    .count();
+                eprintln!(
+                    "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Ingested {} in {:.2}s ({}/{} active windows){}; genotyping & encoding...",
+                    batch_idx + 1,
+                    total_batches,
+                    pct_before,
+                    pipeline_start.elapsed().as_secs_f64(),
+                    batch_desc,
+                    batch_ingest_secs,
+                    active_windows,
+                    num_slots,
+                    format_memory_usage()
+                );
+            }
+
+            // Phase 2: Parallel Micro-Window unification, streaming genotyping, VCF/BCF2 & BGZF encoding
+            let t_geno = Instant::now();
+            let encoded = table
+                .par_iter_mut()
+                .enumerate()
+                .map(
+                    |(slot_idx, sample_buffers_slot)| -> Result<(usize, EncodedWindowChunk)> {
+                        let sample_buffers = std::mem::take(sample_buffers_slot);
                         let slot = &slots[slot_idx];
-                        if !slot_has_variants[slot_idx].load(Ordering::Relaxed)
-                            || !slot.overlaps_targets
-                        {
+                        if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
                             return Ok((0, EncodedWindowChunk::default()));
                         }
-                        let sample_buffers =
-                            store.load_window(slot.contig_id, slot.win_id, num_samples)?;
                         genotype_and_encode_window_for_format(
                             slot.contig_id,
                             &slot.contig_name,
@@ -725,51 +757,154 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                             &aggregator,
                             output_format,
                         )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                    },
+                )
+                .collect::<Result<Vec<_>>>()?;
+            drop(table);
+            trim_allocator_memory();
+            let batch_geno_secs = t_geno.elapsed().as_secs_f64();
+            genotype_encode_secs += batch_geno_secs;
 
-                for region in batch_regions {
-                    let (r_start, r_end) = region.window_id_range();
-                    store.clear_window_range(region.contig_id, r_start, r_end)?;
-                }
-                let batch_geno_secs = t_geno.elapsed().as_secs_f64();
-                genotype_encode_secs += batch_geno_secs;
-                (batch_geno_secs, encoded)
-            };
-
-        // Phase 3: Ordered BGZF block concatenation & on-the-fly index update
-        let t_write = Instant::now();
-        let mut batch_sites = 0usize;
-        for (slot_idx, (site_count, chunk)) in encoded_windows.into_iter().enumerate() {
-            batch_sites += site_count;
-            total_variant_sites += site_count;
-            vcf_writer.write_encoded_window(&slots[slot_idx].contig_name, &chunk)?;
-        }
-        let batch_write_secs = t_write.elapsed().as_secs_f64();
-        write_index_secs += batch_write_secs;
-        completed_windows += num_slots;
-
-        trim_allocator_memory();
-        if config.verbose {
-            let pct_after = if total_planned_windows > 0 {
-                (completed_windows as f64) * 100.0 / (total_planned_windows as f64)
-            } else {
-                100.0
-            };
-            eprintln!(
-                "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Completed {}: genotype+encode {:.2}s, write+index {:.2}s | +{} sites (total: {} sites){}",
-                batch_idx + 1,
-                total_batches,
-                pct_after,
-                pipeline_start.elapsed().as_secs_f64(),
+            completed_windows += num_slots;
+            pending_write = Some(PendingWriteBatch {
+                batch_idx,
+                slots,
+                encoded_windows: encoded,
                 batch_desc,
                 batch_geno_secs,
-                batch_write_secs,
-                batch_sites,
-                total_variant_sites,
-                format_memory_usage()
-            );
+                completed_windows_after: completed_windows,
+            });
+        } else {
+            if let Some(prev) = pending_write.take() {
+                flush_pending_batch(
+                    &mut vcf_writer,
+                    prev,
+                    &mut total_variant_sites,
+                    &mut write_index_secs,
+                )?;
+            }
+
+            // Bounded-RAM SurrealKV fallback for massive cohorts exceeding `max_memtable_mb`
+            let t_ingest = Instant::now();
+            if fallback_store.is_none() {
+                fallback_store = Some(RegionStore::new_ephemeral(memtable_bytes)?);
+            }
+            let store = fallback_store.as_ref().unwrap();
+            let slot_has_variants: Vec<AtomicBool> =
+                (0..num_slots).map(|_| AtomicBool::new(false)).collect();
+
+            tasks.into_par_iter().try_for_each(|task| -> Result<()> {
+                let sparse_windows = read_sample_sub_region(
+                    task.sample,
+                    task.contig_name,
+                    task.sub_start,
+                    task.sub_end,
+                    task.window_size,
+                    task.target_intervals,
+                )?;
+                for (win_id, buf) in &sparse_windows {
+                    config.ploidy_config.validate_sample_window(
+                        task.contig_name,
+                        &task.sample.sample_name,
+                        buf,
+                    )?;
+                    if !buf.variants.is_empty() && *win_id >= task.region_start_win {
+                        let slot_idx =
+                            task.region_slot_base + (*win_id - task.region_start_win) as usize;
+                        if slot_idx < num_slots {
+                            slot_has_variants[slot_idx].store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+                store.put_sparse_sample_windows(
+                    task.contig_id,
+                    task.sample.sample_id,
+                    &sparse_windows,
+                )?;
+                Ok(())
+            })?;
+            let batch_ingest_secs = t_ingest.elapsed().as_secs_f64();
+            ingest_parse_secs += batch_ingest_secs;
+
+            if config.verbose {
+                let active_windows = (0..num_slots)
+                    .filter(|&i| {
+                        slot_has_variants[i].load(Ordering::Relaxed) && slots[i].overlaps_targets
+                    })
+                    .count();
+                eprintln!(
+                    "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Ingested {} in {:.2}s ({}/{} active windows){}; genotyping & encoding...",
+                    batch_idx + 1,
+                    total_batches,
+                    pct_before,
+                    pipeline_start.elapsed().as_secs_f64(),
+                    batch_desc,
+                    batch_ingest_secs,
+                    active_windows,
+                    num_slots,
+                    format_memory_usage()
+                );
+            }
+
+            let t_geno = Instant::now();
+            let encoded = (0..num_slots)
+                .into_par_iter()
+                .map(|slot_idx| -> Result<(usize, EncodedWindowChunk)> {
+                    let slot = &slots[slot_idx];
+                    if !slot_has_variants[slot_idx].load(Ordering::Relaxed)
+                        || !slot.overlaps_targets
+                    {
+                        return Ok((0, EncodedWindowChunk::default()));
+                    }
+                    let sample_buffers =
+                        store.load_window(slot.contig_id, slot.win_id, num_samples)?;
+                    genotype_and_encode_window_for_format(
+                        slot.contig_id,
+                        &slot.contig_name,
+                        &sample_buffers,
+                        slot.win_start,
+                        slot.win_end,
+                        slot.win_targets.as_deref(),
+                        Some(&ploidy_contexts[slot.batch_contig_idx]),
+                        &config.filter_config,
+                        &aggregator,
+                        output_format,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            for region in batch_regions {
+                let (r_start, r_end) = region.window_id_range();
+                store.clear_window_range(region.contig_id, r_start, r_end)?;
+            }
+            let batch_geno_secs = t_geno.elapsed().as_secs_f64();
+            genotype_encode_secs += batch_geno_secs;
+
+            completed_windows += num_slots;
+            flush_pending_batch(
+                &mut vcf_writer,
+                PendingWriteBatch {
+                    batch_idx,
+                    slots,
+                    encoded_windows: encoded,
+                    batch_desc,
+                    batch_geno_secs,
+                    completed_windows_after: completed_windows,
+                },
+                &mut total_variant_sites,
+                &mut write_index_secs,
+            )?;
+            trim_allocator_memory();
         }
+    }
+
+    if let Some(last_pending) = pending_write.take() {
+        flush_pending_batch(
+            &mut vcf_writer,
+            last_pending,
+            &mut total_variant_sites,
+            &mut write_index_secs,
+        )?;
     }
 
     if config.verbose {
@@ -1077,6 +1212,7 @@ fn run_pvcf_update_pipeline(
                     win_end,
                     win_targets.as_deref(),
                     Some(new_contig_ploidy),
+                    config.filter_config.spanning_deletions,
                 )
             })
             .collect();
@@ -1782,6 +1918,7 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
             min_call_rate: 0.8,
             max_homopolymer_alleles: 2,
             min_aq: 0,
+            spanning_deletions: true,
         };
 
         for out_path in [&vcf_out_path, &bcf_out_path] {
@@ -2026,6 +2163,37 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
         assert!(bcf_lines[3].starts_with(
             "chr1\t1002\t.\tT\tC,*\t55\tPASS\tDP=52;NS=2;AN=4;AC=1,2;AF=0.25,0.5;AQ=360,800\t"
         ));
+
+        // Now verify `spanning_deletions: false` (`--no-spanning-deletions`) omits `*`
+        let no_span_vcf = dir.path().join("no_spanning_cohort.vcf.gz");
+        let no_span_cfg = MergeConfig {
+            input_gvcfs: vec![s1_path, s2_path],
+            output_vcf: no_span_vcf.clone(),
+            base_pvcf: None,
+            index_format: OutputIndexFormat::None,
+            target_regions: None,
+            ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig {
+                spanning_deletions: false,
+                ..FilterConfig::default()
+            },
+            macro_region_size: 10_000,
+            window_size: 1_000,
+            max_memtable_mb: 32,
+            verbose: false,
+        };
+        let no_span_stats = run_merge_pipeline(&no_span_cfg)?;
+        assert_eq!(no_span_stats.total_variant_sites, 4);
+
+        let mut ns_reader = bgzf::io::Reader::new(File::open(&no_span_vcf)?);
+        let mut ns_text = String::new();
+        ns_reader.read_to_string(&mut ns_text)?;
+        let ns_lines: Vec<&str> = ns_text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(ns_lines.len(), 4);
+        assert!(ns_lines[1].starts_with("chr1\t502\t.\tG\tT\t50.0\tPASS\tDP=56;NS=2;AN=4;AC=1;AF=0.25;AQ=350\t"));
+        assert!(ns_lines[3].starts_with("chr1\t1002\t.\tT\tC\t55.0\tPASS\tDP=52;NS=2;AN=4;AC=1;AF=0.25;AQ=360\t"));
+        assert!(!ns_lines[1].contains('*'));
+        assert!(!ns_lines[3].contains('*'));
 
         Ok(())
     }

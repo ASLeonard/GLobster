@@ -4,6 +4,8 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::marker::PhantomData;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -795,6 +797,8 @@ struct PreadFileReader<'a> {
     buf: Vec<u8>,
     buf_pos: usize,
     buf_len: usize,
+    first_read_offset: Option<u64>,
+    max_read_offset: u64,
 }
 
 impl<'a> PreadFileReader<'a> {
@@ -820,7 +824,36 @@ impl<'a> PreadFileReader<'a> {
             buf: Vec::new(),
             buf_pos: 0,
             buf_len: 0,
+            first_read_offset: None,
+            max_read_offset: 0,
         })
+    }
+
+    #[inline]
+    fn record_read_span(&mut self, offset: u64, n: usize) {
+        if n > 0 {
+            self.first_read_offset.get_or_insert(offset);
+            self.max_read_offset = self.max_read_offset.max(offset.saturating_add(n as u64));
+        }
+    }
+}
+
+impl Drop for PreadFileReader<'_> {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(start) = self.first_read_offset
+            && self.max_read_offset > start
+        {
+            let len = self.max_read_offset - start;
+            unsafe {
+                let _ = libc::posix_fadvise(
+                    self.source.as_file().as_raw_fd(),
+                    start as libc::off_t,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
     }
 }
 
@@ -841,14 +874,18 @@ impl Read for PreadFileReader<'_> {
         #[cfg(unix)]
         {
             if out.len() >= PREAD_BUF_CAP {
-                let n = pread_once(self.source.as_file(), out, self.pos)?;
+                let read_off = self.pos;
+                let n = pread_once(self.source.as_file(), out, read_off)?;
+                self.record_read_span(read_off, n);
                 self.pos += n as u64;
                 return Ok(n);
             }
             if self.buf.len() != PREAD_BUF_CAP {
                 self.buf.resize(PREAD_BUF_CAP, 0);
             }
-            let n = pread_once(self.source.as_file(), &mut self.buf, self.pos)?;
+            let read_off = self.pos;
+            let n = pread_once(self.source.as_file(), &mut self.buf, read_off)?;
+            self.record_read_span(read_off, n);
             self.buf_pos = 0;
             self.buf_len = n;
             if n == 0 {
@@ -863,9 +900,11 @@ impl Read for PreadFileReader<'_> {
 
         #[cfg(not(unix))]
         {
+            let read_off = self.pos;
             let mut f = self.source.as_file();
-            f.seek(SeekFrom::Start(self.pos))?;
+            f.seek(SeekFrom::Start(read_off))?;
             let n = f.read(out)?;
+            self.record_read_span(read_off, n);
             self.pos += n as u64;
             Ok(n)
         }

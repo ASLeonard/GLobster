@@ -83,6 +83,10 @@ struct Cli {
     #[arg(long = "min-aq", default_value_t = 0, value_name = "INT")]
     min_aq: u32,
 
+    /// Disable symbolic spanning deletion (`*`) allele emission at sites overlapped by upstream deletions.
+    #[arg(long = "no-spanning-deletions")]
+    no_spanning_deletions: bool,
+
     /// Write a CSI (`.csi`) index instead of the default Tabix (`.tbi`) index for `.vcf.gz` output.
     #[arg(long = "csi", conflicts_with = "no_index")]
     csi: bool,
@@ -180,6 +184,7 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
         min_call_rate: cli.min_call_rate,
         max_homopolymer_alleles: cli.max_homopolymer_alleles,
         min_aq: cli.min_aq,
+        spanning_deletions: !cli.no_spanning_deletions,
     })
 }
 
@@ -361,8 +366,18 @@ mod tests {
                 min_call_rate: 0.9,
                 max_homopolymer_alleles: 3,
                 min_aq: 10,
+                spanning_deletions: true,
             }
         );
+
+        let cli_no_span = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "--no-spanning-deletions",
+            "-o",
+            "out.vcf.gz",
+        ]);
+        assert!(!build_filter_config(&cli_no_span)?.spanning_deletions);
         Ok(())
     }
 

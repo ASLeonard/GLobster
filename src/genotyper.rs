@@ -8,7 +8,7 @@ use crate::ploidy::{ContigPloidyContext, EffectivePloidy, PloidyConfig};
 use crate::schema::{FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock, VariantRecord};
 use crate::unifier::{
     UnifiedSite, has_called_spanning_deletion, is_local_allele_called,
-    unify_window_sites_with_context,
+    unify_window_sites_with_options,
 };
 use anyhow::Result;
 use smallvec::SmallVec;
@@ -74,6 +74,8 @@ pub struct FilterConfig {
     pub max_homopolymer_alleles: usize,
     /// Minimum maximum per-allele Phred quality (`INFO/AQ`) required for `PASS` (`0` = disabled, default `0`).
     pub min_aq: u32,
+    /// Inject symbolic spanning deletion (`*`) alleles at sites overlapped by upstream deletions (`true` by default).
+    pub spanning_deletions: bool,
 }
 
 impl Default for FilterConfig {
@@ -84,6 +86,7 @@ impl Default for FilterConfig {
             min_call_rate: 0.0,
             max_homopolymer_alleles: 2,
             min_aq: 0,
+            spanning_deletions: true,
         }
     }
 }
@@ -1180,12 +1183,13 @@ where
     A: FormatAggregator,
     F: FnMut(&MergedSiteRecord) -> Result<()>,
 {
-    let unified_sites = unify_window_sites_with_context(
+    let unified_sites = unify_window_sites_with_options(
         sample_windows,
         window_start,
         window_end,
         target_intervals,
         contig_ploidy,
+        filter_config.spanning_deletions,
     );
     if unified_sites.is_empty() {
         return Ok(0);
@@ -1304,11 +1308,13 @@ where
             };
 
             let mut active_span_del: Option<(&VariantRecord, EffectivePloidy)> = None;
-            for v in &variants[cur.var_overlap_cursor..cur.var_cursor] {
-                if v.end_pos() >= site_pos {
-                    let v_ploidy = resolve_ploidy(v.is_haploid());
-                    if has_called_spanning_deletion(v, site_pos, v_ploidy) {
-                        active_span_del = Some((v, v_ploidy));
+            if filter_config.spanning_deletions {
+                for v in &variants[cur.var_overlap_cursor..cur.var_cursor] {
+                    if v.end_pos() >= site_pos {
+                        let v_ploidy = resolve_ploidy(v.is_haploid());
+                        if has_called_spanning_deletion(v, site_pos, v_ploidy) {
+                            active_span_del = Some((v, v_ploidy));
+                        }
                     }
                 }
             }
@@ -1516,6 +1522,7 @@ pub(crate) fn genotype_sample_with_cursors<A: FormatAggregator>(
     ref_cursor: usize,
     window_end: u32,
     ploidy_context: Option<&ContigPloidyContext>,
+    spanning_deletions: bool,
     aggregator: &A,
 ) {
     let variants = &sample_buf.variants;
@@ -1526,12 +1533,14 @@ pub(crate) fn genotype_sample_with_cursors<A: FormatAggregator>(
     // Check if any upstream variant (`pos < site_pos && end_pos >= site_pos`) has a called
     // deletion overlapping `site_pos`.
     let mut active_span_del: Option<(&VariantRecord, EffectivePloidy)> = None;
-    for v in &variants[var_overlap_cursor..var_cursor] {
-        if v.end_pos() >= site_pos {
-            let v_ploidy =
-                resolve_effective_ploidy(ploidy_context, s_idx, site_pos, site_end, v.is_haploid());
-            if has_called_spanning_deletion(v, site_pos, v_ploidy) {
-                active_span_del = Some((v, v_ploidy));
+    if spanning_deletions {
+        for v in &variants[var_overlap_cursor..var_cursor] {
+            if v.end_pos() >= site_pos {
+                let v_ploidy =
+                    resolve_effective_ploidy(ploidy_context, s_idx, site_pos, site_end, v.is_haploid());
+                if has_called_spanning_deletion(v, site_pos, v_ploidy) {
+                    active_span_del = Some((v, v_ploidy));
+                }
             }
         }
     }
@@ -1986,6 +1995,7 @@ mod tests {
             min_call_rate: 1.0,
             max_homopolymer_alleles: 2,
             min_aq: 0,
+            spanning_deletions: true,
         };
         let samples = [s0, s1];
         let merged = genotype_window_with_config(
@@ -2038,6 +2048,7 @@ mod tests {
             min_call_rate: 0.0,
             max_homopolymer_alleles: 0,
             min_aq: 200,
+            spanning_deletions: true,
         };
         let aq_merged = genotype_window_with_config(
             &samples,
