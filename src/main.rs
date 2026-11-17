@@ -210,14 +210,18 @@ fn main() -> Result<()> {
         None => String::new(),
     };
     eprintln!(
-        "[globster] Merged {} samples across {} contigs ({} macro-regions, {} variant sites) into {}{} in {:.2}s",
+        "[globster] Merged {} samples across {} contigs ({} macro-regions, {} variant sites) into {}{} in {:.2}s (meta {:.2}s | ingest {:.2}s | genotype+bgzf {:.2}s | write+index {:.2}s)",
         stats.num_samples,
         stats.num_contigs,
         stats.num_macro_regions,
         stats.total_variant_sites,
         cli.output.display(),
         index_note,
-        elapsed.as_secs_f64()
+        elapsed.as_secs_f64(),
+        stats.metadata_load_secs,
+        stats.ingest_parse_secs,
+        stats.genotype_encode_secs,
+        stats.write_index_secs,
     );
 
     Ok(())

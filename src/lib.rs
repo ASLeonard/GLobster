@@ -10,21 +10,22 @@ pub mod writer;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use anyhow::Result;
 use rayon::prelude::*;
 
-use crate::genotyper::{
-    DefaultDeepVariantAggregator, FilterConfig, genotype_window_with_config,
-};
+use crate::genotyper::{DefaultDeepVariantAggregator, FilterConfig};
 use crate::index::{
-    TargetRegions, load_cohort_metadata, plan_macro_regions_with_targets, read_sample_macro_region,
+    MacroRegion, SampleDataset, TargetInterval, TargetRegions, load_cohort_metadata,
+    plan_macro_regions_with_targets, read_sample_sub_region,
 };
-use crate::ploidy::PloidyConfig;
+use crate::ploidy::{ContigPloidyContext, PloidyConfig};
+use crate::schema::PackedWindowBuffer;
 use crate::store::RegionStore;
 use crate::writer::{
     CohortVcfWriter, EncodedWindowChunk, OutputIndexFormat,
-    encode_indexed_window_records_for_format,
+    genotype_and_encode_window_for_format,
 };
 
 /// Maximum coordinate supported by the Tabix (`.tbi`) linear/binning index ($2^{29}$ bp).
@@ -70,17 +71,210 @@ impl Default for MergeConfig {
 }
 
 /// Summary statistics returned upon completing a cohort merge.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MergeStats {
     pub num_samples: usize,
     pub num_contigs: usize,
     pub num_macro_regions: usize,
     pub total_variant_sites: usize,
     pub output_index_path: Option<PathBuf>,
+    pub metadata_load_secs: f64,
+    pub ingest_parse_secs: f64,
+    pub genotype_encode_secs: f64,
+    pub write_index_secs: f64,
+}
+
+const SUB_REGION_WINDOWS: u32 = 32;
+const EST_BYTES_PER_SAMPLE_WINDOW: usize = 32 * 1024;
+
+struct WindowSlot {
+    batch_contig_idx: usize,
+    contig_id: u16,
+    contig_name: String,
+    win_id: u32,
+    win_start: u32,
+    win_end: u32,
+    win_targets: Option<Vec<TargetInterval>>,
+    overlaps_targets: bool,
+}
+
+struct IngestTask<'a> {
+    sample: &'a SampleDataset,
+    sample_idx: usize,
+    contig_id: u16,
+    contig_name: &'a str,
+    window_size: u32,
+    sub_start: u32,
+    sub_end: u32,
+    target_intervals: Option<&'a [TargetInterval]>,
+    region_slot_base: usize,
+    region_start_win: u32,
+}
+
+fn split_regions_for_batch_budget(
+    macro_regions: &[MacroRegion],
+    max_batch_windows: usize,
+) -> Vec<MacroRegion> {
+    let step_windows = max_batch_windows.max(1) as u32;
+    let mut out = Vec::with_capacity(macro_regions.len());
+    for region in macro_regions {
+        let (start_win, end_win) = region.window_id_range();
+        let num_win = end_win - start_win + 1;
+        if num_win <= step_windows {
+            out.push(region.clone());
+            continue;
+        }
+        let mut cur_win = start_win;
+        while cur_win <= end_win {
+            let chunk_end_win = cur_win.saturating_add(step_windows - 1).min(end_win);
+            let (sub_start, _) = region.window_bounds(cur_win);
+            let (_, sub_end) = region.window_bounds(chunk_end_win);
+            let sub_targets = region.target_intervals.as_ref().map(|ivs| {
+                ivs.iter()
+                    .filter(|iv| iv.overlaps(sub_start, sub_end))
+                    .map(|iv| TargetInterval {
+                        start: iv.start.max(sub_start),
+                        end: iv.end.min(sub_end),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if sub_targets.as_ref().is_none_or(|ivs| !ivs.is_empty()) {
+                out.push(MacroRegion {
+                    contig_id: region.contig_id,
+                    contig_name: region.contig_name.clone(),
+                    start: sub_start,
+                    end: sub_end,
+                    window_size: region.window_size,
+                    target_intervals: sub_targets,
+                });
+            }
+            if chunk_end_win == end_win {
+                break;
+            }
+            cur_win = chunk_end_win + 1;
+        }
+    }
+    out
+}
+
+fn build_macro_batches<'a>(
+    macro_regions: &'a [MacroRegion],
+    max_batch_windows: usize,
+) -> Vec<&'a [MacroRegion]> {
+    let mut batches = Vec::new();
+    let mut start_idx = 0usize;
+    let mut cur_windows = 0usize;
+
+    for (i, region) in macro_regions.iter().enumerate() {
+        let (sw, ew) = region.window_id_range();
+        let r_windows = (ew - sw + 1) as usize;
+        if cur_windows > 0 && cur_windows + r_windows > max_batch_windows {
+            batches.push(&macro_regions[start_idx..i]);
+            start_idx = i;
+            cur_windows = 0;
+        }
+        cur_windows += r_windows;
+    }
+    if start_idx < macro_regions.len() {
+        batches.push(&macro_regions[start_idx..]);
+    }
+    batches
+}
+
+fn build_batch_slots_and_tasks<'a>(
+    batch_regions: &'a [MacroRegion],
+    samples: &'a [SampleDataset],
+    sample_names: &[String],
+    resolved_ploidy: &PloidyConfig,
+    split_large_regions: bool,
+) -> (Vec<WindowSlot>, Vec<ContigPloidyContext>, Vec<IngestTask<'a>>) {
+    let mut slots = Vec::new();
+    let mut ploidy_contexts = Vec::new();
+    let mut tasks = Vec::new();
+    let mut last_contig_id: Option<u16> = None;
+
+    for region in batch_regions {
+        let batch_contig_idx = if last_contig_id == Some(region.contig_id) {
+            ploidy_contexts.len() - 1
+        } else {
+            last_contig_id = Some(region.contig_id);
+            ploidy_contexts.push(ContigPloidyContext::new(
+                &region.contig_name,
+                sample_names,
+                resolved_ploidy,
+            ));
+            ploidy_contexts.len() - 1
+        };
+
+        let (start_win, end_win) = region.window_id_range();
+        let region_slot_base = slots.len();
+
+        for win_id in start_win..=end_win {
+            let (win_start, win_end) = region.window_bounds(win_id);
+            let overlaps_targets = region.window_overlaps_targets(win_id);
+            let win_targets = if overlaps_targets {
+                region.window_target_intervals(win_id)
+            } else {
+                None
+            };
+            slots.push(WindowSlot {
+                batch_contig_idx,
+                contig_id: region.contig_id,
+                contig_name: region.contig_name.clone(),
+                win_id,
+                win_start,
+                win_end,
+                win_targets,
+                overlaps_targets,
+            });
+        }
+
+        let num_win = end_win - start_win + 1;
+        let step = if split_large_regions && num_win > SUB_REGION_WINDOWS {
+            SUB_REGION_WINDOWS
+        } else {
+            num_win
+        };
+
+        let mut chunk_start_win = start_win;
+        while chunk_start_win <= end_win {
+            let chunk_end_win = chunk_start_win.saturating_add(step - 1).min(end_win);
+            let (sub_start, _) = region.window_bounds(chunk_start_win);
+            let (_, sub_end) = region.window_bounds(chunk_end_win);
+
+            let chunk_overlaps = region
+                .target_intervals
+                .as_ref()
+                .is_none_or(|ivs| ivs.iter().any(|iv| iv.overlaps(sub_start, sub_end)));
+            if chunk_overlaps {
+                for (sample_idx, sample) in samples.iter().enumerate() {
+                    tasks.push(IngestTask {
+                        sample,
+                        sample_idx,
+                        contig_id: region.contig_id,
+                        contig_name: &region.contig_name,
+                        window_size: region.window_size,
+                        sub_start,
+                        sub_end,
+                        target_intervals: region.target_intervals.as_deref(),
+                        region_slot_base,
+                        region_start_win: start_win,
+                    });
+                }
+            }
+            if chunk_end_win == end_win {
+                break;
+            }
+            chunk_start_win = chunk_end_win + 1;
+        }
+    }
+
+    (slots, ploidy_contexts, tasks)
 }
 
 /// Executes the end-to-end `GLobster` parallel Macro-Region gVCF merge pipeline.
 pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
+    let t_meta = Instant::now();
     let cohort = load_cohort_metadata(&config.input_gvcfs)?;
     let active_contigs = cohort.active_contigs();
     let macro_regions = plan_macro_regions_with_targets(
@@ -89,6 +283,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         config.window_size,
         config.target_regions.as_ref(),
     );
+    let metadata_load_secs = t_meta.elapsed().as_secs_f64();
 
     let sample_names: Vec<String> = cohort
         .samples
@@ -119,83 +314,192 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let aggregator = DefaultDeepVariantAggregator;
 
     let mut total_variant_sites = 0usize;
+    let mut ingest_parse_secs = 0.0f64;
+    let mut genotype_encode_secs = 0.0f64;
+    let mut write_index_secs = 0.0f64;
+
     let memtable_bytes = config.max_memtable_mb.max(16) * 1024 * 1024;
+    let raw_max_windows = (config.macro_region_size / config.window_size.max(1)).max(1) as usize;
+    let num_samples = cohort.samples.len();
+    let max_batch_windows = if config.max_memtable_mb > 0 {
+        let per_win_bytes = num_samples.max(1).saturating_mul(EST_BYTES_PER_SAMPLE_WINDOW);
+        (memtable_bytes / per_win_bytes).clamp(1, raw_max_windows)
+    } else {
+        raw_max_windows
+    };
+    let exec_regions = split_regions_for_batch_budget(&macro_regions, max_batch_windows);
+    let batches = build_macro_batches(&exec_regions, max_batch_windows);
+    let num_threads = rayon::current_num_threads().max(1);
+    let split_large_regions = num_samples < num_threads * 4;
+    let mut fallback_store: Option<RegionStore> = None;
 
-    for region in &macro_regions {
-        let (start_win, end_win) = region.window_id_range();
-        let num_windows = (end_win - start_win + 1) as usize;
-        let window_has_variants: Vec<AtomicBool> =
-            (0..num_windows).map(|_| AtomicBool::new(false)).collect();
+    for batch_regions in batches {
+        let (slots, ploidy_contexts, tasks) = build_batch_slots_and_tasks(
+            batch_regions,
+            &cohort.samples,
+            &sample_names,
+            &resolved_ploidy,
+            split_large_regions,
+        );
+        let num_slots = slots.len();
+        if num_slots == 0 {
+            continue;
+        }
 
-        let store = RegionStore::new_ephemeral(memtable_bytes)?;
+        let estimated_batch_bytes = num_samples
+            .saturating_mul(num_slots)
+            .saturating_mul(EST_BYTES_PER_SAMPLE_WINDOW);
+        let use_in_memory = config.max_memtable_mb > 0 && estimated_batch_bytes <= memtable_bytes;
 
-        // Phase 1: Parallel sample ingest across the Macro-Region via in-memory Tabix/CSI index seeks
-        cohort
-            .samples
-            .par_iter()
-            .try_for_each(|sample| -> Result<()> {
-                let sparse_windows = read_sample_macro_region(sample, region)?;
+        let encoded_windows: Vec<(usize, EncodedWindowChunk)> = if use_in_memory {
+            // Phase 1: Parallel sub-region ingest directly into in-memory Micro-Window slots
+            let t_ingest = Instant::now();
+            let task_outputs: Vec<(usize, usize, u32, Vec<(u32, PackedWindowBuffer)>)> = tasks
+                .into_par_iter()
+                .map(|task| -> Result<_> {
+                    let sparse = read_sample_sub_region(
+                        task.sample,
+                        task.contig_name,
+                        task.sub_start,
+                        task.sub_end,
+                        task.window_size,
+                        task.target_intervals,
+                    )?;
+                    Ok((
+                        task.sample_idx,
+                        task.region_slot_base,
+                        task.region_start_win,
+                        sparse,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            let mut slot_has_variants = vec![false; num_slots];
+            let mut table: Vec<Vec<PackedWindowBuffer>> = (0..num_slots)
+                .map(|_| vec![PackedWindowBuffer::new(); num_samples])
+                .collect();
+
+            for (sample_idx, region_slot_base, region_start_win, sparse) in task_outputs {
+                for (win_id, buf) in sparse {
+                    let slot_idx = region_slot_base + (win_id - region_start_win) as usize;
+                    if !buf.variants.is_empty() {
+                        slot_has_variants[slot_idx] = true;
+                    }
+                    table[slot_idx][sample_idx] = buf;
+                }
+            }
+            ingest_parse_secs += t_ingest.elapsed().as_secs_f64();
+
+            // Phase 2: Parallel Micro-Window unification, streaming genotyping, VCF/BCF2 & BGZF encoding
+            let t_geno = Instant::now();
+            let encoded = table
+                .into_par_iter()
+                .enumerate()
+                .map(|(slot_idx, sample_buffers)| -> Result<(usize, EncodedWindowChunk)> {
+                    let slot = &slots[slot_idx];
+                    if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
+                        return Ok((0, EncodedWindowChunk::default()));
+                    }
+                    genotype_and_encode_window_for_format(
+                        slot.contig_id,
+                        &slot.contig_name,
+                        &sample_buffers,
+                        slot.win_start,
+                        slot.win_end,
+                        slot.win_targets.as_deref(),
+                        Some(&ploidy_contexts[slot.batch_contig_idx]),
+                        &config.filter_config,
+                        &aggregator,
+                        output_format,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            genotype_encode_secs += t_geno.elapsed().as_secs_f64();
+            encoded
+        } else {
+            // Bounded-RAM SurrealKV fallback for massive cohorts exceeding `max_memtable_mb`
+            let t_ingest = Instant::now();
+            if fallback_store.is_none() {
+                fallback_store = Some(RegionStore::new_ephemeral(memtable_bytes)?);
+            }
+            let store = fallback_store.as_ref().unwrap();
+            let slot_has_variants: Vec<AtomicBool> =
+                (0..num_slots).map(|_| AtomicBool::new(false)).collect();
+
+            tasks.into_par_iter().try_for_each(|task| -> Result<()> {
+                let sparse_windows = read_sample_sub_region(
+                    task.sample,
+                    task.contig_name,
+                    task.sub_start,
+                    task.sub_end,
+                    task.window_size,
+                    task.target_intervals,
+                )?;
                 for (win_id, buf) in &sparse_windows {
-                    if !buf.variants.is_empty() && *win_id >= start_win && *win_id <= end_win {
-                        window_has_variants[(*win_id - start_win) as usize]
-                            .store(true, Ordering::Relaxed);
+                    if !buf.variants.is_empty() && *win_id >= task.region_start_win {
+                        let slot_idx =
+                            task.region_slot_base + (*win_id - task.region_start_win) as usize;
+                        if slot_idx < num_slots {
+                            slot_has_variants[slot_idx].store(true, Ordering::Relaxed);
+                        }
                     }
                 }
                 store.put_sparse_sample_windows(
-                    region.contig_id,
-                    sample.sample_id,
+                    task.contig_id,
+                    task.sample.sample_id,
                     &sparse_windows,
                 )?;
                 Ok(())
             })?;
+            ingest_parse_secs += t_ingest.elapsed().as_secs_f64();
 
-        // Phase 2: Parallel 100 kb Micro-Window prefix scan, allele unification, PL projection & BGZF compression
-        let window_ids: Vec<u32> = (start_win..=end_win).collect();
-        let encoded_windows: Vec<(usize, EncodedWindowChunk)> = window_ids
-            .into_par_iter()
-            .map(|win_id| -> Result<(usize, EncodedWindowChunk)> {
-                let offset = (win_id - start_win) as usize;
-                if !window_has_variants[offset].load(Ordering::Relaxed)
-                    || !region.window_overlaps_targets(win_id)
-                {
-                    return Ok((0, EncodedWindowChunk::default()));
-                }
+            let t_geno = Instant::now();
+            let encoded = (0..num_slots)
+                .into_par_iter()
+                .map(|slot_idx| -> Result<(usize, EncodedWindowChunk)> {
+                    let slot = &slots[slot_idx];
+                    if !slot_has_variants[slot_idx].load(Ordering::Relaxed)
+                        || !slot.overlaps_targets
+                    {
+                        return Ok((0, EncodedWindowChunk::default()));
+                    }
+                    let sample_buffers =
+                        store.load_window(slot.contig_id, slot.win_id, num_samples)?;
+                    genotype_and_encode_window_for_format(
+                        slot.contig_id,
+                        &slot.contig_name,
+                        &sample_buffers,
+                        slot.win_start,
+                        slot.win_end,
+                        slot.win_targets.as_deref(),
+                        Some(&ploidy_contexts[slot.batch_contig_idx]),
+                        &config.filter_config,
+                        &aggregator,
+                        output_format,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
 
-                let (win_start, win_end) = region.window_bounds(win_id);
-                let win_targets = region.window_target_intervals(win_id);
-                let sample_buffers =
-                    store.load_window(region.contig_id, win_id, cohort.samples.len())?;
-                let merged_records = genotype_window_with_config(
-                    &sample_buffers,
-                    win_start,
-                    win_end,
-                    win_targets.as_deref(),
-                    Some((&region.contig_name, &sample_names, &resolved_ploidy)),
-                    &config.filter_config,
-                    &aggregator,
-                );
-                if merged_records.is_empty() {
-                    return Ok((0, EncodedWindowChunk::default()));
-                }
-                let site_count = merged_records.len();
-                let encoded = encode_indexed_window_records_for_format(
-                    region.contig_id,
-                    &region.contig_name,
-                    &merged_records,
-                    output_format,
-                )?;
-                Ok((site_count, encoded))
-            })
-            .collect::<Result<Vec<_>>>()?;
+            for region in batch_regions {
+                let (r_start, r_end) = region.window_id_range();
+                store.clear_window_range(region.contig_id, r_start, r_end)?;
+            }
+            genotype_encode_secs += t_geno.elapsed().as_secs_f64();
+            encoded
+        };
 
-        // Phase 3: Ordered BGZF block concatenation, on-the-fly index update & teardown of `store`
-        for (site_count, chunk) in encoded_windows {
+        // Phase 3: Ordered BGZF block concatenation & on-the-fly index update
+        let t_write = Instant::now();
+        for (slot_idx, (site_count, chunk)) in encoded_windows.into_iter().enumerate() {
             total_variant_sites += site_count;
-            vcf_writer.write_encoded_window(&region.contig_name, &chunk)?;
+            vcf_writer.write_encoded_window(&slots[slot_idx].contig_name, &chunk)?;
         }
+        write_index_secs += t_write.elapsed().as_secs_f64();
     }
 
+    let t_finish = Instant::now();
     let output_index_path = vcf_writer.finish_with_index()?;
+    write_index_secs += t_finish.elapsed().as_secs_f64();
 
     Ok(MergeStats {
         num_samples: cohort.samples.len(),
@@ -203,6 +507,10 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         num_macro_regions: macro_regions.len(),
         total_variant_sites,
         output_index_path,
+        metadata_load_secs,
+        ingest_parse_secs,
+        genotype_encode_secs,
+        write_index_secs,
     })
 }
 
