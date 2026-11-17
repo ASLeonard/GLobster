@@ -47,21 +47,23 @@ GLobster is an original, clean-room Rust implementation built to scale to large 
 
 ### Build from Source
 
+Standard build (compiles for the current host CPU; safe to compile and run on older Intel login nodes):
+
 ```bash
 git clone https://github.com/ASLeonard/GLobster.git
 cd GLobster
 cargo build --release
 ```
 
-The compiled binary will be located at `target/release/globster` (or `target/zen4/globster` with `--profile zen4`).
+The compiled binary will be located at `target/release/globster`.
 
-`.cargo/config.toml` automatically configures `-C target-cpu=znver4` (AVX-512) for `x86_64-unknown-linux-gnu` builds, so running `cargo build --release` or `cargo build --profile zen4` on an older Intel HPC login node builds directly for AMD Zen 4 compute nodes.
-
-If you need a binary that also executes directly on older Intel login nodes without AVX-512, override the CPU target with `x86-64-v3` (AVX2):
+To cross-build for **AMD Zen 4 (AVX-512)** compute nodes from an older Intel login node without triggering `Illegal instruction` during proc-macro / `build.rs` execution on the login node, use the `build-zen4` alias configured in `.cargo/config.toml`:
 
 ```bash
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
+cargo build-zen4
 ```
+
+This passes `--target x86_64-unknown-linux-gnu` together with `target.x86_64-unknown-linux-gnu.rustflags=['-C', 'target-cpu=znver4']`, so Cargo keeps host `build.rs` scripts and proc-macros compiled for the login node while optimizing `target/x86_64-unknown-linux-gnu/zen4/globster` for Zen 4 compute nodes.
 
 To install it into your Cargo binary path (`~/.cargo/bin`):
 
