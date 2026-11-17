@@ -1,0 +1,5 @@
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=znver4"]
+
+[alias]
+build-zen4 = ["build", "--profile", "zen4", "--config", "build.rustflags=['-C', 'target-cpu=znver4']"]

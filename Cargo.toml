@@ -21,3 +21,10 @@ surrealkv = "1.0.0"
 tempfile = "3.14"
 thiserror = "2.0"
 tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.zen4]
+inherits = "release"
