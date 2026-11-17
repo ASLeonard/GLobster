@@ -9,7 +9,7 @@ GLobster is an original, clean-room Rust implementation built to scale to large 
 ## Features
 
 - **Exact `<*>`-Aware Genotype Likelihood (`PL`) Projection**
-  - Projects sample-local diploid and haploid `PL` vectors (`[REF, ALT_1, ..., ALT_m, <*>]`) into the unified cohort allele space `[REF, ALT_1, ..., ALT_K]` using VCF v4.2/v4.3 colexicographical indexing.
+  - Projects sample-local diploid and haploid `PL` vectors (`[REF, ALT_1, ..., ALT_m, <*>]`) into the unified cohort allele space `[REF, ALT_1, ..., ALT_K]` using VCF v4.5 colexicographical indexing.
   - Prunes uncalled candidate `ALT` alleles (recording them in `INFO/UNCALLED`), trims shared right-suffixes, and normalizes mixed SNPs/indels via local `REF` extension without requiring an external reference FASTA.
   - Projects overlapping spanning deletions (`*`) across downstream sites and window boundaries.
   - Preserves sample-called `GT` indices without re-calling genotypes, and enforces within-sample `FORMAT/PS` phase-set consistency across compound heterozygotes.
@@ -26,12 +26,12 @@ GLobster is an original, clean-room Rust implementation built to scale to large 
   - Supports site-level `FILTER` classification: `PASS`, `RefCall`, `LowQual` (`--min-qual`, `--min-aq`), `LowDP` (`--min-dp`), `LowCallRate` (`--min-call-rate`), and `Homopolymer` (`--max-homopolymer-alleles`).
 
 - **Sex Chromosomes, PARs & Haploid Contigs**
-  - Supports male/female/unknown sample sex maps or PLINK `.ped`/`.fam` files (`-S` / `--sex-map` / `--ped`), built-in `GRCh38` and `GRCh37` pseudoautosomal regions (`--genome-build`), custom PAR BED files (`--par-bed`), and haploid contig lists (`--haploid-contigs`, defaulting to `chrM,MT`).
+  - Supports male/female/unknown sample sex maps or PLINK `.ped`/`.fam` files (`-S` / `--sex-map` / `--ped`), custom PAR BED files (`--par-bed`), and explicit haploid contig lists (`--haploid-contigs`). No genome build, PAR coordinates, or mitochondrial haploidy are assumed unless explicitly provided, and `--sex-map` / `--haploid-contigs` rejects upstream gVCFs with diploid records in haploid regions instead of coercing calls.
 
 - **Bounded-Memory Macro-Region Architecture & Fast I/O**
   - Loads all sample `.tbi`/`.csi` indexes into memory once at startup, automatically skipping contigs with zero indexed chunks across the cohort, and reads exact compressed BGZF ranges via stateless positional `pread`s.
   - Processes one genomic **Macro-Region** (default 30 Mb) at a time using ephemeral `SurrealKV` staging (`100 kb` self-contained **Micro-Windows**) before resetting state, bounding both RAM and scratch disk usage.
-  - Emits BGZF-compressed VCF (`.vcf.gz` / `.bgz`), binary BCF v2.2 (`.bcf`), or uncompressed VCF (`.vcf`) with parallel worker compression and on-the-fly `.tbi`/`.csi` indexing.
+  - Emits BGZF-compressed VCF v4.5 (`.vcf.gz` / `.bgz`), binary BCF v2.2 (`.bcf`), or uncompressed VCF v4.5 (`.vcf`) with parallel worker compression and on-the-fly `.tbi`/`.csi` indexing.
 
 ---
 
@@ -49,7 +49,17 @@ cd GLobster
 cargo build --release
 ```
 
-The compiled binary will be located at `target/release/globster`. To install it into your Cargo binary path (`~/.cargo/bin`):
+The compiled binary will be located at `target/release/globster` (or `target/zen4/globster` with `--profile zen4`).
+
+`.cargo/config.toml` automatically configures `-C target-cpu=znver4` (AVX-512) for `x86_64-unknown-linux-gnu` builds, so running `cargo build --release` or `cargo build --profile zen4` on an older Intel HPC login node builds directly for AMD Zen 4 compute nodes.
+
+If you need a binary that also executes directly on older Intel login nodes without AVX-512, override the CPU target with `x86-64-v3` (AVX2):
+
+```bash
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
+```
+
+To install it into your Cargo binary path (`~/.cargo/bin`):
 
 ```bash
 cargo install --path .
@@ -91,7 +101,7 @@ globster -L gvcfs.txt -R targets.bed -o cohort.vcf.gz --csi
 globster \
   -L gvcfs.txt \
   --sex-map cohort.ped \
-  --genome-build GRCh38 \
+  --par-bed par.bed \
   --min-qual 20 \
   --min-aq 20 \
   --min-dp 10 \
@@ -111,10 +121,9 @@ globster \
 | `-o`, `--output <PATH>` | Output path (`.vcf.gz`, `.bgz`, `.bcf`, or `.vcf`) | *Required* |
 | `-r`, `--regions <REGIONS>` | Comma-separated target regions (`chr1`, `chr1:1000-2000`, `chr1:1000`, `chr1:1000-`) | All non-empty contigs |
 | `-R`, `--regions-file <FILE>` | BED file (0-based half-open) or region list file | — |
-| `-S`, `--sex-map`, `--ped <FILE>` | Sample sex map (`sample\tsex`) or 6-column PLINK `.ped`/`.fam` | Unknown sex |
-| `--genome-build <BUILD>` | Reference build (`GRCh38`/`hg38` or `GRCh37`/`hg19`) for `chrX`/`chrY` PAR1/PAR2 | — |
-| `--par-bed <FILE>` | Custom 0-based half-open BED defining PAR1/PAR2 intervals | — |
-| `--haploid-contigs <CONTIGS>` | Comma-separated always-haploid contigs | `chrM,MT` |
+| `-S`, `--sex-map`, `--ped <FILE>` | Sample sex map (`sample\tsex`) or 6-column PLINK `.ped`/`.fam` (requires sex-aware upstream gVCFs) | Unknown sex |
+| `--par-bed <FILE>` | Custom 0-based half-open BED defining PAR intervals on `chrX`/`chrY` | — |
+| `--haploid-contigs <CONTIGS>` | Comma-separated always-haploid contigs (requires haploid upstream gVCF records) | — |
 | `--min-qual <FLOAT>` | Minimum cohort `QUAL` for `PASS` (`LowQual` otherwise) | `0.0` |
 | `--min-aq <INT>` | Minimum max(`INFO/AQ`) for `PASS` (`LowQual` otherwise) | `0` (disabled) |
 | `--min-dp <INT>` | Minimum cohort `INFO/DP` for `PASS` (`LowDP` otherwise) | `0` (disabled) |

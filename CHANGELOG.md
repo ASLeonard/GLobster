@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Provenance & Clean-Room Statement
 
-`GLobster` is an original, **from-scratch** Rust implementation. No source code is copied, translated, or derived from existing gVCF merging tools (such as GLnexus, GATK GenomicsDBImport/CombineGVCFs, or `bcftools`). Domain conventions—such as VCF v4.2/v4.3 colexicographical `PL` indexing (`k(k+1)/2 + j`), symbolic `<*>` reference-confidence alleles, BGZF/Tabix/CSI indexing formats, and DeepVariant's `FORMAT` tag layout—follow their respective public specifications, while comparisons against tools like GLnexus are used strictly as external black-box benchmarks and behavioral reference points.
+`GLobster` is an original, **from-scratch** Rust implementation. No source code is copied, translated, or derived from existing gVCF merging tools (such as GLnexus, GATK GenomicsDBImport/CombineGVCFs, or `bcftools`). Domain conventions—such as VCF v4.5 / BCF v2.2 colexicographical `PL` indexing (`k(k+1)/2 + j`), symbolic `<*>` reference-confidence alleles, BGZF/Tabix/CSI indexing formats, and DeepVariant's `FORMAT` tag layout—follow their respective public specifications, while comparisons against tools like GLnexus are used strictly as external black-box benchmarks and behavioral reference points.
+
+---
+
+## [Unreleased]
+
+### Changed
+- **Explicit-Only Ploidy & Strict Upstream Validation (`src/ploidy.rs`, `src/lib.rs`, `src/main.rs`)**:
+  - Removed all built-in genome build presets (`--genome-build`, `GenomeBuild`), automatic contig-length/prefix PAR inference (`resolve_with_contigs`), and default `chrM`/`MT` haploid assumptions; `GLobster` now preserves native gVCF ploidy unless `--sex-map`, `--par-bed`, or `--haploid-contigs` is explicitly supplied.
+  - Added strict validation rejecting diploid upstream gVCF records in configured haploid regions (`--haploid-contigs` or male non-PAR `X`/`Y` when `--sex-map` is used) so non-sex-aware calls are never silently coerced to missing `.`.
+- **VCF v4.5 / BCF v2.2 Output & SoA Columnar Sample Storage (`src/genotyper.rs`, `src/writer.rs`)**:
+  - Upgraded population output to `##fileformat=VCFv4.5` (with BCF v2.2 §6.3.3.9 explicit first-allele `GT` phasing bits for phased diploid and called haploid calls).
+  - Refactored `MergedSiteRecord::samples` from AoS (`Vec<SampleGenotypeCall>`) to SIMD-friendly columnar Struct-of-Arrays (`SampleColumns`), enabling branchless SIMD width reductions, zero-copy `Int16`/`Int32` BCF emission, SIMD `Int16 -> Int8` narrowing, a `0/0` `RefBlock` VCF formatting fast path, and an `INFO/AQ` short-circuit when `PL[0] == 0`.
 
 ---
 
@@ -38,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **In-Memory Tabix/CSI Index Loader, Empty-Contig Skipping & Target Region Filtering (`src/index.rs`)**:
   - Automatic `.tbi` and `.csi` index loading (`LoadedIndex`) into memory, skipping empty contigs (`has_contig_data`, `active_contigs`) and querying coalesced BGZF virtual-offset ranges via stateless positional reads.
   - Target genomic interval and BED file filtering (`-r`/`--regions`, `-R`/`--regions-file`).
-- **Fast VCF/BCF2 Serializer, Parallel BGZF Block Compressor & On-the-Fly Indexer (`src/writer.rs`)**:
-  - Automatic output format detection for `.bcf` (BCF v2.2), `.vcf.gz`/`.bgz`, and `.vcf` with worker-thread BGZF compression and on-the-fly `.tbi`/`.csi` indexing.
+- **Fast VCF v4.5 / BCF v2.2 Serializer, Parallel BGZF Block Compressor & On-the-Fly Indexer (`src/writer.rs`)**:
+  - Automatic output format detection for `.bcf` (BCF v2.2), `.vcf.gz`/`.bgz`, and `.vcf` (VCF v4.5) with worker-thread BGZF compression and on-the-fly `.tbi`/`.csi` indexing.
 - **Parallel Pipeline Coordinator & CLI (`src/lib.rs`, `src/main.rs`)**:
   - End-to-end Rayon-parallel Macro-Region pipeline (`run_merge_pipeline`) and `globster` CLI supporting `-L`, `-o`, `-r`, `-R`, `-S`/`--ped`, `--genome-build`, `--par-bed`, `--haploid-contigs`, `--min-qual`, `--min-aq`, `--min-dp`, `--min-call-rate`, `--max-homopolymer-alleles`, `--csi`, `--no-index`, `-t`, `--macro-region-size`, `--window-size`, and `--memtable-mb`.
