@@ -1145,6 +1145,13 @@ pub fn compress_bgzf_chunk(uncompressed: &[u8]) -> Result<Vec<u8>> {
     Ok(writer.into_inner())
 }
 
+#[inline]
+fn shrink_excess_bgzf_capacity(bytes: &mut Vec<u8>) {
+    if bytes.capacity() > bytes.len().saturating_mul(2).max(65_536) {
+        bytes.shrink_to_fit();
+    }
+}
+
 /// Encodes and (for `.vcf.gz` / `.bcf`) BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a
 /// worker thread according to `output_format`, capturing each record's local BGZF virtual-position
 /// span for on-the-fly `.tbi`/`.csi` indexing.
@@ -1169,7 +1176,7 @@ pub fn encode_indexed_window_records_for_format(
         OutputFormat::VcfBgzf => {
             let approx_line_len = 64 + records[0].samples.len() * 28;
             let mut writer =
-                bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_line_len / 2 + 64));
+                bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_line_len / 6 + 1024));
             let mut line_buf = Vec::with_capacity(approx_line_len);
             let mut index_entries = Vec::with_capacity(records.len());
 
@@ -1189,7 +1196,8 @@ pub fn encode_indexed_window_records_for_format(
             }
 
             writer.flush()?;
-            let bytes = writer.into_inner();
+            let mut bytes = writer.into_inner();
+            shrink_excess_bgzf_capacity(&mut bytes);
             Ok(EncodedWindowChunk {
                 bytes,
                 index_entries,
@@ -1198,7 +1206,7 @@ pub fn encode_indexed_window_records_for_format(
         OutputFormat::Bcf => {
             let approx_rec_len = 64 + records[0].samples.len() * 20;
             let mut writer =
-                bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_rec_len / 2 + 64));
+                bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_rec_len / 6 + 1024));
             let mut rec_buf = Vec::with_capacity(approx_rec_len);
             let mut index_entries = Vec::with_capacity(records.len());
 
@@ -1218,7 +1226,8 @@ pub fn encode_indexed_window_records_for_format(
             }
 
             writer.flush()?;
-            let bytes = writer.into_inner();
+            let mut bytes = writer.into_inner();
+            shrink_excess_bgzf_capacity(&mut bytes);
             Ok(EncodedWindowChunk {
                 bytes,
                 index_entries,
@@ -1284,7 +1293,7 @@ fn encode_site_slice_for_format<A: FormatAggregator>(
         OutputFormat::VcfBgzf => {
             let approx_line_len = 64 + sample_windows.len() * 28;
             let mut writer = bgzf::io::Writer::new(Vec::with_capacity(
-                sites_slice.len().max(1) * approx_line_len / 2 + 64,
+                sites_slice.len().max(1) * approx_line_len / 6 + 1024,
             ));
             let mut line_buf = Vec::with_capacity(approx_line_len);
             let mut index_entries = Vec::with_capacity(sites_slice.len());
@@ -1314,7 +1323,8 @@ fn encode_site_slice_for_format<A: FormatAggregator>(
                 return Ok((0, EncodedWindowChunk::default()));
             }
             writer.flush()?;
-            let bytes = writer.into_inner();
+            let mut bytes = writer.into_inner();
+            shrink_excess_bgzf_capacity(&mut bytes);
             Ok((
                 site_count,
                 EncodedWindowChunk {
@@ -1326,7 +1336,7 @@ fn encode_site_slice_for_format<A: FormatAggregator>(
         OutputFormat::Bcf => {
             let approx_rec_len = 64 + sample_windows.len() * 20;
             let mut writer = bgzf::io::Writer::new(Vec::with_capacity(
-                sites_slice.len().max(1) * approx_rec_len / 2 + 64,
+                sites_slice.len().max(1) * approx_rec_len / 6 + 1024,
             ));
             let mut rec_buf = Vec::with_capacity(approx_rec_len);
             let mut index_entries = Vec::with_capacity(sites_slice.len());
@@ -1356,7 +1366,8 @@ fn encode_site_slice_for_format<A: FormatAggregator>(
                 return Ok((0, EncodedWindowChunk::default()));
             }
             writer.flush()?;
-            let bytes = writer.into_inner();
+            let mut bytes = writer.into_inner();
+            shrink_excess_bgzf_capacity(&mut bytes);
             Ok((
                 site_count,
                 EncodedWindowChunk {

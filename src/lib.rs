@@ -109,19 +109,21 @@ const SUB_REGION_WINDOWS: u32 = 32;
 const EST_BYTES_PER_SAMPLE_WINDOW: usize = 128 * 1024;
 
 #[inline]
-fn trim_allocator_memory() {
+fn trim_allocator_memory(force: bool) {
     unsafe extern "C" {
         fn mi_collect(force: bool);
     }
     rayon::broadcast(|_| unsafe {
-        mi_collect(true);
+        mi_collect(force);
     });
     unsafe {
-        mi_collect(true);
+        mi_collect(force);
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        let _ = libc::malloc_trim(0);
+    if force {
+        unsafe {
+            let _ = libc::malloc_trim(0);
+        }
     }
 }
 
@@ -163,6 +165,52 @@ fn format_memory_usage() -> String {
                 }
                 (None, None) => {}
             }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        unsafe extern "C" {
+            fn mi_process_info(
+                elapsed_msecs: *mut usize,
+                user_msecs: *mut usize,
+                system_msecs: *mut usize,
+                current_rss: *mut usize,
+                peak_rss: *mut usize,
+                current_commit: *mut usize,
+                peak_commit: *mut usize,
+                page_faults: *mut usize,
+            );
+        }
+        let mut elapsed = 0usize;
+        let mut user = 0usize;
+        let mut sys = 0usize;
+        let mut current_rss = 0usize;
+        let mut peak_rss = 0usize;
+        let mut current_commit = 0usize;
+        let mut peak_commit = 0usize;
+        let mut page_faults = 0usize;
+        unsafe {
+            mi_process_info(
+                &mut elapsed,
+                &mut user,
+                &mut sys,
+                &mut current_rss,
+                &mut peak_rss,
+                &mut current_commit,
+                &mut peak_commit,
+                &mut page_faults,
+            );
+        }
+        if current_rss > 0 && peak_rss > 0 {
+            return format!(
+                ", rss={:.0} MiB (peak={:.0} MiB)",
+                current_rss as f64 / (1024.0 * 1024.0),
+                peak_rss as f64 / (1024.0 * 1024.0)
+            );
+        }
+        if peak_rss > 0 {
+            return format!(", peak={:.0} MiB", peak_rss as f64 / (1024.0 * 1024.0));
         }
     }
 
@@ -417,7 +465,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             rayon::current_num_threads()
         );
     }
-    let cohort = load_cohort_metadata(&config.input_gvcfs)?;
+    let mut cohort = load_cohort_metadata(&config.input_gvcfs)?;
     let active_contigs = cohort.active_contigs();
     let macro_regions = plan_macro_regions_with_targets(
         &active_contigs,
@@ -489,7 +537,14 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         macro_regions.clone()
     };
     let exec_regions = split_regions_for_batch_budget(&exec_source_regions, max_batch_windows);
+    drop(exec_source_regions);
     let batches = build_macro_batches(&exec_regions, max_batch_windows);
+    let mut last_batch_for_contig: HashMap<&str, usize> = HashMap::with_capacity(active_contigs.len());
+    for (idx, batch_regions) in batches.iter().enumerate() {
+        for region in *batch_regions {
+            last_batch_for_contig.insert(region.contig_name.as_str(), idx);
+        }
+    }
     let total_batches = batches.len();
     let total_planned_windows: usize = exec_regions
         .iter()
@@ -499,6 +554,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         })
         .sum();
     let mut completed_windows = 0usize;
+
+    trim_allocator_memory(true);
 
     if config.verbose {
         let cached_fds = cohort.samples.iter().filter(|s| s.file.is_some()).count();
@@ -779,7 +836,16 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         let batch_write_secs = t_write.elapsed().as_secs_f64();
         write_index_secs += batch_write_secs;
         completed_windows += num_slots;
-        trim_allocator_memory();
+
+        let mut evicted_any_contig = false;
+        for region in batch_regions {
+            if last_batch_for_contig.get(region.contig_name.as_str()).copied() == Some(batch_idx) {
+                last_batch_for_contig.remove(region.contig_name.as_str());
+                cohort.evict_contig(&region.contig_name);
+                evicted_any_contig = true;
+            }
+        }
+        trim_allocator_memory(evicted_any_contig || (batch_idx + 1) % 32 == 0);
 
         if config.verbose {
             let pct_after = if total_planned_windows > 0 {

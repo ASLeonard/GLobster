@@ -12,42 +12,290 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use noodles::bgzf;
 use noodles::core::Position;
-use noodles::core::region::Interval;
-use noodles::csi::{self, BinningIndex, binning_index::index::reference_sequence::bin::Chunk};
+use noodles::csi::{
+    self, BinningIndex,
+    binning_index::index::{
+        Header as CsiIndexHeader, ReferenceSequence as CsiReferenceSequence,
+        reference_sequence::{
+            bin::Chunk,
+            index::{BinnedIndex, LinearIndex},
+        },
+    },
+};
 use noodles::tabix;
 use rayon::prelude::*;
 
 use crate::parser::{ParsedGvcfRecord, RegionWindowPacker, find_byte, parse_gvcf_line_after_chrom};
 use crate::schema::PackedWindowBuffer;
 
-/// In-memory representation of a sample's `.tbi` or `.csi` index.
-/// Keeping the index in memory (~50-100 KB per sample) avoids opening index file descriptors
-/// during parallel macro-region sweeps.
+#[inline]
+fn reg2bin_0based(beg: usize, end_inclusive: usize, min_shift: u8, depth: u8) -> usize {
+    let mut l = depth;
+    let mut s = min_shift;
+    let mut t = ((1usize << (u32::from(depth) * 3)) - 1) / 7;
+
+    while l > 0 {
+        if (beg >> s) == (end_inclusive >> s) {
+            return t + (beg >> s);
+        }
+        l -= 1;
+        s += 3;
+        t -= 1usize << (u32::from(l) * 3);
+    }
+
+    0
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompactBin {
+    bin_id: u32,
+    chunk_offset: u32,
+    chunk_len: u32,
+    lo_offset: bgzf::VirtualPosition,
+}
+
 #[derive(Debug, Clone)]
-pub enum LoadedIndex {
-    Tabix(tabix::Index),
-    Csi(csi::Index),
+struct CompactContigIndex {
+    bins: Box<[CompactBin]>,
+    chunks: Box<[Chunk]>,
+    linear_index: Box<[bgzf::VirtualPosition]>,
+    is_tabix: bool,
+}
+
+impl CompactContigIndex {
+    fn from_sequence<I, F>(rs: &CsiReferenceSequence<I>, lo_lookup: F, is_tabix: bool) -> Option<Self>
+    where
+        I: csi::binning_index::index::reference_sequence::Index,
+        F: Fn(&I, usize) -> bgzf::VirtualPosition,
+    {
+        if rs.bins().is_empty() {
+            return None;
+        }
+        let mut sorted_bins: Vec<(usize, &_)> =
+            rs.bins().iter().map(|(&id, b)| (id, b)).collect();
+        sorted_bins.sort_unstable_by_key(|(id, _)| *id);
+
+        let total_chunks: usize = sorted_bins.iter().map(|(_, b)| b.chunks().len()).sum();
+        let mut bins = Vec::with_capacity(sorted_bins.len());
+        let mut chunks = Vec::with_capacity(total_chunks);
+        let idx_data = rs.index();
+
+        for (bin_id, bin) in sorted_bins {
+            let offset = chunks.len();
+            let bin_chunks = bin.chunks();
+            chunks.extend_from_slice(bin_chunks);
+            bins.push(CompactBin {
+                bin_id: u32::try_from(bin_id).ok()?,
+                chunk_offset: u32::try_from(offset).ok()?,
+                chunk_len: u32::try_from(bin_chunks.len()).ok()?,
+                lo_offset: lo_lookup(idx_data, bin_id),
+            });
+        }
+
+        Some(Self {
+            bins: bins.into_boxed_slice(),
+            chunks: chunks.into_boxed_slice(),
+            linear_index: Box::default(),
+            is_tabix,
+        })
+    }
+
+    fn from_tabix(rs: &CsiReferenceSequence<LinearIndex>) -> Option<Self> {
+        let mut compact = Self::from_sequence(
+            rs,
+            |_, _| bgzf::VirtualPosition::default(),
+            true,
+        )?;
+        compact.linear_index = rs.index().clone().into_boxed_slice();
+        Some(compact)
+    }
+
+    fn from_csi(rs: &CsiReferenceSequence<BinnedIndex>) -> Option<Self> {
+        Self::from_sequence(
+            rs,
+            |binned, bin_id| binned.get(&bin_id).copied().unwrap_or_default(),
+            false,
+        )
+    }
+
+    #[inline]
+    fn min_offset(&self, min_shift: u8, depth: u8, beg_0based: usize) -> bgzf::VirtualPosition {
+        if self.is_tabix {
+            return self
+                .linear_index
+                .get(beg_0based >> u32::from(min_shift))
+                .copied()
+                .unwrap_or_default();
+        }
+        let mut bin_id = reg2bin_0based(beg_0based, beg_0based, min_shift, depth);
+        loop {
+            if let Ok(bin_u32) = u32::try_from(bin_id)
+                && let Ok(i) = self.bins.binary_search_by_key(&bin_u32, |b| b.bin_id)
+            {
+                return self.bins[i].lo_offset;
+            }
+            if bin_id == 0 {
+                break;
+            }
+            bin_id = (bin_id - 1) >> 3;
+        }
+        bgzf::VirtualPosition::default()
+    }
+
+    fn query(
+        &self,
+        min_shift: u8,
+        depth: u8,
+        start_1based: u32,
+        end_1based: u32,
+    ) -> Result<Vec<Chunk>> {
+        let max_pos = 1usize
+            .checked_shl(u32::from(min_shift) + 3 * u32::from(depth))
+            .unwrap_or(usize::MAX);
+        let beg = (start_1based.max(1) as usize) - 1;
+        let end = (end_1based.max(start_1based.max(1)) as usize)
+            .min(max_pos)
+            .saturating_sub(1);
+        if beg > end {
+            return Ok(Vec::new());
+        }
+
+        let min_offset = self.min_offset(min_shift, depth, beg);
+        let mut raw_chunks = Vec::new();
+
+        let mut l = 0u8;
+        let mut t = 0usize;
+        let mut s = u32::from(min_shift) + u32::from(depth) * 3;
+        while l <= depth {
+            let b = u32::try_from(t + (beg >> s)).unwrap_or(u32::MAX);
+            let e = u32::try_from(t + (end >> s)).unwrap_or(u32::MAX);
+
+            let lo = self.bins.partition_point(|bin| bin.bin_id < b);
+            let hi = self.bins[lo..].partition_point(|bin| bin.bin_id <= e) + lo;
+            for bin in &self.bins[lo..hi] {
+                let start_idx = bin.chunk_offset as usize;
+                let end_idx = start_idx + bin.chunk_len as usize;
+                for &chunk in &self.chunks[start_idx..end_idx] {
+                    if chunk.end() > min_offset {
+                        raw_chunks.push(chunk);
+                    }
+                }
+            }
+
+            if l == depth {
+                break;
+            }
+            s -= 3;
+            t += 1usize << (u32::from(l) * 3);
+            l += 1;
+        }
+
+        Ok(coalesce_chunks(&mut raw_chunks))
+    }
+}
+
+/// Compact in-memory representation of a sample's `.tbi` or `.csi` index.
+/// Contigs store flattened, contiguous arrays (`CompactBin`, `Chunk`, `LinearIndex`) rather than
+/// per-bin heap allocations, and completed contigs are evicted incrementally via [`Self::evict_contig`].
+#[derive(Debug, Clone)]
+pub struct LoadedIndex {
+    min_shift: u8,
+    depth: u8,
+    contig_names: Vec<String>,
+    contigs: HashMap<String, CompactContigIndex>,
 }
 
 impl LoadedIndex {
-    /// Automatically detects and loads `<vcf_path>.tbi` or `<vcf_path>.csi`.
+    fn from_index_parts<I, F>(
+        min_shift: u8,
+        depth: u8,
+        header: Option<&CsiIndexHeader>,
+        reference_sequences: &[CsiReferenceSequence<I>],
+        convert: F,
+    ) -> Self
+    where
+        I: csi::binning_index::index::reference_sequence::Index,
+        F: Fn(&CsiReferenceSequence<I>) -> Option<CompactContigIndex>,
+    {
+        let contig_names: Vec<String> = header
+            .map(|h| {
+                h.reference_sequence_names()
+                    .iter()
+                    .map(|b| String::from_utf8_lossy(b.as_ref()).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut contigs = HashMap::new();
+        for (ref_seq_id, rs) in reference_sequences.iter().enumerate() {
+            if let Some(name) = contig_names.get(ref_seq_id)
+                && let Some(compact) = convert(rs)
+            {
+                contigs.insert(name.clone(), compact);
+            }
+        }
+        contigs.shrink_to_fit();
+        Self {
+            min_shift,
+            depth,
+            contig_names,
+            contigs,
+        }
+    }
+
+    /// Automatically detects, reads, and compacts `<vcf_path>.tbi` or `<vcf_path>.csi`.
     pub fn load_for_vcf(vcf_path: &Path) -> Result<Self> {
         let mut tbi_os = vcf_path.as_os_str().to_os_string();
         tbi_os.push(".tbi");
         let tbi_path = PathBuf::from(tbi_os);
         if tbi_path.exists() {
-            let idx = tabix::fs::read(&tbi_path)
+            let file = File::open(&tbi_path)
+                .with_context(|| format!("failed to open tabix index {}", tbi_path.display()))?;
+            let idx = tabix::io::Reader::new(&file)
+                .read_index()
                 .with_context(|| format!("failed to read tabix index {}", tbi_path.display()))?;
-            return Ok(LoadedIndex::Tabix(idx));
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let _ = libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    0,
+                    0,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+            return Ok(Self::from_index_parts(
+                idx.min_shift(),
+                idx.depth(),
+                idx.header(),
+                idx.reference_sequences(),
+                CompactContigIndex::from_tabix,
+            ));
         }
 
         let mut csi_os = vcf_path.as_os_str().to_os_string();
         csi_os.push(".csi");
         let csi_path = PathBuf::from(csi_os);
         if csi_path.exists() {
-            let idx = csi::fs::read(&csi_path)
+            let file = File::open(&csi_path)
+                .with_context(|| format!("failed to open CSI index {}", csi_path.display()))?;
+            let idx = csi::io::Reader::new(&file)
+                .read_index()
                 .with_context(|| format!("failed to read CSI index {}", csi_path.display()))?;
-            return Ok(LoadedIndex::Csi(idx));
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let _ = libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    0,
+                    0,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+            return Ok(Self::from_index_parts(
+                idx.min_shift(),
+                idx.depth(),
+                idx.header(),
+                idx.reference_sequences(),
+                CompactContigIndex::from_csi,
+            ));
         }
 
         bail!(
@@ -60,45 +308,17 @@ impl LoadedIndex {
 
     /// Returns the ordered list of reference sequence names stored in this index header, if present.
     pub fn reference_sequence_names(&self) -> Vec<String> {
-        let header = match self {
-            LoadedIndex::Tabix(idx) => idx.header(),
-            LoadedIndex::Csi(idx) => idx.header(),
-        };
-        match header {
-            Some(h) => h
-                .reference_sequence_names()
-                .iter()
-                .map(|b| String::from_utf8_lossy(b.as_ref()).into_owned())
-                .collect(),
-            None => Vec::new(),
-        }
+        self.contig_names.clone()
     }
 
     /// Returns true if this index contains at least one non-empty bin for `contig_name`.
     pub fn has_contig_data(&self, contig_name: &str) -> bool {
-        let header = match self {
-            LoadedIndex::Tabix(idx) => idx.header(),
-            LoadedIndex::Csi(idx) => idx.header(),
-        };
-        let Some(header) = header else {
-            return false;
-        };
-        let Some(ref_seq_id) = header
-            .reference_sequence_names()
-            .get_index_of(contig_name.as_bytes())
-        else {
-            return false;
-        };
-        match self {
-            LoadedIndex::Tabix(idx) => idx
-                .reference_sequences()
-                .get(ref_seq_id)
-                .is_some_and(|rs| !rs.bins().is_empty()),
-            LoadedIndex::Csi(idx) => idx
-                .reference_sequences()
-                .get(ref_seq_id)
-                .is_some_and(|rs| !rs.bins().is_empty()),
-        }
+        self.contigs.contains_key(contig_name)
+    }
+
+    /// Evicts in-memory index structures for `contig_name` after that contig finishes processing.
+    pub fn evict_contig(&mut self, contig_name: &str) {
+        self.contigs.remove(contig_name);
     }
 
     /// Queries the index for coalesced BGZF virtual-offset chunks overlapping `[start_1based, end_1based]`.
@@ -109,32 +329,10 @@ impl LoadedIndex {
         start_1based: u32,
         end_1based: u32,
     ) -> Result<Vec<Chunk>> {
-        let header = match self {
-            LoadedIndex::Tabix(idx) => idx.header(),
-            LoadedIndex::Csi(idx) => idx.header(),
-        };
-        let Some(header) = header else {
-            return Ok(Vec::new());
-        };
-        let Some(ref_seq_id) = header
-            .reference_sequence_names()
-            .get_index_of(contig_name.as_bytes())
-        else {
-            return Ok(Vec::new());
-        };
-
-        let start_pos = Position::try_from(start_1based.max(1) as usize)
-            .map_err(|e| anyhow!("invalid start position {}: {}", start_1based, e))?;
-        let end_pos = Position::try_from(end_1based.max(start_1based.max(1)) as usize)
-            .map_err(|e| anyhow!("invalid end position {}: {}", end_1based, e))?;
-        let interval = Interval::from(start_pos..=end_pos);
-
-        let mut chunks = match self {
-            LoadedIndex::Tabix(idx) => idx.query(ref_seq_id, interval)?,
-            LoadedIndex::Csi(idx) => idx.query(ref_seq_id, interval)?,
-        };
-
-        Ok(coalesce_chunks(&mut chunks))
+        match self.contigs.get(contig_name) {
+            Some(contig) => contig.query(self.min_shift, self.depth, start_1based, end_1based),
+            None => Ok(Vec::new()),
+        }
     }
 }
 
@@ -241,6 +439,13 @@ impl CohortMetadata {
             })
             .cloned()
             .collect()
+    }
+
+    /// Evicts cached index structures for `contig_name` across all samples once processed.
+    pub fn evict_contig(&mut self, contig_name: &str) {
+        for sample in &mut self.samples {
+            sample.index.evict_contig(contig_name);
+        }
     }
 }
 
@@ -622,6 +827,12 @@ pub fn load_cohort_metadata(vcf_paths: &[PathBuf]) -> Result<CohortMetadata> {
             let file = File::open(path)
                 .with_context(|| format!("failed to open gVCF {}", path.display()))?;
             let (sample_name, header_contigs) = inspect_gvcf_header_from_file(&file, path)?;
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let fd = file.as_raw_fd();
+                let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+                let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_RANDOM);
+            }
             let cached_file = if cache_fds {
                 Some(Arc::new(file))
             } else {
