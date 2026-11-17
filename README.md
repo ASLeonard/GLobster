@@ -33,6 +33,10 @@ GLobster is an original, clean-room Rust implementation built to scale to large 
   - Processes one genomic **Macro-Region** (default 30 Mb) at a time using ephemeral `SurrealKV` staging (`100 kb` self-contained **Micro-Windows**) before resetting state, bounding both RAM and scratch disk usage.
   - Emits BGZF-compressed VCF (`.vcf.gz` / `.bgz`), binary BCF v2.2 (`.bcf`), or uncompressed VCF (`.vcf`) with parallel worker compression and on-the-fly `.tbi`/`.csi` indexing.
 
+- **Incremental `N+M` Cohort Updates (`--pVCF` / `--pvcf`)**
+  - Accepts an existing indexed population VCF/BCF via `--pVCF` (`--pvcf`) alongside gVCFs, updating unchanged cohort sites in $O(M)$ time directly from the pVCF.
+  - Automatically selects **Exact Sparse Lookup Mode** (querying existing sample `.g.vcf.gz` files via `.tbi`/`.csi` only on windows/intervals with novel sites or novel alleles) when existing gVCFs are included, or **Fast pVCF-Only Mode** (reconstructing existing alleles from the pVCF and setting omitted existing samples to `./.` at brand-new sites) when only new gVCFs are passed.
+
 ---
 
 ## Installation
@@ -73,6 +77,18 @@ Or pass a file list (one gVCF path per line, `#` comments allowed) for large coh
 globster -L gvcfs.txt -o cohort.vcf.gz
 ```
 
+### Incremental Cohort Update (`N+1` / `N+M`)
+
+Pass an existing indexed cohort VCF/BCF with `--pVCF` (`--pvcf`). `GLobster` automatically detects whether existing samples' gVCFs are present:
+
+```bash
+# Exact sparse update (existing + new gVCFs: queries old gVCFs only on novel sites/alleles)
+globster --pVCF cohort_N.vcf.gz -L all_N_plus_M_gvcfs.txt -o cohort_N_plus_M.vcf.gz
+
+# Fast pVCF-only update (only new gVCFs: zero random I/O on old gVCFs; ./. at brand-new sites)
+globster --pVCF cohort_N.bcf new_sample1.g.vcf.gz new_sample2.g.vcf.gz -o cohort_N_plus_M.bcf
+```
+
 ### BCF Output & Target Regions
 
 Output format is inferred automatically from the `-o` extension (`.vcf.gz`/`.bgz`, `.bcf`, or `.vcf`):
@@ -109,6 +125,7 @@ globster \
 | `[GVCF]...` | Positional paths to indexed single-sample `.g.vcf.gz` files | — |
 | `-L`, `--file-list <FILE>` | Text file with one `.g.vcf.gz` path per line | — |
 | `-o`, `--output <PATH>` | Output path (`.vcf.gz`, `.bgz`, `.bcf`, or `.vcf`) | *Required* |
+| `--pvcf`, `--pVCF <PATH>` | Existing indexed population VCF/BCF (`.vcf.gz`/`.bgz`/`.bcf`) for incremental `N+M` updates | — |
 | `-r`, `--regions <REGIONS>` | Comma-separated target regions (`chr1`, `chr1:1000-2000`, `chr1:1000`, `chr1:1000-`) | All non-empty contigs |
 | `-R`, `--regions-file <FILE>` | BED file (0-based half-open) or region list file | — |
 | `-S`, `--sex-map`, `--ped <FILE>` | Sample sex map (`sample\tsex`) or 6-column PLINK `.ped`/`.fam` | Unknown sex |

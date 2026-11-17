@@ -26,6 +26,10 @@ struct Cli {
     #[arg(short = 'o', long = "output", value_name = "PATH")]
     output: PathBuf,
 
+    /// Optional existing indexed population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`) for incremental `N+M` cohort updates.
+    #[arg(long = "pvcf", visible_alias = "pVCF", value_name = "PATH")]
+    pvcf: Option<PathBuf>,
+
     /// Restrict merge to comma-separated target genomic regions (e.g., `chr1`, `chr1:1000-2000`, `chr1:1000,chr2:500-900`).
     #[arg(short = 'r', long = "regions", value_name = "REGIONS")]
     regions: Option<String>,
@@ -192,6 +196,7 @@ fn main() -> Result<()> {
     let config = MergeConfig {
         input_gvcfs,
         output_vcf: cli.output.clone(),
+        base_pvcf: cli.pvcf.clone(),
         index_format,
         target_regions,
         ploidy_config,
@@ -334,5 +339,28 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_cli_pvcf_flag_and_alias_parsing() {
+        let cli_lower = Cli::parse_from([
+            "globster",
+            "--pvcf",
+            "/tmp/cohort_n.vcf.gz",
+            "/tmp/new_sample.g.vcf.gz",
+            "-o",
+            "/tmp/cohort_n1.vcf.gz",
+        ]);
+        assert_eq!(cli_lower.pvcf, Some(PathBuf::from("/tmp/cohort_n.vcf.gz")));
+
+        let cli_alias = Cli::parse_from([
+            "globster",
+            "--pVCF",
+            "/tmp/cohort_n.bcf",
+            "/tmp/new_sample.g.vcf.gz",
+            "-o",
+            "/tmp/cohort_n1.bcf",
+        ]);
+        assert_eq!(cli_alias.pvcf, Some(PathBuf::from("/tmp/cohort_n.bcf")));
     }
 }

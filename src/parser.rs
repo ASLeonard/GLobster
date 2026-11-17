@@ -193,7 +193,7 @@ pub fn parse_gvcf_line<'a>(line: &'a [u8]) -> Result<Option<ParsedGvcfRecord<'a>
 }
 
 #[inline]
-fn parse_filter_status(filter_col: &[u8]) -> FilterStatus {
+pub(crate) fn parse_filter_status(filter_col: &[u8]) -> FilterStatus {
     match filter_col {
         b"PASS" | b"." => FilterStatus::Pass,
         b"RefCall" => FilterStatus::RefCall,
@@ -340,7 +340,7 @@ fn parse_ref_block(
 }
 
 #[inline]
-fn parse_ad_slice(v: &[u8], ad: &mut SmallVec<[u16; 3]>) {
+pub(crate) fn parse_ad_slice(v: &[u8], ad: &mut SmallVec<[u16; 3]>) {
     if v != b"." && !v.is_empty() {
         for item in v.split(|&b| b == b',') {
             ad.push(parse_u16_clamped(item).unwrap_or(0));
@@ -349,7 +349,7 @@ fn parse_ad_slice(v: &[u8], ad: &mut SmallVec<[u16; 3]>) {
 }
 
 #[inline]
-fn parse_vaf_slice(v: &[u8], vaf: &mut SmallVec<[f32; 2]>) {
+pub(crate) fn parse_vaf_slice(v: &[u8], vaf: &mut SmallVec<[f32; 2]>) {
     if v != b"." && !v.is_empty() {
         for item in v.split(|&b| b == b',') {
             vaf.push(parse_f32_fast(item).unwrap_or(0.0));
@@ -358,7 +358,7 @@ fn parse_vaf_slice(v: &[u8], vaf: &mut SmallVec<[f32; 2]>) {
 }
 
 #[inline]
-fn parse_pl_slice(v: &[u8], pl: &mut SmallVec<[u16; 6]>) {
+pub(crate) fn parse_pl_slice(v: &[u8], pl: &mut SmallVec<[u16; 6]>) {
     if v != b"." && !v.is_empty() {
         for item in v.split(|&b| b == b',') {
             pl.push(parse_u16_clamped(item).unwrap_or(0));

@@ -204,6 +204,36 @@ pub fn unify_window_sites(
     unify_window_sites_filtered(sample_windows, window_start, window_end, None)
 }
 
+/// Formats a pruned uncalled candidate allele `(sample_ref, sample_alt)` relative to
+/// `cohort_ref` for `INFO/UNCALLED`.
+#[inline]
+pub(crate) fn format_uncalled_alt(
+    s_ref: &[u8],
+    s_alt: &[u8],
+    cohort_ref: &[u8],
+) -> AlleleBytes {
+    if s_alt.starts_with(b"<") || s_alt == b"*" {
+        return AlleleBytes::from_slice(s_alt);
+    }
+    let min_len = s_ref.len().min(s_alt.len());
+    let mut trim = 0;
+    while trim + 1 < min_len && s_ref[s_ref.len() - 1 - trim] == s_alt[s_alt.len() - 1 - trim] {
+        trim += 1;
+    }
+    let min_ref = &s_ref[..s_ref.len() - trim];
+    let min_alt = &s_alt[..s_alt.len() - trim];
+    if min_ref.len() <= cohort_ref.len() && cohort_ref.starts_with(min_ref) {
+        normalize_allele(min_ref, min_alt, cohort_ref)
+    } else {
+        // Uncalled deletion spanning beyond the trimmed `cohort_ref`
+        let mut desc = AlleleBytes::with_capacity(min_ref.len() + 1 + min_alt.len());
+        desc.extend_from_slice(min_ref);
+        desc.push(b'>');
+        desc.extend_from_slice(min_alt);
+        desc
+    }
+}
+
 /// Discovers and unifies cohort variant sites within `[window_start, window_end]`, optionally
 /// filtering emitted sites to those whose reference span `[pos, end_pos()]` overlaps at least
 /// one interval in `target_intervals`.
@@ -357,33 +387,8 @@ pub fn unify_window_sites_with_ploidy(
                     }
 
                     // Minimally right-trim `(r.ref_allele, alt)` before formatting for `INFO/UNCALLED`
-                    let s_ref = r.ref_allele.as_slice();
-                    let s_alt = alt.as_slice();
                     let formatted_uncalled =
-                        if s_alt.starts_with(b"<") || s_alt == b"*" {
-                            AlleleBytes::from_slice(s_alt)
-                        } else {
-                            let min_len = s_ref.len().min(s_alt.len());
-                            let mut trim = 0;
-                            while trim + 1 < min_len
-                                && s_ref[s_ref.len() - 1 - trim] == s_alt[s_alt.len() - 1 - trim]
-                            {
-                                trim += 1;
-                            }
-                            let min_ref = &s_ref[..s_ref.len() - trim];
-                            let min_alt = &s_alt[..s_alt.len() - trim];
-                            if min_ref.len() <= cohort_ref.len() && cohort_ref.starts_with(min_ref) {
-                                normalize_allele(min_ref, min_alt, &cohort_ref)
-                            } else {
-                                // Uncalled deletion spanning beyond the trimmed `cohort_ref`
-                                let mut desc =
-                                    AlleleBytes::with_capacity(min_ref.len() + 1 + min_alt.len());
-                                desc.extend_from_slice(min_ref);
-                                desc.push(b'>');
-                                desc.extend_from_slice(min_alt);
-                                desc
-                            }
-                        };
+                        format_uncalled_alt(&r.ref_allele, alt, &cohort_ref);
 
                     if !uncalled_alts.contains(&formatted_uncalled) {
                         uncalled_alts.push(formatted_uncalled);
