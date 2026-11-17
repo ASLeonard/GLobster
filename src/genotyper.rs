@@ -132,6 +132,304 @@ impl SampleGenotypeCall {
     }
 }
 
+/// BCF v2.2 `Int16` missing sentinel (`-32768`, `0x8000` as `u16`).
+pub const BCF_U16_MISSING: u16 = 0x8000;
+/// BCF v2.2 `Int16` end-of-vector sentinel (`-32767`, `0x8001` as `u16`).
+pub const BCF_U16_EOV: u16 = 0x8001;
+/// Sentinel in `SampleColumns::ft` indicating missing (`None` / `.`).
+pub const SOA_FT_MISSING: u8 = u8::MAX;
+
+/// Structure-of-Arrays (SoA) per-sample genotype column storage for a [`MergedSiteRecord`].
+///
+/// Storing sample `FORMAT` fields in contiguous columnar buffers matches BCF v2.2's on-disk
+/// columnar layout directly, eliminates per-sample heap indirections, and enables SIMD
+/// auto-vectorization for width detection, narrowing, and serialization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleColumns {
+    pub num_samples: usize,
+    pub ad_stride: usize,
+    pub vaf_stride: usize,
+    pub pl_stride: usize,
+    pub gt0: Vec<GenotypeAllele>,
+    pub gt1: Vec<GenotypeAllele>,
+    pub phased: Vec<u8>,
+    pub ft: Vec<u8>,
+    pub gq: Vec<i16>,
+    pub dp: Vec<i32>,
+    pub min_dp: Vec<i32>,
+    pub ps: Vec<i32>,
+    pub ad_data: Vec<u16>,
+    pub ad_len: Vec<u8>,
+    pub vaf_data: Vec<f32>,
+    pub vaf_len: Vec<u8>,
+    pub pl_data: Vec<u16>,
+    pub pl_len: Vec<u16>,
+    pub has_ps: bool,
+    pub max_ploidy: u8,
+    pub max_ad_len: usize,
+    pub max_vaf_len: usize,
+    pub max_pl_len: usize,
+    pub max_ft_len: usize,
+}
+
+impl SampleColumns {
+    pub fn with_capacity(num_samples: usize, num_alts: usize) -> Self {
+        let total_alleles = 1 + num_alts;
+        let ad_stride = total_alleles;
+        let vaf_stride = num_alts;
+        let pl_stride = diploid_pl_count(total_alleles);
+        Self {
+            num_samples: 0,
+            ad_stride,
+            vaf_stride,
+            pl_stride,
+            gt0: Vec::with_capacity(num_samples),
+            gt1: Vec::with_capacity(num_samples),
+            phased: Vec::with_capacity(num_samples),
+            ft: Vec::with_capacity(num_samples),
+            gq: Vec::with_capacity(num_samples),
+            dp: Vec::with_capacity(num_samples),
+            min_dp: Vec::with_capacity(num_samples),
+            ps: Vec::with_capacity(num_samples),
+            ad_data: Vec::with_capacity(num_samples * ad_stride),
+            ad_len: Vec::with_capacity(num_samples),
+            vaf_data: Vec::with_capacity(num_samples * vaf_stride),
+            vaf_len: Vec::with_capacity(num_samples),
+            pl_data: Vec::with_capacity(num_samples * pl_stride),
+            pl_len: Vec::with_capacity(num_samples),
+            has_ps: false,
+            max_ploidy: 1,
+            max_ad_len: 1,
+            max_vaf_len: 1,
+            max_pl_len: 1,
+            max_ft_len: 1,
+        }
+    }
+
+    pub fn from_calls(num_alts: usize, calls: Vec<SampleGenotypeCall>) -> Self {
+        let max_ad = calls.iter().map(|c| c.ad.len()).max().unwrap_or(0);
+        let max_vaf = calls.iter().map(|c| c.vaf.len()).max().unwrap_or(0);
+        let max_pl = calls.iter().map(|c| c.pl.len()).max().unwrap_or(0);
+        let mut cols = Self::with_capacity(calls.len(), num_alts);
+        cols.ad_stride = cols.ad_stride.max(max_ad);
+        cols.vaf_stride = cols.vaf_stride.max(max_vaf);
+        cols.pl_stride = cols.pl_stride.max(max_pl);
+        cols.ad_data.reserve(calls.len() * cols.ad_stride);
+        cols.vaf_data.reserve(calls.len() * cols.vaf_stride);
+        cols.pl_data.reserve(calls.len() * cols.pl_stride);
+        for call in calls {
+            cols.push(call);
+        }
+        cols
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.num_samples
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.num_samples == 0
+    }
+
+    #[cold]
+    fn widen_u16_stride(
+        data: &mut Vec<u16>,
+        lengths: &[usize],
+        old_stride: usize,
+        new_stride: usize,
+    ) {
+        let n = lengths.len();
+        let mut widened = Vec::with_capacity((n + 1) * new_stride);
+        for (i, &len) in lengths.iter().enumerate() {
+            if old_stride > 0 {
+                let row = &data[i * old_stride..(i + 1) * old_stride];
+                widened.extend_from_slice(row);
+            } else if len == 0 {
+                widened.push(BCF_U16_MISSING);
+            }
+            let start_fill = old_stride.max(usize::from(len == 0));
+            for _ in start_fill..new_stride {
+                widened.push(BCF_U16_EOV);
+            }
+        }
+        *data = widened;
+    }
+
+    #[cold]
+    fn widen_f32_stride(data: &mut Vec<f32>, n: usize, old_stride: usize, new_stride: usize) {
+        let mut widened = Vec::with_capacity((n + 1) * new_stride);
+        for i in 0..n {
+            if old_stride > 0 {
+                widened.extend_from_slice(&data[i * old_stride..(i + 1) * old_stride]);
+            }
+            widened.resize(widened.len() + (new_stride - old_stride), 0.0);
+        }
+        *data = widened;
+    }
+
+    pub fn push(&mut self, call: SampleGenotypeCall) {
+        let ad_len = call.ad.len();
+        if ad_len > self.ad_stride {
+            let lengths: Vec<usize> = self.ad_len.iter().map(|&l| l as usize).collect();
+            Self::widen_u16_stride(&mut self.ad_data, &lengths, self.ad_stride, ad_len);
+            self.ad_stride = ad_len;
+        }
+        let vaf_len = call.vaf.len();
+        if vaf_len > self.vaf_stride {
+            Self::widen_f32_stride(&mut self.vaf_data, self.num_samples, self.vaf_stride, vaf_len);
+            self.vaf_stride = vaf_len;
+        }
+        let pl_len = call.pl.len();
+        if pl_len > self.pl_stride {
+            let lengths: Vec<usize> = self.pl_len.iter().map(|&l| l as usize).collect();
+            Self::widen_u16_stride(&mut self.pl_data, &lengths, self.pl_stride, pl_len);
+            self.pl_stride = pl_len;
+        }
+
+        self.gt0.push(call.gt[0]);
+        self.gt1.push(call.gt[1]);
+        self.phased.push(u8::from(call.phased));
+        if !call.gt[1].is_none() {
+            self.max_ploidy = 2;
+        }
+
+        match call.ft {
+            Some(ft) => {
+                self.ft.push(ft as u8);
+                self.max_ft_len = self.max_ft_len.max(ft.as_bytes().len());
+            }
+            None => self.ft.push(SOA_FT_MISSING),
+        }
+
+        self.gq.push(call.gq.map_or(i16::MIN, i16::from));
+        self.dp.push(call.dp.map_or(i32::MIN, i32::from));
+        self.min_dp.push(call.min_dp.map_or(i32::MIN, i32::from));
+        if let Some(ps) = call.ps {
+            self.has_ps = true;
+            self.ps.push(ps.min(i32::MAX as u32) as i32);
+        } else {
+            self.ps.push(i32::MIN);
+        }
+
+        // AD (clamped to i16::MAX = 32767 so bit 15 stays reserved for BCF Missing/EOV sentinels)
+        self.ad_len.push(u8::try_from(ad_len).unwrap_or(u8::MAX));
+        self.max_ad_len = self.max_ad_len.max(ad_len);
+        if self.ad_stride > 0 {
+            if ad_len == 0 {
+                self.ad_data.push(BCF_U16_MISSING);
+                for _ in 1..self.ad_stride {
+                    self.ad_data.push(BCF_U16_EOV);
+                }
+            } else {
+                for &v in &call.ad {
+                    self.ad_data.push(v.min(i16::MAX as u16));
+                }
+                for _ in ad_len..self.ad_stride {
+                    self.ad_data.push(BCF_U16_EOV);
+                }
+            }
+        }
+
+        // VAF
+        self.vaf_len.push(u8::try_from(vaf_len).unwrap_or(u8::MAX));
+        self.max_vaf_len = self.max_vaf_len.max(vaf_len);
+        if self.vaf_stride > 0 {
+            self.vaf_data.extend_from_slice(&call.vaf);
+            for _ in vaf_len..self.vaf_stride {
+                self.vaf_data.push(0.0);
+            }
+        }
+
+        // PL (clamped to i16::MAX = 32767 so bit 15 stays reserved for BCF Missing/EOV sentinels)
+        self.pl_len.push(u16::try_from(pl_len).unwrap_or(u16::MAX));
+        self.max_pl_len = self.max_pl_len.max(pl_len);
+        if self.pl_stride > 0 {
+            if pl_len == 0 {
+                self.pl_data.push(BCF_U16_MISSING);
+                for _ in 1..self.pl_stride {
+                    self.pl_data.push(BCF_U16_EOV);
+                }
+            } else {
+                for &v in &call.pl {
+                    self.pl_data.push(v.min(i16::MAX as u16));
+                }
+                for _ in pl_len..self.pl_stride {
+                    self.pl_data.push(BCF_U16_EOV);
+                }
+            }
+        }
+
+        self.num_samples += 1;
+    }
+
+    #[inline]
+    pub fn ad_slice(&self, idx: usize) -> &[u16] {
+        let len = self.ad_len[idx] as usize;
+        let base = idx * self.ad_stride;
+        &self.ad_data[base..base + len]
+    }
+
+    #[inline]
+    pub fn vaf_slice(&self, idx: usize) -> &[f32] {
+        let len = self.vaf_len[idx] as usize;
+        let base = idx * self.vaf_stride;
+        &self.vaf_data[base..base + len]
+    }
+
+    #[inline]
+    pub fn pl_slice(&self, idx: usize) -> &[u16] {
+        let len = self.pl_len[idx] as usize;
+        let base = idx * self.pl_stride;
+        &self.pl_data[base..base + len]
+    }
+
+    pub fn get(&self, idx: usize) -> SampleGenotypeCall {
+        let ft = if self.ft[idx] == SOA_FT_MISSING {
+            None
+        } else {
+            Some(FilterStatus::from_u8(self.ft[idx]))
+        };
+        let gq = if self.gq[idx] == i16::MIN {
+            None
+        } else {
+            Some(self.gq[idx] as u8)
+        };
+        let dp = if self.dp[idx] == i32::MIN {
+            None
+        } else {
+            Some(self.dp[idx] as u16)
+        };
+        let min_dp = if self.min_dp[idx] == i32::MIN {
+            None
+        } else {
+            Some(self.min_dp[idx] as u16)
+        };
+        let ps = if self.ps[idx] == i32::MIN {
+            None
+        } else {
+            Some(self.ps[idx] as u32)
+        };
+        SampleGenotypeCall {
+            gt: [self.gt0[idx], self.gt1[idx]],
+            phased: self.phased[idx] != 0,
+            ft,
+            gq,
+            dp,
+            min_dp,
+            ad: SmallVec::from_slice(self.ad_slice(idx)),
+            vaf: SmallVec::from_slice(self.vaf_slice(idx)),
+            pl: SmallVec::from_slice(self.pl_slice(idx)),
+            ps,
+        }
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = SampleGenotypeCall> + '_ {
+        (0..self.num_samples).map(|i| self.get(i))
+    }
+}
+
 /// A fully merged, squared-off population VCF record for a single [`UnifiedSite`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedSiteRecord {
@@ -150,8 +448,16 @@ pub struct MergedSiteRecord {
     pub info_aq: SmallVec<[u32; 2]>,
     /// Combined read depth across all samples (`INFO/DP`).
     pub info_dp: u32,
-    /// Per-sample genotype calls (`len == num_samples`).
-    pub samples: Vec<SampleGenotypeCall>,
+    /// Per-sample genotype calls (`len == num_samples`) stored in SIMD-friendly SoA columns.
+    pub samples: SampleColumns,
+}
+
+impl MergedSiteRecord {
+    /// Reconstructs the [`SampleGenotypeCall`] for sample `idx`.
+    #[inline]
+    pub fn sample(&self, idx: usize) -> SampleGenotypeCall {
+        self.samples.get(idx)
+    }
 }
 
 /// Pluggable trait controlling how sample `FORMAT` tags (`GT`, `GQ`, `DP`, `AD`, `VAF`, `PL`)
@@ -803,7 +1109,7 @@ pub fn genotype_window_with_config<A: FormatAggregator>(
                 info_af: smallvec::smallvec![0.0; k],
                 info_aq: smallvec::smallvec![0; k],
                 info_dp: 0,
-                samples: Vec::with_capacity(num_samples),
+                samples: SampleColumns::with_capacity(num_samples, k),
             }
         })
         .collect();
@@ -969,9 +1275,11 @@ pub fn genotype_window_with_config<A: FormatAggregator>(
                 merged.info_ns += 1;
             }
 
-            let sample_aq = compute_sample_allele_aq(&call, merged.info_aq.len());
-            for (aq_slot, &s_aq) in merged.info_aq.iter_mut().zip(sample_aq.iter()) {
-                *aq_slot = (*aq_slot).max(s_aq);
+            if call.pl.first().copied().unwrap_or(0) > 0 {
+                let sample_aq = compute_sample_allele_aq(&call, merged.info_aq.len());
+                for (aq_slot, &s_aq) in merged.info_aq.iter_mut().zip(sample_aq.iter()) {
+                    *aq_slot = (*aq_slot).max(s_aq);
+                }
             }
 
             merged.samples.push(call);
@@ -1116,22 +1424,21 @@ mod tests {
         assert_eq!(m0.info_af.as_slice(), &[0.25]);
         assert_eq!(m0.info_dp, 56); // 30 (variant DP) + 26 (RefBlock DP, not MIN_DP=24!)
         // Sample 0 is 0|1 with PS=1000, FT=PASS, PL [350, 0, 320]
-        assert_eq!(
-            m0.samples[0].gt,
-            [GenotypeAllele::REF, GenotypeAllele::allele(1)]
-        );
-        assert!(m0.samples[0].phased);
-        assert_eq!(m0.samples[0].ft, Some(FilterStatus::Pass));
-        assert_eq!(m0.samples[0].ps, Some(1000));
-        assert_eq!(m0.samples[0].min_dp, None);
-        assert_eq!(m0.samples[0].pl.as_slice(), &[350, 0, 320]);
-        assert_eq!(m0.samples[0].ad.as_slice(), &[15, 15]);
+        let m0_s0 = m0.samples.get(0);
+        assert_eq!(m0_s0.gt, [GenotypeAllele::REF, GenotypeAllele::allele(1)]);
+        assert!(m0_s0.phased);
+        assert_eq!(m0_s0.ft, Some(FilterStatus::Pass));
+        assert_eq!(m0_s0.ps, Some(1000));
+        assert_eq!(m0_s0.min_dp, None);
+        assert_eq!(m0_s0.pl.as_slice(), &[350, 0, 320]);
+        assert_eq!(m0_s0.ad.as_slice(), &[15, 15]);
         // Sample 1 is interpolated from RefBlock 900..=1499: 0/0 with DP=26, MIN_DP=24, FT=PASS, PL [0, 40, 400]
-        assert_eq!(m0.samples[1].gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
-        assert_eq!(m0.samples[1].ft, Some(FilterStatus::Pass));
-        assert_eq!(m0.samples[1].pl.as_slice(), &[0, 40, 400]);
-        assert_eq!(m0.samples[1].dp, Some(26));
-        assert_eq!(m0.samples[1].min_dp, Some(24));
+        let m0_s1 = m0.samples.get(1);
+        assert_eq!(m0_s1.gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
+        assert_eq!(m0_s1.ft, Some(FilterStatus::Pass));
+        assert_eq!(m0_s1.pl.as_slice(), &[0, 40, 400]);
+        assert_eq!(m0_s1.dp, Some(26));
+        assert_eq!(m0_s1.min_dp, Some(24));
 
         // Site 1: pos=1500 (A -> G)
         let m1 = &merged[1];
@@ -1143,16 +1450,18 @@ mod tests {
         assert_eq!(m1.info_af.as_slice(), &[0.5]);
         assert_eq!(m1.info_dp, 54); // 32 (RefBlock DP) + 22 (variant DP)
         // Sample 0 is interpolated from RefBlock 1001..=2000: 0/0 with DP=32, MIN_DP=28, PL [0, 50, 500]
-        assert_eq!(m1.samples[0].gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
-        assert_eq!(m1.samples[0].dp, Some(32));
-        assert_eq!(m1.samples[0].min_dp, Some(28));
-        assert_eq!(m1.samples[0].pl.as_slice(), &[0, 50, 500]);
+        let m1_s0 = m1.samples.get(0);
+        assert_eq!(m1_s0.gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
+        assert_eq!(m1_s0.dp, Some(32));
+        assert_eq!(m1_s0.min_dp, Some(28));
+        assert_eq!(m1_s0.pl.as_slice(), &[0, 50, 500]);
         // Sample 1 is 1/1 with PL [600, 60, 0]
+        let m1_s1 = m1.samples.get(1);
         assert_eq!(
-            m1.samples[1].gt,
+            m1_s1.gt,
             [GenotypeAllele::allele(1), GenotypeAllele::allele(1)]
         );
-        assert_eq!(m1.samples[1].pl.as_slice(), &[600, 60, 0]);
+        assert_eq!(m1_s1.pl.as_slice(), &[600, 60, 0]);
     }
 
     #[test]
@@ -1364,17 +1673,19 @@ mod tests {
         assert_eq!(m.info_an, 4);
 
         // Sample 0's "GCGT" (with sample_ref="ACGT") matches cohort_alt="G" (with cohort_ref="A")
+        let s0_call = m.samples.get(0);
         assert_eq!(
-            m.samples[0].gt,
+            s0_call.gt,
             [GenotypeAllele::REF, GenotypeAllele::allele(1)]
         );
-        assert_eq!(m.samples[0].ad.as_slice(), &[14, 15]);
-        assert_eq!(m.samples[0].vaf.as_slice(), &[0.5]);
-        assert_eq!(m.samples[0].pl.as_slice(), &[400, 0, 380]);
+        assert_eq!(s0_call.ad.as_slice(), &[14, 15]);
+        assert_eq!(s0_call.vaf.as_slice(), &[0.5]);
+        assert_eq!(s0_call.pl.as_slice(), &[400, 0, 380]);
 
         // Sample 1 is 0/0 with 3 biallelic PLs (not 6!)
-        assert_eq!(m.samples[1].gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
-        assert_eq!(m.samples[1].pl.as_slice(), &[0, 40, 400]);
+        let s1_call = m.samples.get(1);
+        assert_eq!(s1_call.gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
+        assert_eq!(s1_call.pl.as_slice(), &[0, 40, 400]);
     }
 
     #[test]
@@ -1508,11 +1819,12 @@ mod tests {
         assert_eq!(m0.info_an, 8);
         assert_eq!(m0.info_ac.as_slice(), &[4]);
         // Sample 1 is called 0/0 across 1000..=1003 (bridged across its SNP at 1002!)
-        assert_eq!(m0.samples[1].gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
-        assert_eq!(m0.samples[1].dp, Some(26));
-        assert_eq!(m0.samples[1].min_dp, Some(26));
-        assert_eq!(m0.samples[1].gq, Some(45));
-        assert_eq!(m0.samples[1].pl.as_slice(), &[0, 48, 480]);
+        let m0_s1 = m0.samples.get(1);
+        assert_eq!(m0_s1.gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
+        assert_eq!(m0_s1.dp, Some(26));
+        assert_eq!(m0_s1.min_dp, Some(26));
+        assert_eq!(m0_s1.gq, Some(45));
+        assert_eq!(m0_s1.pl.as_slice(), &[0, 48, 480]);
 
         // Site 1: pos=1002 (REF="G", ALT=["T", "*"])
         let m1 = &merged[1];
@@ -1526,43 +1838,41 @@ mod tests {
         assert_eq!(m1.info_ac.as_slice(), &[2, 4]); // 2 copies of T, 4 copies of *
 
         // Sample 0 at pos=1002: phased 0|2 (REF|*) with PS=1000, AD=[15,0,15], VAF=[0.0,0.5], PL=[400,420,900,0,430,380]
-        assert_eq!(
-            m1.samples[0].gt,
-            [GenotypeAllele::REF, GenotypeAllele::allele(2)]
-        );
-        assert!(m1.samples[0].phased);
-        assert_eq!(m1.samples[0].ps, Some(1000));
-        assert_eq!(m1.samples[0].ad.as_slice(), &[15, 0, 15]);
-        assert_eq!(m1.samples[0].vaf.as_slice(), &[0.0, 0.5]);
-        assert_eq!(m1.samples[0].pl.as_slice(), &[400, 420, 900, 0, 430, 380]);
+        let m1_s0 = m1.samples.get(0);
+        assert_eq!(m1_s0.gt, [GenotypeAllele::REF, GenotypeAllele::allele(2)]);
+        assert!(m1_s0.phased);
+        assert_eq!(m1_s0.ps, Some(1000));
+        assert_eq!(m1_s0.ad.as_slice(), &[15, 0, 15]);
+        assert_eq!(m1_s0.vaf.as_slice(), &[0.0, 0.5]);
+        assert_eq!(m1_s0.pl.as_slice(), &[400, 420, 900, 0, 430, 380]);
 
         // Sample 1 at pos=1002: 0/1 (REF/T)
-        assert_eq!(
-            m1.samples[1].gt,
-            [GenotypeAllele::REF, GenotypeAllele::allele(1)]
-        );
-        assert_eq!(m1.samples[1].ad.as_slice(), &[13, 13, 0]);
-        assert_eq!(m1.samples[1].pl.as_slice(), &[350, 0, 320, 400, 380, 900]);
+        let m1_s1 = m1.samples.get(1);
+        assert_eq!(m1_s1.gt, [GenotypeAllele::REF, GenotypeAllele::allele(1)]);
+        assert_eq!(m1_s1.ad.as_slice(), &[13, 13, 0]);
+        assert_eq!(m1_s1.pl.as_slice(), &[350, 0, 320, 400, 380, 900]);
 
         // Sample 2 at pos=1002: 2/2 (*/*) with AD=[0,0,28], VAF=[0.0,1.0], PL=[800,820,990,80,90,0]
+        let m1_s2 = m1.samples.get(2);
         assert_eq!(
-            m1.samples[2].gt,
+            m1_s2.gt,
             [GenotypeAllele::allele(2), GenotypeAllele::allele(2)]
         );
-        assert_eq!(m1.samples[2].ad.as_slice(), &[0, 0, 28]);
-        assert_eq!(m1.samples[2].vaf.as_slice(), &[0.0, 1.0]);
-        assert_eq!(m1.samples[2].pl.as_slice(), &[800, 820, 990, 80, 90, 0]);
+        assert_eq!(m1_s2.ad.as_slice(), &[0, 0, 28]);
+        assert_eq!(m1_s2.vaf.as_slice(), &[0.0, 1.0]);
+        assert_eq!(m1_s2.pl.as_slice(), &[800, 820, 990, 80, 90, 0]);
 
         // Sample 3 at pos=1002: unphased compound heterozygote canonicalized to 1/2 (T/*)
+        let m1_s3 = m1.samples.get(3);
         assert_eq!(
-            m1.samples[3].gt,
+            m1_s3.gt,
             [GenotypeAllele::allele(1), GenotypeAllele::allele(2)]
         );
-        assert!(!m1.samples[3].phased);
-        assert_eq!(m1.samples[3].ps, None);
-        assert_eq!(m1.samples[3].gq, Some(40));
-        assert_eq!(m1.samples[3].ad.as_slice(), &[0, 12, 12]);
-        assert_eq!(m1.samples[3].vaf.as_slice(), &[0.5, 0.5]);
+        assert!(!m1_s3.phased);
+        assert_eq!(m1_s3.ps, None);
+        assert_eq!(m1_s3.gq, Some(40));
+        assert_eq!(m1_s3.ad.as_slice(), &[0, 12, 12]);
+        assert_eq!(m1_s3.vaf.as_slice(), &[0.5, 0.5]);
     }
 
     #[test]
@@ -1697,35 +2007,36 @@ mod tests {
         assert_eq!(m0.filter, SiteFilter::PASS);
         assert_eq!(m0.site.uncalled_alts.len(), 1);
         assert_eq!(m0.site.uncalled_alts[0].as_slice(), b"G");
+        let m0_s1 = m0.samples.get(1);
         assert_eq!(
-            m0.samples[1].gt,
+            m0_s1.gt,
             [GenotypeAllele::MISSING, GenotypeAllele::MISSING]
         );
-        assert_eq!(m0.samples[1].gq, Some(0));
-        assert_eq!(m0.samples[1].pl.as_slice(), &[29, 0, 2369]);
-        assert_eq!(m0.samples[2].ft, Some(FilterStatus::NoCall));
-        assert_eq!(m0.samples[2].pl.as_slice(), &[0, 0, 0]);
+        assert_eq!(m0_s1.gq, Some(0));
+        assert_eq!(m0_s1.pl.as_slice(), &[29, 0, 2369]);
+        let m0_s2 = m0.samples.get(2);
+        assert_eq!(m0_s2.ft, Some(FilterStatus::NoCall));
+        assert_eq!(m0_s2.pl.as_slice(), &[0, 0, 0]);
 
         // Site 41128
         let m1 = &merged[1];
         assert_eq!(m1.site.pos, 41128);
         assert_eq!(m1.filter, SiteFilter::PASS);
         assert_eq!(m1.site.ref_allele.as_slice(), b"CGAGAGA");
-        assert_eq!(m1.samples[1].gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
-        assert_eq!(m1.samples[1].gq, Some(12));
-        assert_eq!(m1.samples[1].dp, Some(24));
-        assert_eq!(m1.samples[1].min_dp, Some(24));
+        let m1_s1 = m1.samples.get(1);
+        assert_eq!(m1_s1.gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
+        assert_eq!(m1_s1.gq, Some(12));
+        assert_eq!(m1_s1.dp, Some(24));
+        assert_eq!(m1_s1.min_dp, Some(24));
         // Cohort ALTs: [C (unseen -> 12/599), CGAGA (unseen -> 12/599)]
+        assert_eq!(m1_s1.pl.as_slice(), &[0, 12, 599, 12, 599, 599]);
+        let m1_s2 = m1.samples.get(2);
         assert_eq!(
-            m1.samples[1].pl.as_slice(),
-            &[0, 12, 599, 12, 599, 599]
-        );
-        assert_eq!(
-            m1.samples[2].gt,
+            m1_s2.gt,
             [GenotypeAllele::MISSING, GenotypeAllele::MISSING]
         );
-        assert_eq!(m1.samples[2].ft, Some(FilterStatus::NoCall));
-        assert_eq!(m1.samples[2].gq, None);
+        assert_eq!(m1_s2.ft, Some(FilterStatus::NoCall));
+        assert_eq!(m1_s2.gq, None);
     }
 
     #[test]
@@ -1829,28 +2140,28 @@ mod tests {
         assert_eq!(m1.site.pos, 1002);
 
         // Sample 0: same PS=100 on opposite haplotypes -> 2|1 with PS=100
+        let m1_s0 = m1.samples.get(0);
         assert_eq!(
-            m1.samples[0].gt,
+            m1_s0.gt,
             [GenotypeAllele::allele(2), GenotypeAllele::allele(1)]
         );
-        assert!(m1.samples[0].phased);
-        assert_eq!(m1.samples[0].ps, Some(100));
-        assert_eq!(m1.samples[0].ad.as_slice(), &[0, 14, 15]);
+        assert!(m1_s0.phased);
+        assert_eq!(m1_s0.ps, Some(100));
+        assert_eq!(m1_s0.ad.as_slice(), &[0, 14, 15]);
 
         // Sample 1: mismatched PS -> unphased canonical 1/2 with PS=None
+        let m1_s1 = m1.samples.get(1);
         assert_eq!(
-            m1.samples[1].gt,
+            m1_s1.gt,
             [GenotypeAllele::allele(1), GenotypeAllele::allele(2)]
         );
-        assert!(!m1.samples[1].phased);
-        assert_eq!(m1.samples[1].ps, None);
+        assert!(!m1_s1.phased);
+        assert_eq!(m1_s1.ps, None);
 
         // Sample 2: unphased 1/0 -> canonical 0/1 with PS=None
-        assert_eq!(
-            m1.samples[2].gt,
-            [GenotypeAllele::REF, GenotypeAllele::allele(1)]
-        );
-        assert!(!m1.samples[2].phased);
-        assert_eq!(m1.samples[2].ps, None);
+        let m1_s2 = m1.samples.get(2);
+        assert_eq!(m1_s2.gt, [GenotypeAllele::REF, GenotypeAllele::allele(1)]);
+        assert!(!m1_s2.phased);
+        assert_eq!(m1_s2.ps, None);
     }
 }
