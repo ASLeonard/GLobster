@@ -9,10 +9,6 @@ use globster::index::TargetRegions;
 use globster::ploidy::PloidyConfig;
 use globster::writer::OutputIndexFormat;
 use globster::{MergeConfig, run_merge_pipeline};
-use mimalloc::MiMalloc;
-
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
 
 /// GLobster: High-performance, low-memory DeepVariant gVCF to population VCF merger.
 #[derive(Debug, Parser)]

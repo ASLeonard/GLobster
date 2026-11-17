@@ -1587,6 +1587,22 @@ impl CohortVcfWriter {
         Ok(())
     }
 
+    /// Flushes buffered output bytes and asks Linux to evict clean output file pages from cache.
+    pub fn flush_and_evict_page_cache(&mut self) -> Result<()> {
+        self.inner.flush()?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            let _ = libc::posix_fadvise(
+                self.inner.get_ref().as_raw_fd(),
+                0,
+                0,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
+        Ok(())
+    }
+
     /// Appends the final 28-byte BGZF EOF marker (if BGZF-compressed), flushes the VCF/BCF file,
     /// and writes the on-the-fly `.tbi` or `.csi` index file if enabled.
     pub fn finish_with_index(mut self) -> Result<Option<PathBuf>> {

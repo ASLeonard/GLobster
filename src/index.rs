@@ -844,12 +844,11 @@ impl Drop for PreadFileReader<'_> {
         if let Some(start) = self.first_read_offset
             && self.max_read_offset > start
         {
-            let len = self.max_read_offset - start;
             unsafe {
                 let _ = libc::posix_fadvise(
                     self.source.as_file().as_raw_fd(),
-                    start as libc::off_t,
-                    len as libc::off_t,
+                    0,
+                    0,
                     libc::POSIX_FADV_DONTNEED,
                 );
             }
