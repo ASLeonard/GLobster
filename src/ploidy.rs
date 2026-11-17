@@ -5,7 +5,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use crate::index::{ContigInfo, TargetInterval, TargetRegions};
+use crate::index::TargetRegions;
+use crate::schema::{PackedWindowBuffer, RefBlock};
 
 /// Biological sex / karyotype of a sample for sex-chromosome (`chrX` / `chrY`) ploidy determination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -58,69 +59,6 @@ impl EffectivePloidy {
     }
 }
 
-/// Standard human reference genome build presets for `chrX` / `chrY` Pseudoautosomal Regions (`PAR1`, `PAR2`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GenomeBuild {
-    /// Human reference GRCh37 / hg19 / hs37d5 (`X` length 155,270,560 bp).
-    Grch37,
-    /// Human reference GRCh38 / hg38 / hs38DH (`chrX` length 156,040,895 bp).
-    Grch38,
-}
-
-impl GenomeBuild {
-    /// Parses a genome build string (`GRCh38`, `hg38`, `GRCh37`, `hg19`, `b37`, `hs37d5`, `hs38DH`).
-    pub fn from_name(name: &str) -> Result<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "grch38" | "hg38" | "hs38" | "hs38dh" | "38" => Ok(Self::Grch38),
-            "grch37" | "hg19" | "b37" | "hs37" | "hs37d5" | "37" => Ok(Self::Grch37),
-            other => bail!(
-                "unsupported genome build '{}' (expected GRCh38/hg38 or GRCh37/hg19)",
-                other
-            ),
-        }
-    }
-
-    /// Returns the 1-based inclusive `(PAR1, PAR2)` intervals for `contig` in this reference build.
-    #[inline]
-    pub fn par_intervals(self, contig: &str) -> Option<[TargetInterval; 2]> {
-        if is_x_contig(contig) {
-            match self {
-                Self::Grch38 => Some([
-                    TargetInterval::new(10_001, 2_781_479),
-                    TargetInterval::new(155_701_383, 156_030_895),
-                ]),
-                Self::Grch37 => Some([
-                    TargetInterval::new(60_001, 2_699_520),
-                    TargetInterval::new(154_931_044, 155_260_560),
-                ]),
-            }
-        } else if is_y_contig(contig) {
-            match self {
-                Self::Grch38 => Some([
-                    TargetInterval::new(10_001, 2_781_479),
-                    TargetInterval::new(56_887_903, 57_217_415),
-                ]),
-                Self::Grch37 => Some([
-                    TargetInterval::new(10_001, 2_649_520),
-                    TargetInterval::new(59_034_050, 59_363_566),
-                ]),
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Returns true if the 1-based span `[start_pos, end_pos]` on `contig` overlaps PAR1 or PAR2.
-    #[inline]
-    pub fn is_par(self, contig: &str, start_pos: u32, end_pos: u32) -> bool {
-        if let Some(ivs) = self.par_intervals(contig) {
-            ivs.iter().any(|iv| iv.overlaps(start_pos, end_pos))
-        } else {
-            false
-        }
-    }
-}
-
 /// Returns true if `contig` is a standard X chromosome identifier (`chrX`, `X`, `NC_000023.*`).
 #[inline]
 pub fn is_x_contig(contig: &str) -> bool {
@@ -139,24 +77,13 @@ pub fn is_y_contig(contig: &str) -> bool {
     )
 }
 
-/// Returns true if `contig` is a standard mitochondrial identifier (`chrM`, `MT`, `chrMT`, `M`, `NC_012920.1`).
-#[inline]
-pub fn is_mitochondrial_contig(contig: &str) -> bool {
-    matches!(
-        contig,
-        "chrM" | "MT" | "chrMT" | "M" | "chrm" | "mt" | "NC_012920.1"
-    )
-}
-
-/// Cohort-wide ploidy configuration governing haploid contigs (`chrM` / `MT`), sex chromosomes
-/// (`chrX` / `chrY`), Pseudoautosomal Regions (`PAR1`, `PAR2`), and per-sample biological sex.
+/// Cohort-wide ploidy configuration governing explicitly configured haploid contigs,
+/// sex chromosomes (`chrX` / `chrY`), Pseudoautosomal Regions (`--par-bed`), and per-sample biological sex.
 #[derive(Debug, Clone)]
 pub struct PloidyConfig {
-    /// Reference genome build for built-in PAR1/PAR2 coordinates (`GRCh38` or `GRCh37`).
-    pub genome_build: Option<GenomeBuild>,
-    /// Optional custom PAR intervals (from `--par-bed`), overriding built-in PAR coordinates when set.
+    /// Custom PAR intervals (from `--par-bed`). No built-in PAR coordinates are assumed.
     pub custom_par_regions: Option<TargetRegions>,
-    /// Contigs that are strictly haploid across all samples (defaults to mitochondrial contigs).
+    /// Contigs explicitly configured as strictly haploid across all samples (empty by default).
     pub haploid_contigs: HashSet<String>,
     /// Map from sample name to biological sex (`Male`, `Female`, `Unknown`).
     pub sample_sex: HashMap<String, SampleSex>,
@@ -169,25 +96,13 @@ impl Default for PloidyConfig {
 }
 
 impl PloidyConfig {
-    /// Creates a new `PloidyConfig` with standard mitochondrial contigs (`chrM`, `MT`, `chrMT`, `M`, `NC_012920.1`)
-    /// marked as haploid.
+    /// Creates a new `PloidyConfig` with no assumed haploid contigs, PAR intervals, or sample sexes.
     pub fn new() -> Self {
-        let mut haploid_contigs = HashSet::new();
-        for c in ["chrM", "MT", "chrMT", "M", "NC_012920.1"] {
-            haploid_contigs.insert(c.to_string());
-        }
         Self {
-            genome_build: None,
             custom_par_regions: None,
-            haploid_contigs,
+            haploid_contigs: HashSet::new(),
             sample_sex: HashMap::new(),
         }
-    }
-
-    /// Sets the reference genome build preset (`GRCh38` or `GRCh37`) for PAR1/PAR2 coordinates.
-    pub fn with_genome_build(mut self, build: GenomeBuild) -> Self {
-        self.genome_build = Some(build);
-        self
     }
 
     /// Registers the biological sex for `sample_name`.
@@ -286,54 +201,13 @@ impl PloidyConfig {
         Ok(())
     }
 
-    /// Returns a copy of this `PloidyConfig` with `genome_build` automatically inferred from
-    /// the cohort's `##contig` header lengths if `genome_build` and `custom_par_regions` are both `None`.
-    pub fn resolve_with_contigs(&self, contigs: &[ContigInfo]) -> Self {
-        let mut resolved = self.clone();
-        if resolved.genome_build.is_none() && resolved.custom_par_regions.is_none() {
-            for c in contigs {
-                if is_x_contig(&c.name) {
-                    match c.length {
-                        Some(156_040_895) => {
-                            resolved.genome_build = Some(GenomeBuild::Grch38);
-                            break;
-                        }
-                        Some(155_270_560) => {
-                            resolved.genome_build = Some(GenomeBuild::Grch37);
-                            break;
-                        }
-                        _ => {
-                            if !resolved.sample_sex.is_empty() {
-                                resolved.genome_build = Some(if c.name.starts_with("chr") {
-                                    GenomeBuild::Grch38
-                                } else {
-                                    GenomeBuild::Grch37
-                                });
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if resolved.genome_build.is_none() && !resolved.sample_sex.is_empty() {
-                let uses_chr_prefix = contigs.iter().any(|c| c.name.starts_with("chr"));
-                resolved.genome_build = Some(if uses_chr_prefix {
-                    GenomeBuild::Grch38
-                } else {
-                    GenomeBuild::Grch37
-                });
-            }
-        }
-        resolved
-    }
-
-    /// Returns true if `contig` is configured as an always-haploid contig (e.g., `chrM`, `MT`).
+    /// Returns true if `contig` is explicitly configured as an always-haploid contig (`--haploid-contigs`).
     #[inline]
     pub fn is_haploid_contig(&self, contig: &str) -> bool {
-        is_mitochondrial_contig(contig) || self.haploid_contigs.contains(contig)
+        self.haploid_contigs.contains(contig)
     }
 
-    /// Returns true if `[start_pos, end_pos]` on `contig` overlaps a Pseudoautosomal Region (`PAR1`/`PAR2`).
+    /// Returns true if `[start_pos, end_pos]` on `contig` overlaps a Pseudoautosomal Region (`--par-bed`).
     #[inline]
     pub fn is_par(&self, contig: &str, start_pos: u32, end_pos: u32) -> bool {
         if let Some(custom) = &self.custom_par_regions {
@@ -341,36 +215,30 @@ impl PloidyConfig {
                 .contig_intervals(contig)
                 .is_some_and(|ivs| ivs.iter().any(|iv| iv.overlaps(start_pos, end_pos)));
         }
-        if let Some(build) = self.genome_build {
-            return build.is_par(contig, start_pos, end_pos);
-        }
         false
     }
 
     /// Returns true if explicit sex or PAR rules are active.
     #[inline]
     pub fn has_sex_or_par_rules(&self) -> bool {
-        !self.sample_sex.is_empty()
-            || self.genome_build.is_some()
-            || self.custom_par_regions.is_some()
+        !self.sample_sex.is_empty() || self.custom_par_regions.is_some()
     }
 
     /// Computes the [`EffectivePloidy`] for `sample_name` on `contig` spanning `[start_pos, end_pos]`.
     ///
     /// Rules:
-    /// 1. **Always-haploid contigs (`chrM`, `MT`, or `--haploid-contigs`)**: `EffectivePloidy::Haploid`.
+    /// 1. **Configured always-haploid contigs (`--haploid-contigs`)**: `EffectivePloidy::Haploid`.
     /// 2. **X chromosome (`chrX` / `X`)**:
-    ///    - Inside PAR1/PAR2: `EffectivePloidy::Diploid` for both males and females.
+    ///    - Inside configured PAR (`--par-bed`): `EffectivePloidy::Diploid` for both males and females.
     ///    - Outside PAR (non-PAR `chrX`):
     ///      - `Female` (`XX`): `EffectivePloidy::Diploid`
     ///      - `Male` (`XY`): `EffectivePloidy::Haploid`
     ///      - `Unknown`: preserves `record_is_haploid` (`Haploid` if the gVCF record is haploid, else `Diploid`).
     /// 3. **Y chromosome (`chrY` / `Y`)**:
-    ///    - `Female` (`XX`): `EffectivePloidy::Zero` (suppresses spurious female `chrY` calls to `.` with `AN += 0`).
-    ///    - `Male` (`XY`): `EffectivePloidy::Diploid` inside PAR1/PAR2, `EffectivePloidy::Haploid` outside PAR.
-    ///    - `Unknown`: `EffectivePloidy::Diploid` inside PAR1/PAR2; outside PAR returns `Haploid` if
-    ///      `record_is_haploid` or sex/PAR rules are active, otherwise `Diploid`.
-    /// 4. **Autosomes**: preserves `record_is_haploid` (`Haploid` if the gVCF record is haploid, else `Diploid`).
+    ///    - `Female` (`XX`): `EffectivePloidy::Zero` (suppresses female `chrY` records to `.` with `AN += 0`).
+    ///    - `Male` (`XY`): `EffectivePloidy::Diploid` inside configured PAR, `EffectivePloidy::Haploid` outside PAR.
+    ///    - `Unknown`: `EffectivePloidy::Diploid` inside configured PAR; outside PAR preserves `record_is_haploid`.
+    /// 4. **All other contigs**: preserves `record_is_haploid` (`Haploid` if the gVCF record is haploid, else `Diploid`).
     #[inline]
     pub fn effective_ploidy(
         &self,
@@ -409,7 +277,7 @@ impl PloidyConfig {
             if self.is_par(contig, start_pos, end_pos) {
                 return EffectivePloidy::Diploid;
             }
-            if sex == SampleSex::Male || record_is_haploid || self.has_sex_or_par_rules() {
+            if sex == SampleSex::Male || record_is_haploid {
                 return EffectivePloidy::Haploid;
             }
             return EffectivePloidy::Diploid;
@@ -421,11 +289,91 @@ impl PloidyConfig {
             EffectivePloidy::Diploid
         }
     }
+
+    /// Validates that sample records in `window` on `contig` match the configured haploid ploidy.
+    ///
+    /// Fails when `--haploid-contigs` or `--sex-map` (for male non-PAR `X`/`Y` regions) is configured
+    /// but the upstream gVCF contains diploid records in those haploid regions.
+    pub fn validate_sample_window(
+        &self,
+        contig: &str,
+        sample_name: &str,
+        window: &PackedWindowBuffer,
+    ) -> Result<()> {
+        if self.is_haploid_contig(contig) {
+            if let Some(v) = window.variants.iter().find(|v| !v.is_haploid()) {
+                bail!(
+                    "sample '{}' has diploid variant record at {}:{} on configured haploid contig '{}' \
+                     (upstream gVCF must be called with haploid ploidy when --haploid-contigs is used)",
+                    sample_name,
+                    contig,
+                    v.pos,
+                    contig
+                );
+            }
+            if let Some(b) = window
+                .ref_blocks
+                .iter()
+                .find(|b| is_non_empty_diploid_ref_block(b))
+            {
+                bail!(
+                    "sample '{}' has diploid reference block at {}:{}-{} on configured haploid contig '{}' \
+                     (upstream gVCF must be called with haploid ploidy when --haploid-contigs is used)",
+                    sample_name,
+                    contig,
+                    b.start,
+                    b.end,
+                    contig
+                );
+            }
+        }
+
+        if (is_x_contig(contig) || is_y_contig(contig))
+            && self.get_sample_sex(sample_name) == SampleSex::Male
+        {
+            if let Some(v) = window
+                .variants
+                .iter()
+                .find(|v| !self.is_par(contig, v.pos, v.end_pos()) && !v.is_haploid())
+            {
+                bail!(
+                    "male sample '{}' has diploid variant record at {}:{} outside PAR \
+                     (upstream gVCF was not called sex-aware or --par-bed is missing/incomplete)",
+                    sample_name,
+                    contig,
+                    v.pos
+                );
+            }
+            if let Some(b) = window.ref_blocks.iter().find(|b| {
+                !self.is_par(contig, b.start, b.end) && is_non_empty_diploid_ref_block(b)
+            }) {
+                bail!(
+                    "male sample '{}' has diploid reference block at {}:{}-{} outside PAR \
+                     (upstream gVCF was not called sex-aware or --par-bed is missing/incomplete)",
+                    sample_name,
+                    contig,
+                    b.start,
+                    b.end
+                );
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[inline]
+fn is_non_empty_diploid_ref_block(b: &RefBlock) -> bool {
+    !b.is_haploid() && (b.dp > 0 || b.min_dp > 0 || b.pl_00 > 0 || b.pl_01 > 0 || b.pl_11 > 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::{AlleleBytes, FilterStatus, GenotypeAllele, REF_FLAG_HAPLOID, VariantRecord};
+    use smallvec::smallvec;
+    use std::fs;
+    use tempfile::tempdir;
 
     #[test]
     fn test_sex_map_and_ped_parsing() -> Result<()> {
@@ -450,8 +398,34 @@ HG005,unknown
     }
 
     #[test]
-    fn test_grch38_par_and_effective_ploidy() {
-        let mut cfg = PloidyConfig::new().with_genome_build(GenomeBuild::Grch38);
+    fn test_custom_par_empty_defaults_and_effective_ploidy() -> Result<()> {
+        let default_cfg = PloidyConfig::new();
+        assert!(!default_cfg.is_haploid_contig("chrM"));
+        assert!(!default_cfg.is_haploid_contig("MT"));
+        assert!(!default_cfg.is_par("chrX", 500_000, 500_000));
+        assert_eq!(
+            default_cfg.effective_ploidy("chrM", 1_000, 1_000, "S1", false),
+            EffectivePloidy::Diploid
+        );
+        assert_eq!(
+            default_cfg.effective_ploidy("chrM", 1_000, 1_000, "S1", true),
+            EffectivePloidy::Haploid
+        );
+        assert_eq!(
+            default_cfg.effective_ploidy("chrY", 15_000_000, 15_000_000, "S1", false),
+            EffectivePloidy::Diploid
+        );
+
+        let dir = tempdir()?;
+        let par_bed = dir.path().join("par.bed");
+        fs::write(
+            &par_bed,
+            "chrX\t10000\t2781479\nchrX\t155701382\t156030895\n",
+        )?;
+
+        let mut cfg = PloidyConfig::new();
+        cfg.load_par_bed_file(&par_bed)?;
+        cfg.add_haploid_contigs_str("chrM");
         cfg.set_sample_sex("MALE_1", SampleSex::Male);
         cfg.set_sample_sex("FEMALE_1", SampleSex::Female);
 
@@ -481,7 +455,7 @@ HG005,unknown
             EffectivePloidy::Diploid
         );
 
-        // 4. chrY non-PAR (e.g. 15,000,000): Male is Haploid, Female is Zero
+        // 4. chrY non-PAR (e.g. 15,000,000): Male is Haploid, Female is Zero, Unknown preserves record ploidy
         assert_eq!(
             cfg.effective_ploidy("chrY", 15_000_000, 15_000_000, "MALE_1", false),
             EffectivePloidy::Haploid
@@ -490,15 +464,105 @@ HG005,unknown
             cfg.effective_ploidy("chrY", 15_000_000, 15_000_000, "FEMALE_1", false),
             EffectivePloidy::Zero
         );
+        assert_eq!(
+            cfg.effective_ploidy("chrY", 15_000_000, 15_000_000, "UNLISTED", false),
+            EffectivePloidy::Diploid
+        );
 
-        // 5. chrM: both Male and Female are Haploid
+        // 5. chrM (explicitly configured) is Haploid; MT (not configured) preserves native ploidy
         assert_eq!(
             cfg.effective_ploidy("chrM", 1_000, 1_000, "MALE_1", false),
             EffectivePloidy::Haploid
         );
         assert_eq!(
-            cfg.effective_ploidy("chrM", 1_000, 1_000, "FEMALE_1", false),
-            EffectivePloidy::Haploid
+            cfg.effective_ploidy("MT", 1_000, 1_000, "FEMALE_1", false),
+            EffectivePloidy::Diploid
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_validate_sample_window_rejects_diploid_records_in_haploid_regions() -> Result<()> {
+        let dir = tempdir()?;
+        let par_bed = dir.path().join("par.bed");
+        fs::write(&par_bed, "chrX\t10000\t2781479\n")?;
+
+        let mut cfg = PloidyConfig::new();
+        cfg.load_par_bed_file(&par_bed)?;
+        cfg.add_haploid_contigs_str("chrM");
+        cfg.set_sample_sex("MALE_1", SampleSex::Male);
+        cfg.set_sample_sex("FEMALE_1", SampleSex::Female);
+
+        let diploid_var = VariantRecord {
+            pos: 5_000_000,
+            qual: 50.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"A"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 40,
+            dp: 20,
+            min_dp: None,
+            ad: smallvec![10, 10, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![400, 0, 400, 450, 450, 900],
+            ps: None,
+        };
+        let haploid_var = VariantRecord {
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
+            pl: smallvec![400, 0, 900],
+            ..diploid_var.clone()
+        };
+
+        // Diploid variant on male non-PAR chrX fails; inside PAR succeeds
+        let mut male_nonpar_buf = PackedWindowBuffer::new();
+        male_nonpar_buf.variants.push(diploid_var.clone());
+        assert!(cfg.validate_sample_window("chrX", "MALE_1", &male_nonpar_buf).is_err());
+
+        let mut male_par_buf = PackedWindowBuffer::new();
+        let mut par_var = diploid_var.clone();
+        par_var.pos = 500_000;
+        male_par_buf.variants.push(par_var);
+        cfg.validate_sample_window("chrX", "MALE_1", &male_par_buf)?;
+
+        // Native haploid variant and haploid RefBlock on male non-PAR chrX succeed
+        let mut male_hap_buf = PackedWindowBuffer::new();
+        male_hap_buf.variants.push(haploid_var);
+        male_hap_buf
+            .ref_blocks
+            .push(RefBlock::new(5_000_001, 5_000_100, 20, 40, 40, 40, REF_FLAG_HAPLOID));
+        cfg.validate_sample_window("chrX", "MALE_1", &male_hap_buf)?;
+
+        // Non-empty diploid RefBlock on male non-PAR chrY fails, whereas zero-depth block passes
+        let mut male_y_diploid_rb = PackedWindowBuffer::new();
+        male_y_diploid_rb
+            .ref_blocks
+            .push(RefBlock::new(10_000_000, 10_001_000, 10, 30, 300, 30, 0));
+        assert!(cfg.validate_sample_window("chrY", "MALE_1", &male_y_diploid_rb).is_err());
+
+        let mut male_y_empty_rb = PackedWindowBuffer::new();
+        male_y_empty_rb
+            .ref_blocks
+            .push(RefBlock::new(1, 25_000, 0, 0, 0, 1, 0));
+        cfg.validate_sample_window("chrY", "MALE_1", &male_y_empty_rb)?;
+
+        // Female diploid records on chrX and chrY succeed (chrY is zero-ploidy, not haploid)
+        cfg.validate_sample_window("chrX", "FEMALE_1", &male_nonpar_buf)?;
+        cfg.validate_sample_window("chrY", "FEMALE_1", &male_y_diploid_rb)?;
+
+        // Configured haploid contig chrM rejects diploid variant or non-empty diploid RefBlock
+        let mut chrm_diploid_var = PackedWindowBuffer::new();
+        chrm_diploid_var.variants.push(diploid_var);
+        assert!(cfg.validate_sample_window("chrM", "FEMALE_1", &chrm_diploid_var).is_err());
+
+        let mut chrm_diploid_rb = PackedWindowBuffer::new();
+        chrm_diploid_rb
+            .ref_blocks
+            .push(RefBlock::new(1, 1000, 50, 40, 400, 40, 0));
+        assert!(cfg.validate_sample_window("chrM", "FEMALE_1", &chrm_diploid_rb).is_err());
+
+        Ok(())
     }
 }

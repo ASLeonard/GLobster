@@ -115,7 +115,6 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         effective_index_format,
     )?;
     let output_format = vcf_writer.output_format();
-    let resolved_ploidy = config.ploidy_config.resolve_with_contigs(&cohort.contigs);
     let aggregator = DefaultDeepVariantAggregator;
 
     let mut total_variant_sites = 0usize;
@@ -136,6 +135,11 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             .try_for_each(|sample| -> Result<()> {
                 let sparse_windows = read_sample_macro_region(sample, region)?;
                 for (win_id, buf) in &sparse_windows {
+                    config.ploidy_config.validate_sample_window(
+                        &region.contig_name,
+                        &sample.sample_name,
+                        buf,
+                    )?;
                     if !buf.variants.is_empty() && *win_id >= start_win && *win_id <= end_win {
                         window_has_variants[(*win_id - start_win) as usize]
                             .store(true, Ordering::Relaxed);
@@ -170,7 +174,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                     win_start,
                     win_end,
                     win_targets.as_deref(),
-                    Some((&region.contig_name, &sample_names, &resolved_ploidy)),
+                    Some((&region.contig_name, &sample_names, &config.ploidy_config)),
                     &config.filter_config,
                     &aggregator,
                 );
@@ -405,22 +409,28 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
 
     #[test]
     fn test_haploid_sex_chromosomes_par_and_mitochondrial_merge() -> Result<()> {
-        use crate::ploidy::{GenomeBuild, SampleSex};
+        use crate::ploidy::SampleSex;
 
         let dir = tempdir()?;
         let male_path = dir.path().join("MALE_XY.g.vcf.gz");
         let female_path = dir.path().join("FEMALE_XX.g.vcf.gz");
+        let par_bed_path = dir.path().join("par.bed");
         let vcf_out_path = dir.path().join("sex_cohort.vcf.gz");
         let bcf_out_path = dir.path().join("sex_cohort.bcf");
 
-        // Test scenarios on GRCh38:
-        // 1. chrX:500000 (inside GRCh38 PAR1 10001..=2781479):
+        std::fs::write(
+            &par_bed_path,
+            "chrX\t10000\t2781479\nchrX\t155701382\t156030895\n",
+        )?;
+
+        // Test scenarios with explicit --par-bed and --haploid-contigs chrM:
+        // 1. chrX:500000 (inside PAR BED 10001..=2781479):
         //    - Male has 0/1 (diploid in PAR1)
         //    - Female has 0/0 RefBlock (diploid in PAR1)
         //    => Expected: AN=4, AC=1, Male=0/1 (3 PLs), Female=0/0 (3 PLs)
         // 2. chrX:5000000 (non-PAR chrX):
-        //    - Male was called in diploid mode as 1/1 (G->A, PL=800,80,0,820,90,990) -> coerced to haploid `1` with 2 PLs (800,0)!
-        //    - Female has 0/1 (G->A, diploid) -> remains `0/1` with 3 PLs!
+        //    - Male has native haploid `1` (G->A, PL=800,0,990 for [G, A, <*>])
+        //    - Female has 0/1 (G->A, diploid) -> remains `0/1` with 3 PLs
         //    => Expected: AN=3, AC=2, Male=`1:...:800,0`, Female=`0/1:...:450,0,420`
         // 3. chrX:6000000 (non-PAR chrX):
         //    - Male has native haploid RefBlock (`0`, PL=0,55)
@@ -432,9 +442,9 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
         //    => Expected:
         //       * chrY:5000000 emitted with AN=1, AC=1, Male=`1:50:20:0,20:1:600,0`, Female=`.:.:.:.:.:.`
         //       * chrY:8000000 (female-only artifact on chrY) is completely suppressed from cohort site discovery!
-        // 5. chrM:1000 (mitochondrial, always haploid):
+        // 5. chrM:1000 (explicitly configured via --haploid-contigs chrM):
         //    - Male has haploid `1` (T->C, PL=500,0,800)
-        //    - Female has diploid RefBlock `0/0` (PL=0,40,400) -> coerced to haploid `0` with PL `0,400`!
+        //    - Female has haploid RefBlock `0` (PL=0,400)
         //    => Expected: AN=2, AC=1, Male=`1:45:80:0,80:1:500,0`, Female=`0:40:60:.:.:0,400`
         let male_vcf = "\
 ##fileformat=VCFv4.2
@@ -443,7 +453,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
 ##contig=<ID=chrM,length=16569>
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tMALE_XY
 chrX\t500000\t.\tA\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:28:14,14,0:0.5,0:500,0,480,550,520,990
-chrX\t5000000\t.\tG\tA,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:25:0,25,0:1,0:800,80,0,820,90,990
+chrX\t5000000\t.\tG\tA,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1:60:25:0,25,0:1,0:800,0,990
 chrX\t5000001\t.\tN\t<*>\t0\t.\tEND=7000000\tGT:GQ:MIN_DP:PL\t0:55:22:0,55
 chrY\t5000000\t.\tA\tG,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1:50:20:0,20,0:1,0:600,0,900
 chrY\t5000001\t.\tN\t<*>\t0\t.\tEND=9000000\tGT:GQ:MIN_DP:PL\t0:45:18:0,45
@@ -461,13 +471,15 @@ chrX\t5000000\t.\tG\tA,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:42:30:15,15,0
 chrX\t6000000\t.\tC\tT,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0:700,90,0,750,110,990
 chrY\t1\t.\tN\t<*>\t0\t.\tEND=7999999\tGT:GQ:MIN_DP:PL\t0/0:20:5:0,15,150
 chrY\t8000000\t.\tC\tA,<*>\t35.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:6:3,3,0:0.5,0:350,0,300,400,380,800
-chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0/0:40:60:0,40,400
+chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0:40:60:0,400
 ";
 
         write_indexed_gvcf_from_str(&male_path, male_vcf)?;
         write_indexed_gvcf_from_str(&female_path, female_vcf)?;
 
-        let mut ploidy_config = PloidyConfig::new().with_genome_build(GenomeBuild::Grch38);
+        let mut ploidy_config = PloidyConfig::new();
+        ploidy_config.load_par_bed_file(&par_bed_path)?;
+        ploidy_config.add_haploid_contigs_str("chrM");
         ploidy_config.set_sample_sex("MALE_XY", SampleSex::Male);
         ploidy_config.set_sample_sex("FEMALE_XX", SampleSex::Female);
 
@@ -557,6 +569,85 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0/0:40:60:0,40,400
         assert!(bcf_lines[2].ends_with("\t0:55:22:22:.:.:0,55:PASS\t1/1:60:30:.:0,30:1:700,90,0:PASS"));
         assert!(bcf_lines[3].starts_with("chrY\t5000000\t.\tA\tG\t60\tPASS\tDP=20;NS=1;AN=1;AC=1;AF=1;AQ=600\t"));
         assert!(bcf_lines[4].ends_with("\t1:45:80:.:0,80:1:500,0:PASS\t0:40:60:60:.:.:0,400:PASS"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_sex_map_and_haploid_contigs_reject_diploid_upstream_gvcfs() -> Result<()> {
+        use crate::ploidy::SampleSex;
+
+        let dir = tempdir()?;
+        let male_dip_x_path = dir.path().join("MALE_DIP_X.g.vcf.gz");
+        let chrm_dip_path = dir.path().join("CHRM_DIP.g.vcf.gz");
+        let out_path = dir.path().join("should_fail.vcf.gz");
+
+        let male_dip_x_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chrX,length=10000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tMALE_XY
+chrX\t5000000\t.\tG\tA,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:25:12,13,0:0.52,0:500,0,480,550,520,990
+";
+        let chrm_dip_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chrM,length=16569>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.5,0:500,0,500,600,600,900
+";
+        write_indexed_gvcf_from_str(&male_dip_x_path, male_dip_x_vcf)?;
+        write_indexed_gvcf_from_str(&chrm_dip_path, chrm_dip_vcf)?;
+
+        // 1. `--sex-map` on a male sample with diploid non-PAR chrX call must error
+        let mut sex_ploidy = PloidyConfig::new();
+        sex_ploidy.set_sample_sex("MALE_XY", SampleSex::Male);
+        let sex_cfg = MergeConfig {
+            input_gvcfs: vec![male_dip_x_path.clone()],
+            output_vcf: out_path.clone(),
+            index_format: OutputIndexFormat::None,
+            target_regions: None,
+            ploidy_config: sex_ploidy,
+            filter_config: FilterConfig::default(),
+            macro_region_size: 10_000_000,
+            window_size: 1_000_000,
+            max_memtable_mb: 32,
+        };
+        let sex_err = run_merge_pipeline(&sex_cfg)
+            .expect_err("expected diploid male chrX call to fail when --sex-map is set");
+        assert!(sex_err.to_string().contains("MALE_XY"));
+        assert!(sex_err.to_string().contains("chrX"));
+
+        // 2. `--haploid-contigs chrM` on a sample with diploid chrM call must error
+        let mut hap_ploidy = PloidyConfig::new();
+        hap_ploidy.add_haploid_contigs_str("chrM");
+        let hap_cfg = MergeConfig {
+            input_gvcfs: vec![chrm_dip_path.clone()],
+            output_vcf: out_path.clone(),
+            index_format: OutputIndexFormat::None,
+            target_regions: None,
+            ploidy_config: hap_ploidy,
+            filter_config: FilterConfig::default(),
+            macro_region_size: 10_000_000,
+            window_size: 1_000_000,
+            max_memtable_mb: 32,
+        };
+        let hap_err = run_merge_pipeline(&hap_cfg)
+            .expect_err("expected diploid chrM call to fail when --haploid-contigs chrM is set");
+        assert!(hap_err.to_string().contains("chrM"));
+
+        // 3. Without `--sex-map` or `--haploid-contigs`, both merge cleanly preserving diploid 0/1
+        let default_cfg = MergeConfig {
+            input_gvcfs: vec![male_dip_x_path, chrm_dip_path],
+            output_vcf: out_path,
+            index_format: OutputIndexFormat::None,
+            target_regions: None,
+            ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
+            macro_region_size: 10_000_000,
+            window_size: 1_000_000,
+            max_memtable_mb: 32,
+        };
+        let stats = run_merge_pipeline(&default_cfg)?;
+        assert_eq!(stats.total_variant_sites, 2);
 
         Ok(())
     }
