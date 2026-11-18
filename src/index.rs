@@ -8,6 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use noodles::bgzf;
@@ -107,12 +108,14 @@ impl CompactContigIndex {
             true,
         )?;
         let mut linear = rs.index().clone();
-        let mut last_nonzero = bgzf::VirtualPosition::default();
-        for vpos in &mut linear {
-            if *vpos == bgzf::VirtualPosition::default() {
-                *vpos = last_nonzero;
-            } else {
-                last_nonzero = *vpos;
+        if let Some(first_nz) = linear
+            .iter()
+            .position(|&v| v != bgzf::VirtualPosition::default())
+        {
+            for j in ((first_nz + 1)..linear.len()).rev() {
+                if linear[j - 1] == bgzf::VirtualPosition::default() {
+                    linear[j - 1] = linear[j];
+                }
             }
         }
         compact.linear_index = linear.into_boxed_slice();
@@ -187,7 +190,8 @@ impl CompactContigIndex {
                 let end_idx = start_idx + bin.chunk_len as usize;
                 for &chunk in &self.chunks[start_idx..end_idx] {
                     if chunk.end() > min_offset {
-                        raw_chunks.push(chunk);
+                        let clamped_start = chunk.start().max(min_offset);
+                        raw_chunks.push(Chunk::new(clamped_start, chunk.end()));
                     }
                 }
             }
@@ -419,7 +423,7 @@ fn max_cached_sample_fds(needed_samples: usize) -> usize {
 }
 
 /// Metadata and in-memory index for a single input sample gVCF.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SampleDataset {
     pub sample_id: u32,
     pub sample_name: String,
@@ -427,6 +431,57 @@ pub struct SampleDataset {
     pub index: LoadedIndex,
     /// Cached open file handle for stateless concurrent `pread` (`read_at`) across worker threads.
     pub file: Option<Arc<File>>,
+    pub(crate) max_read_offset: AtomicU64,
+    pub(crate) evicted_offset: AtomicU64,
+}
+
+impl Clone for SampleDataset {
+    fn clone(&self) -> Self {
+        Self {
+            sample_id: self.sample_id,
+            sample_name: self.sample_name.clone(),
+            vcf_path: self.vcf_path.clone(),
+            index: self.index.clone(),
+            file: self.file.clone(),
+            max_read_offset: AtomicU64::new(self.max_read_offset.load(Ordering::Relaxed)),
+            evicted_offset: AtomicU64::new(self.evicted_offset.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+impl SampleDataset {
+    #[inline]
+    pub(crate) fn record_read_offset(&self, offset: u64) {
+        self.max_read_offset.fetch_max(offset, Ordering::Relaxed);
+    }
+
+    /// Evicts Linux page cache strictly behind the current read cursor (leaving an 8 MiB
+    /// trailing safety window for active BGZF blocks and Lustre readahead).
+    pub fn evict_behind_cursor_page_cache(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(file) = &self.file {
+            const TRAILING_KEEP_BYTES: u64 = 8 * 1024 * 1024;
+            const MIN_EVICT_STEP_BYTES: u64 = 4 * 1024 * 1024;
+            let max_off = self.max_read_offset.load(Ordering::Relaxed);
+            let safe_end = max_off.saturating_sub(TRAILING_KEEP_BYTES) & !4095;
+            let prev = self.evicted_offset.load(Ordering::Relaxed);
+            if safe_end >= prev.saturating_add(MIN_EVICT_STEP_BYTES)
+                && self
+                    .evicted_offset
+                    .compare_exchange(prev, safe_end, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                unsafe {
+                    let _ = libc::posix_fadvise(
+                        file.as_raw_fd(),
+                        prev as libc::off_t,
+                        (safe_end - prev) as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Unified metadata across the entire cohort of input gVCFs.
@@ -451,11 +506,15 @@ impl CohortMetadata {
             .collect()
     }
 
-    /// Evicts cached index structures for `contig_name` across all samples once processed.
+    /// Evicts cached index structures for `contig_name` across all samples once processed
+    /// and releases behind-cursor input page cache on Linux.
     pub fn evict_contig(&mut self, contig_name: &str) {
         for sample in &mut self.samples {
             sample.index.evict_contig(contig_name);
         }
+        self.samples
+            .par_iter()
+            .for_each(SampleDataset::evict_behind_cursor_page_cache);
     }
 }
 
@@ -886,6 +945,8 @@ pub fn load_cohort_metadata(vcf_paths: &[PathBuf]) -> Result<CohortMetadata> {
             vcf_path: path.clone(),
             index,
             file: cached_file,
+            max_read_offset: AtomicU64::new(0),
+            evicted_offset: AtomicU64::new(0),
         });
     }
 
@@ -973,9 +1034,7 @@ pub fn plan_macro_regions_with_targets(
     regions
 }
 
-const PREAD_BUF_CAP: usize = 64 * 1024;
-#[cfg(unix)]
-const MAX_SINGLE_SHOT_PREAD_CAP: usize = 32 * 1024 * 1024;
+const PREAD_BUF_CAP: usize = 128 * 1024;
 
 enum PreadSource<'a> {
     #[cfg(unix)]
@@ -1006,36 +1065,18 @@ fn pread_once(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-#[cfg(unix)]
-#[inline]
-fn pread_all(file: &File, buf: &mut [u8], mut offset: u64) -> io::Result<usize> {
-    let mut total = 0usize;
-    while total < buf.len() {
-        let n = pread_once(file, &mut buf[total..], offset)?;
-        if n == 0 {
-            break;
-        }
-        total += n;
-        offset += n as u64;
-    }
-    Ok(total)
-}
-
-/// BGZF file reader with single-shot contiguous sub-region buffering (64 KiB to 32 MiB).
-/// Unix uses positional reads on cached handles; other platforms open a per-reader file handle
-/// to avoid sharing a mutable OS file offset.
+/// BGZF file reader with a 128 KiB read-ahead buffer. Unix uses positional reads on cached handles;
+/// other platforms open a per-reader file handle to avoid sharing a mutable OS file offset.
 struct PreadFileReader<'a> {
     source: PreadSource<'a>,
     pos: u64,
     buf: Vec<u8>,
     buf_pos: usize,
     buf_len: usize,
-    #[cfg_attr(not(unix), allow(dead_code))]
-    span_end_offset: u64,
 }
 
 impl<'a> PreadFileReader<'a> {
-    fn from_sample_with_span_end(sample: &'a SampleDataset, span_end_offset: u64) -> Result<Self> {
+    fn from_sample(sample: &'a SampleDataset) -> Result<Self> {
         #[cfg(unix)]
         let source = match &sample.file {
             Some(f) => PreadSource::Borrowed(f.as_ref()),
@@ -1057,13 +1098,7 @@ impl<'a> PreadFileReader<'a> {
             buf: Vec::new(),
             buf_pos: 0,
             buf_len: 0,
-            span_end_offset,
         })
-    }
-
-    #[allow(dead_code)]
-    fn from_sample(sample: &'a SampleDataset) -> Result<Self> {
-        Self::from_sample_with_span_end(sample, 0)
     }
 }
 
@@ -1083,22 +1118,15 @@ impl Read for PreadFileReader<'_> {
 
         #[cfg(unix)]
         {
-            let target_cap = if self.span_end_offset > self.pos {
-                (self.span_end_offset - self.pos)
-                    .clamp(PREAD_BUF_CAP as u64, MAX_SINGLE_SHOT_PREAD_CAP as u64)
-                    as usize
-            } else {
-                PREAD_BUF_CAP
-            };
-            if out.len() >= target_cap {
+            if out.len() >= PREAD_BUF_CAP {
                 let n = pread_once(self.source.as_file(), out, self.pos)?;
                 self.pos += n as u64;
                 return Ok(n);
             }
-            if self.buf.len() != target_cap {
-                self.buf.resize(target_cap, 0);
+            if self.buf.len() != PREAD_BUF_CAP {
+                self.buf.resize(PREAD_BUF_CAP, 0);
             }
-            let n = pread_all(self.source.as_file(), &mut self.buf, self.pos)?;
+            let n = pread_once(self.source.as_file(), &mut self.buf, self.pos)?;
             self.buf_pos = 0;
             self.buf_len = n;
             if n == 0 {
@@ -1242,14 +1270,7 @@ pub fn read_sample_sub_region(
         return Ok(Vec::new());
     }
 
-    let first_comp = chunks.first().map(|c| c.start().compressed()).unwrap_or(0);
-    let last_comp = chunks.last().map(|c| c.end().compressed()).unwrap_or(0);
-    let span_end_offset = if last_comp > first_comp {
-        last_comp.saturating_add(65_536)
-    } else {
-        0
-    };
-    let pread_reader = PreadFileReader::from_sample_with_span_end(sample, span_end_offset)?;
+    let pread_reader = PreadFileReader::from_sample(sample)?;
     let mut reader = bgzf::io::Reader::new(pread_reader);
     let mut packer = RegionWindowPacker::new(sub_start, sub_end, window_size);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
@@ -1338,6 +1359,7 @@ pub fn read_sample_sub_region(
         highest_vpos = Some(reader.virtual_position());
     }
 
+    sample.record_read_offset(reader.get_ref().pos);
     Ok(packer.into_non_empty_windows())
 }
 
@@ -1609,6 +1631,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         .collect();
 
         // Linear index has slots for [0..16384), [16384..32768), [32768..49152) (0 gap), [49152..65536).
+        // `from_tabix` backward-fills interior gap slot [32768..49152) to 500 (matching htslib).
         let linear = vec![
             bgzf::VirtualPosition::from(100),
             bgzf::VirtualPosition::from(250),
@@ -1618,11 +1641,20 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         let rs = CsiReferenceSequence::new(bins, linear, None);
         let compact = CompactContigIndex::from_tabix(&rs).expect("non-empty bins");
 
-        // Interior 16 kb gap [32768..49152) forward-fills min_offset=250: skips early_chunk (end=200 <= 250)
-        // while keeping parent bin 0's spanning chunk (end=450 > 250).
-        assert_eq!(compact.query(14, 5, 35_000, 40_000)?, vec![span_chunk]);
+        // Query in [16384..32768) has min_offset=250: clamps bin 0's spanning chunk start from 150 -> 250
+        // and coalesces with mid_chunk (250..350).
+        assert_eq!(
+            compact.query(14, 5, 17_000, 30_000)?,
+            vec![Chunk::new(
+                bgzf::VirtualPosition::from(250),
+                bgzf::VirtualPosition::from(450),
+            )]
+        );
 
-        // Beyond last linear-index bin (>= 65536): falls back to last=500 so early chunks in bin 0 are filtered out.
+        // Interior 16 kb gap [32768..49152) backward-fills min_offset=500: skips span_chunk (end=450 <= 500).
+        assert!(compact.query(14, 5, 35_000, 40_000)?.is_empty());
+
+        // Beyond last linear-index bin (>= 65536): falls back to last=500 so early/spanning chunks are filtered out.
         assert!(compact.query(14, 5, 80_000, 90_000)?.is_empty());
 
         // Tail region overlapping bin 4684 returns tail_chunk cleanly.

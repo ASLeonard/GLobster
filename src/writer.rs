@@ -1555,6 +1555,12 @@ impl CohortVcfWriter {
         self.output_format
     }
 
+    /// Returns the total compressed byte offset written so far.
+    #[inline]
+    pub fn compressed_offset(&self) -> u64 {
+        self.compressed_offset
+    }
+
     /// Returns whether this writer expects BGZF-compressed window chunks.
     #[inline]
     pub fn is_bgzf_compressed(&self) -> bool {

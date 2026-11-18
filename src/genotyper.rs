@@ -254,21 +254,53 @@ impl SampleColumns {
         self.num_samples == 0
     }
 
+    #[inline]
     pub fn reserve(&mut self, additional: usize) {
-        self.gt0.reserve(additional);
-        self.gt1.reserve(additional);
-        self.phased.reserve(additional);
-        self.ft.reserve(additional);
-        self.gq.reserve(additional);
-        self.dp.reserve(additional);
-        self.min_dp.reserve(additional);
-        self.ps.reserve(additional);
-        self.ad_data.reserve(additional * self.ad_stride);
-        self.ad_len.reserve(additional);
-        self.vaf_data.reserve(additional * self.vaf_stride);
-        self.vaf_len.reserve(additional);
-        self.pl_data.reserve(additional * self.pl_stride);
-        self.pl_len.reserve(additional);
+        if self.gt0.capacity() - self.gt0.len() < additional {
+            self.gt0.reserve(additional);
+        }
+        if self.gt1.capacity() - self.gt1.len() < additional {
+            self.gt1.reserve(additional);
+        }
+        if self.phased.capacity() - self.phased.len() < additional {
+            self.phased.reserve(additional);
+        }
+        if self.ft.capacity() - self.ft.len() < additional {
+            self.ft.reserve(additional);
+        }
+        if self.gq.capacity() - self.gq.len() < additional {
+            self.gq.reserve(additional);
+        }
+        if self.dp.capacity() - self.dp.len() < additional {
+            self.dp.reserve(additional);
+        }
+        if self.min_dp.capacity() - self.min_dp.len() < additional {
+            self.min_dp.reserve(additional);
+        }
+        if self.ps.capacity() - self.ps.len() < additional {
+            self.ps.reserve(additional);
+        }
+        let need_ad = additional * self.ad_stride;
+        if self.ad_data.capacity() - self.ad_data.len() < need_ad {
+            self.ad_data.reserve(need_ad);
+        }
+        if self.ad_len.capacity() - self.ad_len.len() < additional {
+            self.ad_len.reserve(additional);
+        }
+        let need_vaf = additional * self.vaf_stride;
+        if self.vaf_data.capacity() - self.vaf_data.len() < need_vaf {
+            self.vaf_data.reserve(need_vaf);
+        }
+        if self.vaf_len.capacity() - self.vaf_len.len() < additional {
+            self.vaf_len.reserve(additional);
+        }
+        let need_pl = additional * self.pl_stride;
+        if self.pl_data.capacity() - self.pl_data.len() < need_pl {
+            self.pl_data.reserve(need_pl);
+        }
+        if self.pl_len.capacity() - self.pl_len.len() < additional {
+            self.pl_len.reserve(additional);
+        }
     }
 
     pub fn clear_for_alleles(&mut self, num_samples: usize, num_alts: usize) {
@@ -297,7 +329,13 @@ impl SampleColumns {
         self.max_vaf_len = 1;
         self.max_pl_len = 1;
         self.max_ft_len = 1;
-        self.reserve(num_samples);
+        if self.gt0.capacity() < num_samples
+            || self.ad_data.capacity() < num_samples * self.ad_stride
+            || self.vaf_data.capacity() < num_samples * self.vaf_stride
+            || self.pl_data.capacity() < num_samples * self.pl_stride
+        {
+            self.reserve(num_samples);
+        }
     }
 
     #[cold]
