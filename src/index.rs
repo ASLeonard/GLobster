@@ -106,7 +106,16 @@ impl CompactContigIndex {
             |_, _| bgzf::VirtualPosition::default(),
             true,
         )?;
-        compact.linear_index = rs.index().clone().into_boxed_slice();
+        let mut linear = rs.index().clone();
+        let mut last_nonzero = bgzf::VirtualPosition::default();
+        for vpos in &mut linear {
+            if *vpos == bgzf::VirtualPosition::default() {
+                *vpos = last_nonzero;
+            } else {
+                last_nonzero = *vpos;
+            }
+        }
+        compact.linear_index = linear.into_boxed_slice();
         Some(compact)
     }
 
@@ -1524,6 +1533,60 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         assert_eq!((planned[1].start, planned[1].end), (400_001, 600_000));
         assert!(!planned[1].window_overlaps_targets(4)); // 400001..=500000 overlaps at 500000! Wait: 400001..=500000 includes 500_000!
         assert!(planned[1].window_overlaps_targets(5));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_compact_tabix_index_gap_and_tail_min_offset_filtering() -> Result<()> {
+        use noodles::csi::binning_index::index::reference_sequence::Bin;
+
+        // Bin 4681 covers 0-based [0, 16384), bin 4682 covers [16384, 32768),
+        // bin 4684 covers [49152, 65536), and parent bin 0 covers the entire contig.
+        let early_chunk = Chunk::new(
+            bgzf::VirtualPosition::from(100),
+            bgzf::VirtualPosition::from(200),
+        );
+        let span_chunk = Chunk::new(
+            bgzf::VirtualPosition::from(150),
+            bgzf::VirtualPosition::from(450),
+        );
+        let mid_chunk = Chunk::new(
+            bgzf::VirtualPosition::from(250),
+            bgzf::VirtualPosition::from(350),
+        );
+        let tail_chunk = Chunk::new(
+            bgzf::VirtualPosition::from(500),
+            bgzf::VirtualPosition::from(700),
+        );
+        let bins = [
+            (0usize, Bin::new(vec![span_chunk])),
+            (4681usize, Bin::new(vec![early_chunk])),
+            (4682usize, Bin::new(vec![mid_chunk])),
+            (4684usize, Bin::new(vec![tail_chunk])),
+        ]
+        .into_iter()
+        .collect();
+
+        // Linear index has slots for [0..16384), [16384..32768), [32768..49152) (0 gap), [49152..65536).
+        let linear = vec![
+            bgzf::VirtualPosition::from(100),
+            bgzf::VirtualPosition::from(250),
+            bgzf::VirtualPosition::default(),
+            bgzf::VirtualPosition::from(500),
+        ];
+        let rs = CsiReferenceSequence::new(bins, linear, None);
+        let compact = CompactContigIndex::from_tabix(&rs).expect("non-empty bins");
+
+        // Interior 16 kb gap [32768..49152) forward-fills min_offset=250: skips early_chunk (end=200 <= 250)
+        // while keeping parent bin 0's spanning chunk (end=450 > 250).
+        assert_eq!(compact.query(14, 5, 35_000, 40_000)?, vec![span_chunk]);
+
+        // Beyond last linear-index bin (>= 65536): falls back to last=500 so early chunks in bin 0 are filtered out.
+        assert!(compact.query(14, 5, 80_000, 90_000)?.is_empty());
+
+        // Tail region overlapping bin 4684 returns tail_chunk cleanly.
+        assert_eq!(compact.query(14, 5, 50_000, 90_000)?, vec![tail_chunk]);
 
         Ok(())
     }
