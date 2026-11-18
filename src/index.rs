@@ -124,6 +124,7 @@ impl CompactContigIndex {
             return self
                 .linear_index
                 .get(beg_0based >> u32::from(min_shift))
+                .or_else(|| self.linear_index.last())
                 .copied()
                 .unwrap_or_default();
         }
@@ -1002,14 +1003,10 @@ struct PreadFileReader<'a> {
     buf: Vec<u8>,
     buf_pos: usize,
     buf_len: usize,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    first_read_offset: Option<u64>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    evict_end_offset: u64,
 }
 
 impl<'a> PreadFileReader<'a> {
-    fn from_sample_with_bounds(sample: &'a SampleDataset, last_chunk_start: u64) -> Result<Self> {
+    fn from_sample(sample: &'a SampleDataset) -> Result<Self> {
         #[cfg(unix)]
         let source = match &sample.file {
             Some(f) => PreadSource::Borrowed(f.as_ref()),
@@ -1031,36 +1028,7 @@ impl<'a> PreadFileReader<'a> {
             buf: Vec::new(),
             buf_pos: 0,
             buf_len: 0,
-            first_read_offset: None,
-            evict_end_offset: last_chunk_start & !4095,
         })
-    }
-
-    #[inline]
-    fn record_read_offset(&mut self, offset: u64, n: usize) {
-        if n > 0 {
-            self.first_read_offset.get_or_insert(offset);
-        }
-    }
-}
-
-impl Drop for PreadFileReader<'_> {
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        if let Some(start) = self.first_read_offset {
-            let aligned_start = (start & !4095).saturating_sub(65_536);
-            let aligned_end = self.evict_end_offset;
-            if aligned_end > aligned_start {
-                unsafe {
-                    let _ = libc::posix_fadvise(
-                        self.source.as_file().as_raw_fd(),
-                        aligned_start as libc::off_t,
-                        (aligned_end - aligned_start) as libc::off_t,
-                        libc::POSIX_FADV_DONTNEED,
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -1081,18 +1049,14 @@ impl Read for PreadFileReader<'_> {
         #[cfg(unix)]
         {
             if out.len() >= PREAD_BUF_CAP {
-                let read_off = self.pos;
-                let n = pread_once(self.source.as_file(), out, read_off)?;
-                self.record_read_offset(read_off, n);
+                let n = pread_once(self.source.as_file(), out, self.pos)?;
                 self.pos += n as u64;
                 return Ok(n);
             }
             if self.buf.len() != PREAD_BUF_CAP {
                 self.buf.resize(PREAD_BUF_CAP, 0);
             }
-            let read_off = self.pos;
-            let n = pread_once(self.source.as_file(), &mut self.buf, read_off)?;
-            self.record_read_offset(read_off, n);
+            let n = pread_once(self.source.as_file(), &mut self.buf, self.pos)?;
             self.buf_pos = 0;
             self.buf_len = n;
             if n == 0 {
@@ -1107,11 +1071,9 @@ impl Read for PreadFileReader<'_> {
 
         #[cfg(not(unix))]
         {
-            let read_off = self.pos;
             let mut f = self.source.as_file();
-            f.seek(SeekFrom::Start(read_off))?;
+            f.seek(SeekFrom::Start(self.pos))?;
             let n = f.read(out)?;
-            self.record_read_offset(read_off, n);
             self.pos += n as u64;
             Ok(n)
         }
@@ -1238,8 +1200,7 @@ pub fn read_sample_sub_region(
         return Ok(Vec::new());
     }
 
-    let last_chunk_start = chunks.last().map(|c| c.end().compressed()).unwrap_or(0);
-    let pread_reader = PreadFileReader::from_sample_with_bounds(sample, last_chunk_start)?;
+    let pread_reader = PreadFileReader::from_sample(sample)?;
     let mut reader = bgzf::io::Reader::new(pread_reader);
     let mut packer = RegionWindowPacker::new(sub_start, sub_end, window_size);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);

@@ -906,17 +906,12 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 evicted_any_contig = true;
             }
         }
-        let should_trim =
-            evicted_any_contig || (batch_idx + 1) % 8 == 0 || batch_idx + 1 == total_batches;
-        if should_trim {
-            vcf_writer.flush_and_evict_page_cache()?;
-        }
         let batch_write_secs = t_write.elapsed().as_secs_f64();
         write_index_secs += batch_write_secs;
         completed_windows += num_slots;
 
-        if should_trim {
-            trim_allocator_memory(true);
+        if evicted_any_contig {
+            trim_allocator_memory(false);
         }
 
         if config.verbose {
