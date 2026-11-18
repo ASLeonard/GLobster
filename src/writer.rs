@@ -1145,13 +1145,6 @@ pub fn compress_bgzf_chunk(uncompressed: &[u8]) -> Result<Vec<u8>> {
     Ok(writer.into_inner())
 }
 
-#[inline]
-fn shrink_excess_bgzf_capacity(bytes: &mut Vec<u8>) {
-    if bytes.capacity() > bytes.len().saturating_mul(2).max(65_536) {
-        bytes.shrink_to_fit();
-    }
-}
-
 /// Encodes and (for `.vcf.gz` / `.bcf`) BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a
 /// worker thread according to `output_format`, capturing each record's local BGZF virtual-position
 /// span for on-the-fly `.tbi`/`.csi` indexing.
@@ -1176,7 +1169,7 @@ pub fn encode_indexed_window_records_for_format(
         OutputFormat::VcfBgzf => {
             let approx_line_len = 64 + records[0].samples.len() * 28;
             let mut writer =
-                bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_line_len / 6 + 1024));
+                bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_line_len / 2 + 64));
             let mut line_buf = Vec::with_capacity(approx_line_len);
             let mut index_entries = Vec::with_capacity(records.len());
 
@@ -1196,8 +1189,7 @@ pub fn encode_indexed_window_records_for_format(
             }
 
             writer.flush()?;
-            let mut bytes = writer.into_inner();
-            shrink_excess_bgzf_capacity(&mut bytes);
+            let bytes = writer.into_inner();
             Ok(EncodedWindowChunk {
                 bytes,
                 index_entries,
@@ -1206,7 +1198,7 @@ pub fn encode_indexed_window_records_for_format(
         OutputFormat::Bcf => {
             let approx_rec_len = 64 + records[0].samples.len() * 20;
             let mut writer =
-                bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_rec_len / 6 + 1024));
+                bgzf::io::Writer::new(Vec::with_capacity(records.len() * approx_rec_len / 2 + 64));
             let mut rec_buf = Vec::with_capacity(approx_rec_len);
             let mut index_entries = Vec::with_capacity(records.len());
 
@@ -1226,8 +1218,7 @@ pub fn encode_indexed_window_records_for_format(
             }
 
             writer.flush()?;
-            let mut bytes = writer.into_inner();
-            shrink_excess_bgzf_capacity(&mut bytes);
+            let bytes = writer.into_inner();
             Ok(EncodedWindowChunk {
                 bytes,
                 index_entries,
@@ -1251,10 +1242,8 @@ pub fn encode_indexed_window_records(
     encode_indexed_window_records_for_format(0, contig_name, records, format)
 }
 
-pub(crate) const SITE_PAR_CHUNK_SIZE: usize = 256;
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_site_slice_for_format<A: FormatAggregator>(
+fn encode_site_slice_for_format<A: FormatAggregator>(
     contig_id: u16,
     contig_name: &str,
     sample_windows: &[PackedWindowBuffer],
@@ -1295,7 +1284,7 @@ pub(crate) fn encode_site_slice_for_format<A: FormatAggregator>(
         OutputFormat::VcfBgzf => {
             let approx_line_len = 64 + sample_windows.len() * 28;
             let mut writer = bgzf::io::Writer::new(Vec::with_capacity(
-                sites_slice.len().max(1) * approx_line_len / 6 + 1024,
+                sites_slice.len().max(1) * approx_line_len / 2 + 64,
             ));
             let mut line_buf = Vec::with_capacity(approx_line_len);
             let mut index_entries = Vec::with_capacity(sites_slice.len());
@@ -1325,8 +1314,7 @@ pub(crate) fn encode_site_slice_for_format<A: FormatAggregator>(
                 return Ok((0, EncodedWindowChunk::default()));
             }
             writer.flush()?;
-            let mut bytes = writer.into_inner();
-            shrink_excess_bgzf_capacity(&mut bytes);
+            let bytes = writer.into_inner();
             Ok((
                 site_count,
                 EncodedWindowChunk {
@@ -1338,7 +1326,7 @@ pub(crate) fn encode_site_slice_for_format<A: FormatAggregator>(
         OutputFormat::Bcf => {
             let approx_rec_len = 64 + sample_windows.len() * 20;
             let mut writer = bgzf::io::Writer::new(Vec::with_capacity(
-                sites_slice.len().max(1) * approx_rec_len / 6 + 1024,
+                sites_slice.len().max(1) * approx_rec_len / 2 + 64,
             ));
             let mut rec_buf = Vec::with_capacity(approx_rec_len);
             let mut index_entries = Vec::with_capacity(sites_slice.len());
@@ -1368,8 +1356,7 @@ pub(crate) fn encode_site_slice_for_format<A: FormatAggregator>(
                 return Ok((0, EncodedWindowChunk::default()));
             }
             writer.flush()?;
-            let mut bytes = writer.into_inner();
-            shrink_excess_bgzf_capacity(&mut bytes);
+            let bytes = writer.into_inner();
             Ok((
                 site_count,
                 EncodedWindowChunk {
@@ -1398,6 +1385,8 @@ pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
     aggregator: &A,
     output_format: OutputFormat,
 ) -> Result<(usize, EncodedWindowChunk)> {
+    const SITE_PAR_CHUNK_SIZE: usize = 256;
+
     let unified_sites = unify_window_sites_with_options(
         sample_windows,
         window_start,
@@ -1594,22 +1583,6 @@ impl CohortVcfWriter {
         if !chunk.is_empty() {
             self.inner.write_all(chunk)?;
             self.compressed_offset += chunk.len() as u64;
-        }
-        Ok(())
-    }
-
-    /// Flushes buffered output bytes and asks Linux to evict clean output file pages from cache.
-    pub fn flush_and_evict_page_cache(&mut self) -> Result<()> {
-        self.inner.flush()?;
-        #[cfg(target_os = "linux")]
-        unsafe {
-            use std::os::unix::io::AsRawFd;
-            let _ = libc::posix_fadvise(
-                self.inner.get_ref().as_raw_fd(),
-                0,
-                0,
-                libc::POSIX_FADV_DONTNEED,
-            );
         }
         Ok(())
     }
