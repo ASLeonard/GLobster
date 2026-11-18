@@ -974,6 +974,8 @@ pub fn plan_macro_regions_with_targets(
 }
 
 const PREAD_BUF_CAP: usize = 64 * 1024;
+#[cfg(unix)]
+const MAX_SINGLE_SHOT_PREAD_CAP: usize = 32 * 1024 * 1024;
 
 enum PreadSource<'a> {
     #[cfg(unix)]
@@ -1004,18 +1006,36 @@ fn pread_once(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-/// BGZF file reader with a 64 KiB read-ahead buffer. Unix uses positional reads on cached handles;
-/// other platforms open a per-reader file handle to avoid sharing a mutable OS file offset.
+#[cfg(unix)]
+#[inline]
+fn pread_all(file: &File, buf: &mut [u8], mut offset: u64) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = pread_once(file, &mut buf[total..], offset)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        offset += n as u64;
+    }
+    Ok(total)
+}
+
+/// BGZF file reader with single-shot contiguous sub-region buffering (64 KiB to 32 MiB).
+/// Unix uses positional reads on cached handles; other platforms open a per-reader file handle
+/// to avoid sharing a mutable OS file offset.
 struct PreadFileReader<'a> {
     source: PreadSource<'a>,
     pos: u64,
     buf: Vec<u8>,
     buf_pos: usize,
     buf_len: usize,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    span_end_offset: u64,
 }
 
 impl<'a> PreadFileReader<'a> {
-    fn from_sample(sample: &'a SampleDataset) -> Result<Self> {
+    fn from_sample_with_span_end(sample: &'a SampleDataset, span_end_offset: u64) -> Result<Self> {
         #[cfg(unix)]
         let source = match &sample.file {
             Some(f) => PreadSource::Borrowed(f.as_ref()),
@@ -1037,7 +1057,13 @@ impl<'a> PreadFileReader<'a> {
             buf: Vec::new(),
             buf_pos: 0,
             buf_len: 0,
+            span_end_offset,
         })
+    }
+
+    #[allow(dead_code)]
+    fn from_sample(sample: &'a SampleDataset) -> Result<Self> {
+        Self::from_sample_with_span_end(sample, 0)
     }
 }
 
@@ -1057,15 +1083,22 @@ impl Read for PreadFileReader<'_> {
 
         #[cfg(unix)]
         {
-            if out.len() >= PREAD_BUF_CAP {
+            let target_cap = if self.span_end_offset > self.pos {
+                (self.span_end_offset - self.pos)
+                    .clamp(PREAD_BUF_CAP as u64, MAX_SINGLE_SHOT_PREAD_CAP as u64)
+                    as usize
+            } else {
+                PREAD_BUF_CAP
+            };
+            if out.len() >= target_cap {
                 let n = pread_once(self.source.as_file(), out, self.pos)?;
                 self.pos += n as u64;
                 return Ok(n);
             }
-            if self.buf.len() != PREAD_BUF_CAP {
-                self.buf.resize(PREAD_BUF_CAP, 0);
+            if self.buf.len() != target_cap {
+                self.buf.resize(target_cap, 0);
             }
-            let n = pread_once(self.source.as_file(), &mut self.buf, self.pos)?;
+            let n = pread_all(self.source.as_file(), &mut self.buf, self.pos)?;
             self.buf_pos = 0;
             self.buf_len = n;
             if n == 0 {
@@ -1209,7 +1242,14 @@ pub fn read_sample_sub_region(
         return Ok(Vec::new());
     }
 
-    let pread_reader = PreadFileReader::from_sample(sample)?;
+    let first_comp = chunks.first().map(|c| c.start().compressed()).unwrap_or(0);
+    let last_comp = chunks.last().map(|c| c.end().compressed()).unwrap_or(0);
+    let span_end_offset = if last_comp > first_comp {
+        last_comp.saturating_add(65_536)
+    } else {
+        0
+    };
+    let pread_reader = PreadFileReader::from_sample_with_span_end(sample, span_end_offset)?;
     let mut reader = bgzf::io::Reader::new(pread_reader);
     let mut packer = RegionWindowPacker::new(sub_start, sub_end, window_size);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);

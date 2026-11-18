@@ -107,8 +107,7 @@ pub struct MergeStats {
     pub write_index_secs: f64,
 }
 
-const SUB_REGION_WINDOWS: u32 = 32;
-const EST_BYTES_PER_SAMPLE_WINDOW: usize = 64 * 1024;
+const SUB_REGION_WINDOWS: u32 = 300;
 
 #[inline]
 fn trim_allocator_memory(force: bool) {
@@ -512,34 +511,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let memtable_bytes = config.max_memtable_mb.max(16) * 1024 * 1024;
     let raw_max_windows = (config.macro_region_size / config.window_size.max(1)).max(1) as usize;
     let num_samples = cohort.samples.len();
-    let max_batch_windows = if config.max_memtable_mb > 0 {
-        let per_win_bytes = num_samples
-            .max(1)
-            .saturating_mul(EST_BYTES_PER_SAMPLE_WINDOW);
-        (memtable_bytes / per_win_bytes).clamp(1, raw_max_windows)
-    } else {
-        raw_max_windows
-    };
-    let batch_span = (max_batch_windows as u32).saturating_mul(config.window_size);
-    let exec_source_regions = if config.max_memtable_mb > 0 && batch_span > 0 {
-        let aligned_macro_size = ((config.macro_region_size / batch_span).max(1))
-            .saturating_mul(batch_span)
-            .max(batch_span);
-        if aligned_macro_size == config.macro_region_size {
-            macro_regions.clone()
-        } else {
-            plan_macro_regions_with_targets(
-                &active_contigs,
-                aligned_macro_size,
-                config.window_size,
-                config.target_regions.as_ref(),
-            )
-        }
-    } else {
-        macro_regions.clone()
-    };
-    let exec_regions = split_regions_for_batch_budget(&exec_source_regions, max_batch_windows);
-    drop(exec_source_regions);
+    let max_batch_windows = raw_max_windows;
+    let exec_regions = split_regions_for_batch_budget(&macro_regions, max_batch_windows);
     let batches = build_macro_batches(&exec_regions, max_batch_windows);
     let mut last_batch_for_contig: HashMap<&str, usize> = HashMap::with_capacity(active_contigs.len());
     for (idx, batch_regions) in batches.iter().enumerate() {
@@ -599,10 +572,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             continue;
         }
 
-        let estimated_batch_bytes = num_samples
-            .saturating_mul(num_slots)
-            .saturating_mul(EST_BYTES_PER_SAMPLE_WINDOW);
-        let use_in_memory = config.max_memtable_mb > 0 && estimated_batch_bytes <= memtable_bytes;
+        let use_in_memory = config.max_memtable_mb > 0;
         let batch_desc = if config.verbose {
             describe_batch_regions(batch_regions)
         } else {
@@ -906,12 +876,15 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 evicted_any_contig = true;
             }
         }
+        if evicted_any_contig {
+            vcf_writer.flush_and_evict_page_cache()?;
+        }
         let batch_write_secs = t_write.elapsed().as_secs_f64();
         write_index_secs += batch_write_secs;
         completed_windows += num_slots;
 
         if evicted_any_contig {
-            trim_allocator_memory(false);
+            trim_allocator_memory(true);
         }
 
         if config.verbose {
