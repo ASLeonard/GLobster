@@ -108,8 +108,8 @@ pub struct MergeStats {
 }
 
 const SUB_REGION_WINDOWS: u32 = 32;
-const EST_BYTES_PER_SAMPLE_WINDOW: usize = 64 * 1024;
-const OUTPUT_CACHE_EVICT_STEP_BYTES: u64 = 256 * 1024 * 1024;
+const EST_BYTES_PER_SAMPLE_WINDOW: usize = 256 * 1024;
+const OUTPUT_CACHE_EVICT_STEP_BYTES: u64 = 64 * 1024 * 1024;
 
 #[inline]
 fn trim_allocator_memory(force: bool) {
@@ -521,26 +521,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     } else {
         raw_max_windows
     };
-    let batch_span = (max_batch_windows as u32).saturating_mul(config.window_size);
-    let exec_source_regions = if config.max_memtable_mb > 0 && batch_span > 0 {
-        let aligned_macro_size = ((config.macro_region_size / batch_span).max(1))
-            .saturating_mul(batch_span)
-            .max(batch_span);
-        if aligned_macro_size == config.macro_region_size {
-            macro_regions.clone()
-        } else {
-            plan_macro_regions_with_targets(
-                &active_contigs,
-                aligned_macro_size,
-                config.window_size,
-                config.target_regions.as_ref(),
-            )
-        }
-    } else {
-        macro_regions.clone()
-    };
-    let exec_regions = split_regions_for_batch_budget(&exec_source_regions, max_batch_windows);
-    drop(exec_source_regions);
+    let exec_regions = split_regions_for_batch_budget(&macro_regions, max_batch_windows);
     let batches = build_macro_batches(&exec_regions, max_batch_windows);
     let mut last_batch_for_contig: HashMap<&str, usize> = HashMap::with_capacity(active_contigs.len());
     for (idx, batch_regions) in batches.iter().enumerate() {
@@ -744,8 +725,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                     Ok((slot_idx, site_count, chunk))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            drop(window_unified_sites);
-            drop(table);
+            window_unified_sites.into_par_iter().for_each(drop);
+            table.into_par_iter().for_each(drop);
             (encoded, t_geno.elapsed().as_secs_f64())
         } else {
             // Bounded-RAM SurrealKV fallback for massive cohorts exceeding `max_memtable_mb`
@@ -847,7 +828,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         genotype_encode_secs += batch_geno_secs;
 
         // Phase 3: Write encoded slices sequentially, evict finished contigs,
-        // and periodically flush output page cache and purge allocator arenas.
+        // and periodically flush output page cache.
         let t_write = Instant::now();
         let mut batch_sites = 0usize;
         for (slot_idx, site_count, chunk) in encoded {
@@ -878,10 +859,6 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         let batch_write_secs = t_write.elapsed().as_secs_f64();
         write_index_secs += batch_write_secs;
         completed_windows += num_slots;
-
-        if evicted_any_contig {
-            trim_allocator_memory(true);
-        }
 
         if config.verbose {
             let pct_after = if total_planned_windows > 0 {

@@ -362,7 +362,7 @@ pub(crate) fn coalesce_chunks(chunks: &mut [Chunk]) -> Vec<Chunk> {
     let mut cur_end = chunks[0].end();
 
     for chunk in &chunks[1..] {
-        if chunk.start() <= cur_end {
+        if chunk.start() <= cur_end || chunk.start().compressed() <= cur_end.compressed() {
             if chunk.end() > cur_end {
                 cur_end = chunk.end();
             }
@@ -453,15 +453,16 @@ impl SampleDataset {
     #[inline]
     pub(crate) fn record_read_offset(&self, offset: u64) {
         self.max_read_offset.fetch_max(offset, Ordering::Relaxed);
+        self.evict_behind_cursor_page_cache();
     }
 
-    /// Evicts Linux page cache strictly behind the current read cursor (leaving an 8 MiB
+    /// Evicts Linux page cache strictly behind the current read cursor (leaving a 16 MiB
     /// trailing safety window for active BGZF blocks and Lustre readahead).
     pub fn evict_behind_cursor_page_cache(&self) {
         #[cfg(target_os = "linux")]
         if let Some(file) = &self.file {
-            const TRAILING_KEEP_BYTES: u64 = 8 * 1024 * 1024;
-            const MIN_EVICT_STEP_BYTES: u64 = 4 * 1024 * 1024;
+            const TRAILING_KEEP_BYTES: u64 = 16 * 1024 * 1024;
+            const MIN_EVICT_STEP_BYTES: u64 = 32 * 1024 * 1024;
             let max_off = self.max_read_offset.load(Ordering::Relaxed);
             let safe_end = max_off.saturating_sub(TRAILING_KEEP_BYTES) & !4095;
             let prev = self.evicted_offset.load(Ordering::Relaxed);
@@ -1034,7 +1035,7 @@ pub fn plan_macro_regions_with_targets(
     regions
 }
 
-const PREAD_BUF_CAP: usize = 128 * 1024;
+const PREAD_BUF_CAP: usize = 64 * 1024;
 
 enum PreadSource<'a> {
     #[cfg(unix)]
@@ -1065,7 +1066,7 @@ fn pread_once(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-/// BGZF file reader with a 128 KiB read-ahead buffer. Unix uses positional reads on cached handles;
+/// BGZF file reader with a 64 KiB read-ahead buffer. Unix uses positional reads on cached handles;
 /// other platforms open a per-reader file handle to avoid sharing a mutable OS file offset.
 struct PreadFileReader<'a> {
     source: PreadSource<'a>,
