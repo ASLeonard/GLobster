@@ -27,8 +27,8 @@ use crate::genotyper::{
 };
 use crate::index::MacroRegion;
 use crate::index::{
-    ContigInfo, IoCounters, ReadLimiter, SampleDataset, SampleStreamState, TargetInterval,
-    TargetRegions, load_cohort_metadata, load_cohort_metadata_with_options,
+    ContigInfo, IoCounters, ReadLimiter, RingPrefetcher, SampleDataset, SampleStreamState,
+    TargetInterval, TargetRegions, load_cohort_metadata, load_cohort_metadata_with_options,
     overlaps_sorted_intervals, plan_macro_regions_with_targets, read_sample_intervals,
     read_sample_macro_region, read_sample_sub_region_with_options,
 };
@@ -68,15 +68,18 @@ pub enum IoMode {
 pub struct IoConfig {
     /// Input reading strategy (`Auto`, `Stream`, or `Indexed`).
     pub mode: IoMode,
-    /// Per-sample sequential read buffer size in KiB (`None` = auto: up to 2048 KiB in stream mode,
-    /// scaled within a 1024 MiB cohort budget; 64 KiB in indexed mode).
+    /// Per-sample sequential read buffer size in KiB (`None` = auto: up to 1024 KiB in stream mode,
+    /// scaled within a 512 MiB cohort budget; 64 KiB in indexed mode).
     pub read_buffer_kb: Option<usize>,
-    /// Maximum concurrent in-flight OS read syscalls (`None` = auto: `io_threads.min(16)` in stream
+    /// Maximum concurrent in-flight OS read syscalls (`None` = auto: up to `16` in stream
     /// mode, unlimited in indexed mode; `Some(0)` = unlimited).
     pub io_concurrency: Option<usize>,
     /// Number of Rayon worker threads reserved for Stage 1 I/O + BGZF decompression when
-    /// `prefetch_batches > 0` (`None` = auto: `3/4` of total threads).
+    /// `prefetch_batches > 0` (`None` = auto).
     pub io_threads: Option<usize>,
+    /// Per-sample asynchronous read-ahead ring buffer depth in blocks of `read_buffer_kb`
+    /// (`None` = auto: up to `4` blocks within a 2048 MiB cohort budget in stream mode; `Some(0)` = disabled).
+    pub read_ahead_blocks: Option<usize>,
     /// Number of batches to prefetch concurrently in Stage 1 (`0` = inline/synchronous, `1` = double-buffered).
     pub prefetch_batches: usize,
     /// Whether to offload Phase 3 output writing and indexing onto a background writer thread.
@@ -90,6 +93,7 @@ impl Default for IoConfig {
             read_buffer_kb: None,
             io_concurrency: None,
             io_threads: None,
+            read_ahead_blocks: None,
             prefetch_batches: 1,
             async_writer: true,
         }
@@ -604,6 +608,7 @@ struct BatchIngestStats {
     task_p95_ms: f64,
     task_max_ms: f64,
     slowest_sample_name: String,
+    slowest_sample_stall_ms: f64,
     slowest_sample_pread_ms: f64,
     transpose_ms: f64,
 }
@@ -690,22 +695,29 @@ fn format_ingest_diagnostics(stats: &BatchIngestStats) -> String {
         0.0
     };
     let io_wait_pct = if stats.task_total_ns_sum > 0 {
-        (stats.counters.pread_ns as f64) * 100.0 / (stats.task_total_ns_sum as f64)
+        (stats.counters.io_stall_ns as f64) * 100.0 / (stats.task_total_ns_sum as f64)
+    } else {
+        0.0
+    };
+    let pread_avg_ms = if stats.counters.pread_calls > 0 {
+        (stats.counters.pread_ns as f64) / (stats.counters.pread_calls as f64) / 1e6
     } else {
         0.0
     };
     format!(
-        "io: {:.1} MiB ({} reads, {} seeks, {:.0} MiB/s, io_wait={:.0}%, lim_wait={:.0}ms), tasks p50={:.1}ms p95={:.1}ms max={:.1}ms ({} pread={:.1}ms), transpose={:.1}ms",
+        "io: {:.1} MiB ({} reads, {} seeks, {:.0} MiB/s, pread_avg={:.1}ms, io_wait={:.0}%, wait={:.0}ms), tasks p50={:.1}ms p95={:.1}ms max={:.1}ms ({} stall={:.1}ms pread={:.1}ms), transpose={:.1}ms",
         mib,
         stats.counters.pread_calls,
         stats.counters.seeks,
         mib_s,
+        pread_avg_ms,
         io_wait_pct,
         stats.counters.wait_ns as f64 / 1e6,
         stats.task_p50_ms,
         stats.task_p95_ms,
         stats.task_max_ms,
         stats.slowest_sample_name,
+        stats.slowest_sample_stall_ms,
         stats.slowest_sample_pread_ms,
         stats.transpose_ms,
     )
@@ -793,6 +805,7 @@ fn assemble_ingested_batch(
     let mut durations_ns = Vec::with_capacity(task_outputs.len());
     let mut slowest_sample_idx = 0usize;
     let mut slowest_task_ns = 0u64;
+    let mut slowest_stall_ns = 0u64;
     let mut slowest_pread_ns = 0u64;
 
     let t_transpose = Instant::now();
@@ -808,6 +821,7 @@ fn assemble_ingested_batch(
         if out.task_ns >= slowest_task_ns {
             slowest_task_ns = out.task_ns;
             slowest_sample_idx = out.sample_idx;
+            slowest_stall_ns = out.counters.io_stall_ns;
             slowest_pread_ns = out.counters.pread_ns;
         }
         for (region_slot_base, region_start_win, sparse) in out.region_chunks {
@@ -823,23 +837,30 @@ fn assemble_ingested_batch(
     let transpose_ms = t_transpose.elapsed().as_secs_f64() * 1000.0;
     let ingest_wall_secs = t_ingest.elapsed().as_secs_f64();
 
-    let (task_p50_ms, task_p95_ms, task_max_ms, slowest_sample_name, slowest_sample_pread_ms) =
-        if durations_ns.is_empty() {
-            (0.0, 0.0, 0.0, String::from("-"), 0.0)
-        } else {
-            durations_ns.sort_unstable();
-            let n = durations_ns.len();
-            let p50 = durations_ns[n / 2] as f64 / 1e6;
-            let p95 = durations_ns[(n - 1) * 95 / 100] as f64 / 1e6;
-            let max_ms = durations_ns[n - 1] as f64 / 1e6;
-            (
-                p50,
-                p95,
-                max_ms,
-                samples[slowest_sample_idx].sample_name.clone(),
-                slowest_pread_ns as f64 / 1e6,
-            )
-        };
+    let (
+        task_p50_ms,
+        task_p95_ms,
+        task_max_ms,
+        slowest_sample_name,
+        slowest_sample_stall_ms,
+        slowest_sample_pread_ms,
+    ) = if durations_ns.is_empty() {
+        (0.0, 0.0, 0.0, String::from("-"), 0.0, 0.0)
+    } else {
+        durations_ns.sort_unstable();
+        let n = durations_ns.len();
+        let p50 = durations_ns[n / 2] as f64 / 1e6;
+        let p95 = durations_ns[(n - 1) * 95 / 100] as f64 / 1e6;
+        let max_ms = durations_ns[n - 1] as f64 / 1e6;
+        (
+            p50,
+            p95,
+            max_ms,
+            samples[slowest_sample_idx].sample_name.clone(),
+            slowest_stall_ns as f64 / 1e6,
+            slowest_pread_ns as f64 / 1e6,
+        )
+    };
 
     IngestedBatch {
         batch_idx,
@@ -857,6 +878,7 @@ fn assemble_ingested_batch(
             task_p95_ms,
             task_max_ms,
             slowest_sample_name,
+            slowest_sample_stall_ms,
             slowest_sample_pread_ms,
             transpose_ms,
         },
@@ -1171,14 +1193,42 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         });
 
     let num_threads = rayon::current_num_threads().max(1);
+    let buf_cap = if let Some(kb) = config.io_config.read_buffer_kb {
+        kb.max(4) * 1024
+    } else if use_stream {
+        let per_sample_budget =
+            (512 * 1024 * 1024 / num_samples.max(1)).clamp(64 * 1024, 1024 * 1024);
+        (per_sample_budget / (64 * 1024)).max(1) * (64 * 1024)
+    } else {
+        64 * 1024
+    };
+    let has_cached_fds = cohort.samples.iter().any(|s| s.file.is_some());
+    let read_ahead_blocks = if use_stream && has_cached_fds {
+        match config.io_config.read_ahead_blocks {
+            Some(n) => n,
+            None => (2048 * 1024 * 1024 / num_samples.max(1) / buf_cap).clamp(1, 4),
+        }
+    } else {
+        0
+    };
+    let use_ring = read_ahead_blocks > 0;
+
     let use_prefetch = all_in_memory && config.io_config.prefetch_batches > 0;
     let (io_threads, compute_threads, io_pool, compute_pool) = if use_prefetch && num_threads >= 2 {
         let io_t = config
             .io_config
             .io_threads
             .map(|n| n.clamp(1, num_threads))
-            .unwrap_or_else(|| (num_threads * 3 / 4).clamp(1, num_threads));
-        let compute_t = if config.io_config.io_threads.is_some() {
+            .unwrap_or_else(|| {
+                if use_ring {
+                    (num_threads * 9 / 16).clamp(1, num_threads - 1)
+                } else {
+                    (num_threads * 3 / 4).clamp(1, num_threads)
+                }
+            });
+        let compute_t = if use_ring {
+            num_threads.saturating_sub(io_t).clamp(1, num_threads)
+        } else if config.io_config.io_threads.is_some() {
             num_threads.saturating_sub(io_t / 2).clamp(1, num_threads)
         } else {
             (num_threads * 5 / 8).clamp(1, num_threads)
@@ -1198,25 +1248,34 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         (num_threads, num_threads, None, None)
     };
 
-    let buf_cap = if let Some(kb) = config.io_config.read_buffer_kb {
-        kb.max(4) * 1024
-    } else if use_stream {
-        let per_sample_budget =
-            (1024 * 1024 * 1024 / num_samples.max(1)).clamp(64 * 1024, 2048 * 1024);
-        (per_sample_budget / (64 * 1024)).max(1) * (64 * 1024)
-    } else {
-        64 * 1024
-    };
-    let limiter: Option<ReadLimiter> = match config.io_config.io_concurrency {
-        Some(0) => None,
-        Some(n) => Some(ReadLimiter::new(n)),
-        None => {
-            if use_stream {
-                Some(ReadLimiter::new(io_threads.min(16)))
-            } else {
-                None
-            }
+    let (ring_prefetcher, reader_threads, limiter) = if use_ring {
+        let r_threads = match config.io_config.io_concurrency {
+            Some(0) => num_threads,
+            Some(n) => n,
+            None => num_threads.min(16),
         }
+        .min(num_samples)
+        .max(1);
+        let ring = RingPrefetcher::new(&cohort.samples, buf_cap, read_ahead_blocks, r_threads)?;
+        let lim = if config.io_config.io_concurrency == Some(0) {
+            None
+        } else {
+            Some(ReadLimiter::new(r_threads))
+        };
+        (Some(ring), Some(r_threads), lim)
+    } else {
+        let lim = match config.io_config.io_concurrency {
+            Some(0) => None,
+            Some(n) => Some(ReadLimiter::new(n)),
+            None => {
+                if use_stream {
+                    Some(ReadLimiter::new(io_threads.min(16)))
+                } else {
+                    None
+                }
+            }
+        };
+        (None, None, lim)
     };
 
     if config.verbose {
@@ -1234,10 +1293,16 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             metadata_load_secs,
             format_memory_usage()
         );
-        let lim_desc = match (&limiter, config.io_config.io_concurrency) {
-            (Some(_), Some(n)) => format!("{n}"),
-            (Some(_), None) => format!("{}", io_threads.min(16)),
-            (None, _) => String::from("unlimited"),
+        let lim_desc = match (reader_threads, &limiter, config.io_config.io_concurrency) {
+            (Some(r), _, _) => format!("{r}"),
+            (None, Some(_), Some(n)) => format!("{n}"),
+            (None, Some(_), None) => format!("{}", io_threads.min(16)),
+            (None, None, _) => String::from("unlimited"),
+        };
+        let ring_desc = if use_ring {
+            format!("{read_ahead_blocks}x{}KiB", buf_cap / 1024)
+        } else {
+            String::from("off")
         };
         let pool_desc = if io_pool.is_some() {
             format!(" (io_threads={io_threads}, compute_threads={compute_threads})")
@@ -1245,7 +1310,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             String::new()
         };
         eprintln!(
-            "[globster] Planned {} batch(es) across {} macro-region(s) (max {} windows/batch, window={} bp, memtable={} MiB) | io_mode={}, buf={} KiB, io_concurrency={}, prefetch={}{}, async_writer={}",
+            "[globster] Planned {} batch(es) across {} macro-region(s) (max {} windows/batch, window={} bp, memtable={} MiB) | io_mode={}, buf={} KiB, io_concurrency={}, ring={}, prefetch={}{}, async_writer={}",
             total_batches,
             macro_regions.len(),
             max_batch_windows,
@@ -1254,6 +1319,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             if use_stream { "stream" } else { "indexed" },
             buf_cap / 1024,
             lim_desc,
+            ring_desc,
             config.io_config.prefetch_batches,
             pool_desc,
             config.io_config.async_writer,
@@ -1489,6 +1555,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             Ok(true)
         };
 
+        let ring_ref = ring_prefetcher.as_ref();
+
         if use_prefetch {
             let (tx_ingest, rx_ingest) =
                 std::sync::mpsc::sync_channel::<IngestedBatch>(config.io_config.prefetch_batches);
@@ -1506,7 +1574,18 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         samples_ref
                             .iter()
                             .enumerate()
-                            .map(|(i, s)| (i, SampleStreamState::new(s, buf_cap, limiter_ref)))
+                            .map(|(i, s)| {
+                                (
+                                    i,
+                                    SampleStreamState::new_with_ring(
+                                        s,
+                                        i,
+                                        buf_cap,
+                                        limiter_ref,
+                                        ring_ref,
+                                    ),
+                                )
+                            })
                             .collect::<Vec<_>>(),
                     )
                 } else {
@@ -1566,7 +1645,18 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         .samples
                         .iter()
                         .enumerate()
-                        .map(|(i, s)| (i, SampleStreamState::new(s, buf_cap, limiter.as_ref())))
+                        .map(|(i, s)| {
+                            (
+                                i,
+                                SampleStreamState::new_with_ring(
+                                    s,
+                                    i,
+                                    buf_cap,
+                                    limiter.as_ref(),
+                                    ring_ref,
+                                ),
+                            )
+                        })
                         .collect::<Vec<_>>(),
                 )
             } else {
@@ -3518,14 +3608,25 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             read_buffer_kb: Some(4),
             io_concurrency: Some(0),
             io_threads: None,
+            read_ahead_blocks: Some(0),
             prefetch_batches: 0,
             async_writer: false,
         };
-        let stream_cfg = IoConfig {
+        let stream_ring_cfg = IoConfig {
             mode: IoMode::Stream,
             read_buffer_kb: Some(4),
             io_concurrency: Some(2),
             io_threads: Some(2),
+            read_ahead_blocks: Some(3),
+            prefetch_batches: 1,
+            async_writer: true,
+        };
+        let stream_sync_cfg = IoConfig {
+            mode: IoMode::Stream,
+            read_buffer_kb: Some(4),
+            io_concurrency: Some(2),
+            io_threads: Some(2),
+            read_ahead_blocks: Some(0),
             prefetch_batches: 1,
             async_writer: true,
         };
@@ -3559,19 +3660,24 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
 
         let (indexed_vcf_path, indexed_vcf_stats) =
             run_with_io("indexed.vcf.gz", indexed_cfg)?;
-        let (stream_vcf_path, stream_vcf_stats) = run_with_io("stream.vcf.gz", stream_cfg)?;
-
         let indexed_vcf = String::from_utf8(read_bgzf_bytes(&indexed_vcf_path)?)?;
-        let stream_vcf = String::from_utf8(read_bgzf_bytes(&stream_vcf_path)?)?;
-        assert_eq!(stream_vcf, indexed_vcf);
-        assert_eq!(indexed_vcf_stats.total_variant_sites, 5);
-        assert_eq!(stream_vcf_stats.total_variant_sites, 5);
-        assert_eq!(stream_vcf_stats.total_seeks, 0);
-        assert!(indexed_vcf_stats.total_seeks > 0);
-        assert!(stream_vcf_stats.total_pread_calls > 0);
-        assert!(stream_vcf_stats.total_pread_bytes > 0);
 
-        let chr1_50002_line = stream_vcf
+        for (name, stream_cfg) in [
+            ("stream_ring.vcf.gz", stream_ring_cfg),
+            ("stream_sync.vcf.gz", stream_sync_cfg),
+        ] {
+            let (stream_vcf_path, stream_vcf_stats) = run_with_io(name, stream_cfg)?;
+            let stream_vcf = String::from_utf8(read_bgzf_bytes(&stream_vcf_path)?)?;
+            assert_eq!(stream_vcf, indexed_vcf);
+            assert_eq!(indexed_vcf_stats.total_variant_sites, 5);
+            assert_eq!(stream_vcf_stats.total_variant_sites, 5);
+            assert_eq!(stream_vcf_stats.total_seeks, 0);
+            assert!(stream_vcf_stats.total_pread_calls > 0);
+            assert!(stream_vcf_stats.total_pread_bytes > 0);
+        }
+        assert!(indexed_vcf_stats.total_seeks > 0);
+
+        let chr1_50002_line = indexed_vcf
             .lines()
             .find(|l| l.starts_with("chr1\t50002\t"))
             .expect("expected chr1:50002 line");
@@ -3581,7 +3687,8 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
         );
 
         let (indexed_bcf_path, indexed_bcf_stats) = run_with_io("indexed.bcf", indexed_cfg)?;
-        let (stream_bcf_path, stream_bcf_stats) = run_with_io("stream.bcf", stream_cfg)?;
+        let (stream_bcf_path, stream_bcf_stats) =
+            run_with_io("stream_ring.bcf", stream_ring_cfg)?;
         let indexed_bcf_bytes = read_bgzf_bytes(&indexed_bcf_path)?;
         let stream_bcf_bytes = read_bgzf_bytes(&stream_bcf_path)?;
         assert_eq!(stream_bcf_bytes, indexed_bcf_bytes);

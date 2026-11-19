@@ -1,11 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::marker::PhantomData;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -26,6 +28,7 @@ pub struct IoCounters {
     pub pread_bytes: u64,
     pub pread_ns: u64,
     pub wait_ns: u64,
+    pub io_stall_ns: u64,
     pub seeks: u64,
 }
 
@@ -36,6 +39,7 @@ impl IoCounters {
         self.pread_bytes += other.pread_bytes;
         self.pread_ns += other.pread_ns;
         self.wait_ns += other.wait_ns;
+        self.io_stall_ns += other.io_stall_ns;
         self.seeks += other.seeks;
     }
 }
@@ -1025,7 +1029,9 @@ impl Read for PreadFileReader<'_> {
         let _permit = self.limiter.map(|l| {
             let t_w = Instant::now();
             let p = l.acquire();
-            self.counters.wait_ns += t_w.elapsed().as_nanos() as u64;
+            let w = t_w.elapsed().as_nanos() as u64;
+            self.counters.wait_ns += w;
+            self.counters.io_stall_ns += w;
             p
         });
 
@@ -1034,7 +1040,9 @@ impl Read for PreadFileReader<'_> {
             if out.len() >= self.buf_cap {
                 let t_io = Instant::now();
                 let n = pread_once(self.source.as_file(), out, self.pos)?;
-                self.counters.pread_ns += t_io.elapsed().as_nanos() as u64;
+                let dt = t_io.elapsed().as_nanos() as u64;
+                self.counters.pread_ns += dt;
+                self.counters.io_stall_ns += dt;
                 self.counters.pread_calls += 1;
                 self.counters.pread_bytes += n as u64;
                 self.pos += n as u64;
@@ -1045,7 +1053,9 @@ impl Read for PreadFileReader<'_> {
             }
             let t_io = Instant::now();
             let n = pread_once(self.source.as_file(), &mut self.buf, self.pos)?;
-            self.counters.pread_ns += t_io.elapsed().as_nanos() as u64;
+            let dt = t_io.elapsed().as_nanos() as u64;
+            self.counters.pread_ns += dt;
+            self.counters.io_stall_ns += dt;
             self.counters.pread_calls += 1;
             self.counters.pread_bytes += n as u64;
             self.buf_pos = 0;
@@ -1066,7 +1076,9 @@ impl Read for PreadFileReader<'_> {
             let t_io = Instant::now();
             f.seek(SeekFrom::Start(self.pos))?;
             let n = f.read(out)?;
-            self.counters.pread_ns += t_io.elapsed().as_nanos() as u64;
+            let dt = t_io.elapsed().as_nanos() as u64;
+            self.counters.pread_ns += dt;
+            self.counters.io_stall_ns += dt;
             self.counters.pread_calls += 1;
             self.counters.pread_bytes += n as u64;
             self.pos += n as u64;
@@ -1326,11 +1338,437 @@ enum PendingRecord {
     },
 }
 
+struct ReadyBlock {
+    buf: Vec<u8>,
+    len: usize,
+    pread_ns: u64,
+}
+
+struct RingSlot {
+    file: Option<Arc<File>>,
+    ready: VecDeque<ReadyBlock>,
+    next_offset: u64,
+    inflight: bool,
+    eof: bool,
+    closed: bool,
+    error: Option<io::Error>,
+}
+
+struct RingScheduler {
+    slots: Vec<RingSlot>,
+    free_bufs: Vec<Vec<u8>>,
+    max_free_bufs: usize,
+    max_blocks_per_slot: usize,
+    block_size: usize,
+    scan_cursor: usize,
+    waiting_consumers: usize,
+    shutdown: bool,
+}
+
+impl RingScheduler {
+    #[inline]
+    fn recycle_buf(&mut self, buf: Vec<u8>) {
+        if !buf.is_empty() && self.free_bufs.len() < self.max_free_bufs {
+            self.free_bufs.push(buf);
+        }
+    }
+
+    /// Picks the eligible slot with the lowest ready queue depth (round-robin from `scan_cursor`),
+    /// returning an empty ring slot immediately if found.
+    fn pick_next_slot(&self) -> Option<usize> {
+        let n = self.slots.len();
+        if n == 0 {
+            return None;
+        }
+        let mut best_idx = None;
+        let mut best_depth = usize::MAX;
+        for step in 0..n {
+            let idx = (self.scan_cursor + step) % n;
+            let slot = &self.slots[idx];
+            if slot.closed
+                || slot.eof
+                || slot.inflight
+                || slot.error.is_some()
+                || slot.file.is_none()
+            {
+                continue;
+            }
+            let depth = slot.ready.len();
+            if depth >= self.max_blocks_per_slot {
+                continue;
+            }
+            if depth == 0 {
+                return Some(idx);
+            }
+            if depth < best_depth {
+                best_depth = depth;
+                best_idx = Some(idx);
+            }
+        }
+        best_idx
+    }
+}
+
+struct RingPrefetcherShared {
+    state: Mutex<RingScheduler>,
+    slot_ready_bytes: Vec<AtomicUsize>,
+    reader_cv: Condvar,
+    consumer_cv: Condvar,
+}
+
+/// Asynchronous multi-sample ring-buffer prefetcher that keeps fixed-size (`1 MiB`)
+/// sequential OS reads in flight ahead of BGZF decompression so workers rarely stall on Lustre.
+pub struct RingPrefetcher {
+    shared: Arc<RingPrefetcherShared>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl RingPrefetcher {
+    pub fn new(
+        samples: &[SampleDataset],
+        block_size: usize,
+        max_blocks_per_slot: usize,
+        reader_threads: usize,
+    ) -> Result<Self> {
+        let block_size = block_size.max(4096);
+        let max_blocks_per_slot = max_blocks_per_slot.max(1);
+        let active_files = samples.iter().filter(|s| s.file.is_some()).count();
+        let num_readers = reader_threads.min(active_files);
+
+        let slots: Vec<RingSlot> = samples
+            .iter()
+            .map(|s| RingSlot {
+                file: s.file.clone(),
+                ready: VecDeque::with_capacity(max_blocks_per_slot),
+                next_offset: 0,
+                inflight: false,
+                eof: s.file.is_none(),
+                closed: s.file.is_none(),
+                error: None,
+            })
+            .collect();
+        let slot_ready_bytes: Vec<AtomicUsize> =
+            (0..samples.len()).map(|_| AtomicUsize::new(0)).collect();
+        let max_free_bufs = num_readers.saturating_mul(2).max(16);
+
+        let shared = Arc::new(RingPrefetcherShared {
+            state: Mutex::new(RingScheduler {
+                slots,
+                free_bufs: Vec::with_capacity(max_free_bufs),
+                max_free_bufs,
+                max_blocks_per_slot,
+                block_size,
+                scan_cursor: 0,
+                waiting_consumers: 0,
+                shutdown: false,
+            }),
+            slot_ready_bytes,
+            reader_cv: Condvar::new(),
+            consumer_cv: Condvar::new(),
+        });
+
+        let mut handles = Vec::with_capacity(num_readers);
+        for i in 0..num_readers {
+            let shared_ref = Arc::clone(&shared);
+            let handle = std::thread::Builder::new()
+                .name(format!("globster-rd-{i}"))
+                .spawn(move || Self::reader_loop(shared_ref))
+                .with_context(|| format!("failed spawning async ring reader thread {i}"))?;
+            handles.push(handle);
+        }
+
+        Ok(Self { shared, handles })
+    }
+
+    fn reader_loop(shared: Arc<RingPrefetcherShared>) {
+        loop {
+            let (slot_idx, file, offset, maybe_buf, block_size) = {
+                let mut sched = shared.state.lock().unwrap();
+                loop {
+                    if sched.shutdown {
+                        return;
+                    }
+                    if let Some(idx) = sched.pick_next_slot() {
+                        let n = sched.slots.len();
+                        sched.scan_cursor = (idx + 1) % n;
+                        let block_size = sched.block_size;
+                        let maybe_buf = sched.free_bufs.pop();
+                        let slot = &mut sched.slots[idx];
+                        slot.inflight = true;
+                        let file = slot.file.as_ref().unwrap().clone();
+                        let offset = slot.next_offset;
+                        break (idx, file, offset, maybe_buf, block_size);
+                    }
+                    sched = shared.reader_cv.wait(sched).unwrap();
+                }
+            };
+
+            let mut buf = maybe_buf.unwrap_or_else(|| vec![0u8; block_size]);
+            if buf.len() != block_size {
+                buf.resize(block_size, 0);
+            }
+
+            let t_io = Instant::now();
+            #[cfg(unix)]
+            let read_res = pread_once(&file, &mut buf, offset);
+            #[cfg(not(unix))]
+            let read_res = {
+                let mut f = &*file;
+                f.seek(SeekFrom::Start(offset)).and_then(|_| f.read(&mut buf))
+            };
+            let pread_ns = t_io.elapsed().as_nanos() as u64;
+
+            let mut sched = shared.state.lock().unwrap();
+            let shutting_down = sched.shutdown;
+            let closed = sched.slots[slot_idx].closed;
+            sched.slots[slot_idx].inflight = false;
+
+            if shutting_down || closed {
+                sched.recycle_buf(buf);
+                if shutting_down {
+                    return;
+                }
+                continue;
+            }
+
+            match read_res {
+                Ok(0) => {
+                    sched.slots[slot_idx].eof = true;
+                    sched.recycle_buf(buf);
+                }
+                Ok(n) => {
+                    sched.slots[slot_idx].next_offset += n as u64;
+                    sched.slots[slot_idx].ready.push_back(ReadyBlock {
+                        buf,
+                        len: n,
+                        pread_ns,
+                    });
+                    shared.slot_ready_bytes[slot_idx].fetch_add(n, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    sched.slots[slot_idx].error = Some(e);
+                    sched.recycle_buf(buf);
+                }
+            }
+
+            if sched.waiting_consumers > 0 {
+                shared.consumer_cv.notify_all();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn slot_buffered_bytes(&self, sample_idx: usize) -> usize {
+        self.shared
+            .slot_ready_bytes
+            .get(sample_idx)
+            .map_or(0, |a| a.load(Ordering::Relaxed))
+    }
+
+    fn open_sample(&self, sample_idx: usize) -> RingSampleReader {
+        RingSampleReader {
+            shared: Arc::clone(&self.shared),
+            slot_idx: sample_idx,
+            pos: 0,
+            cur_buf: Vec::new(),
+            cur_pos: 0,
+            cur_len: 0,
+            counters: IoCounters::default(),
+        }
+    }
+}
+
+impl Drop for RingPrefetcher {
+    fn drop(&mut self) {
+        {
+            let mut sched = self.shared.state.lock().unwrap();
+            sched.shutdown = true;
+            self.shared.reader_cv.notify_all();
+            self.shared.consumer_cv.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct RingSampleReader {
+    shared: Arc<RingPrefetcherShared>,
+    slot_idx: usize,
+    pos: u64,
+    cur_buf: Vec<u8>,
+    cur_pos: usize,
+    cur_len: usize,
+    counters: IoCounters,
+}
+
+impl RingSampleReader {
+    #[inline]
+    fn take_counters(&mut self) -> IoCounters {
+        std::mem::take(&mut self.counters)
+    }
+
+    #[inline]
+    fn buffered_bytes(&self) -> usize {
+        self.cur_len.saturating_sub(self.cur_pos)
+            + self.shared.slot_ready_bytes[self.slot_idx].load(Ordering::Relaxed)
+    }
+}
+
+impl Read for RingSampleReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.cur_pos < self.cur_len {
+            let avail = self.cur_len - self.cur_pos;
+            let n = avail.min(out.len());
+            out[..n].copy_from_slice(&self.cur_buf[self.cur_pos..self.cur_pos + n]);
+            self.cur_pos += n;
+            self.pos += n as u64;
+            return Ok(n);
+        }
+
+        let old_buf = std::mem::take(&mut self.cur_buf);
+        self.cur_pos = 0;
+        self.cur_len = 0;
+
+        let mut waited_start: Option<Instant> = None;
+        let next_block: Option<ReadyBlock> = {
+            let mut sched = self.shared.state.lock().unwrap();
+            sched.recycle_buf(old_buf);
+            loop {
+                if let Some(block) = sched.slots[self.slot_idx].ready.pop_front() {
+                    self.shared.slot_ready_bytes[self.slot_idx]
+                        .fetch_sub(block.len, Ordering::Relaxed);
+                    let slot = &sched.slots[self.slot_idx];
+                    if !slot.closed
+                        && !slot.eof
+                        && !slot.inflight
+                        && slot.error.is_none()
+                        && slot.ready.len() < sched.max_blocks_per_slot
+                    {
+                        self.shared.reader_cv.notify_one();
+                    }
+                    break Ok(Some(block));
+                }
+                if let Some(err) = sched.slots[self.slot_idx].error.take() {
+                    sched.slots[self.slot_idx].closed = true;
+                    break Err(err);
+                }
+                if sched.slots[self.slot_idx].eof || sched.slots[self.slot_idx].closed {
+                    break Ok(None);
+                }
+                if waited_start.is_none() {
+                    waited_start = Some(Instant::now());
+                    self.shared.reader_cv.notify_one();
+                }
+                sched.waiting_consumers += 1;
+                sched = self.shared.consumer_cv.wait(sched).unwrap();
+                sched.waiting_consumers -= 1;
+            }
+        }?;
+
+        if let Some(t_w) = waited_start {
+            let w = t_w.elapsed().as_nanos() as u64;
+            self.counters.wait_ns += w;
+            self.counters.io_stall_ns += w;
+        }
+
+        let Some(block) = next_block else {
+            return Ok(0);
+        };
+        self.counters.pread_calls += 1;
+        self.counters.pread_bytes += block.len as u64;
+        self.counters.pread_ns += block.pread_ns;
+        self.cur_buf = block.buf;
+        self.cur_pos = 0;
+        self.cur_len = block.len;
+
+        let to_copy = self.cur_len.min(out.len());
+        out[..to_copy].copy_from_slice(&self.cur_buf[..to_copy]);
+        self.cur_pos = to_copy;
+        self.pos += to_copy as u64;
+        Ok(to_copy)
+    }
+}
+
+impl Seek for RingSampleReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        match style {
+            SeekFrom::Current(0) => Ok(self.pos),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "seek unsupported on async ring stream",
+            )),
+        }
+    }
+}
+
+impl Drop for RingSampleReader {
+    fn drop(&mut self) {
+        let old_buf = std::mem::take(&mut self.cur_buf);
+        self.cur_pos = 0;
+        self.cur_len = 0;
+        let mut sched = self.shared.state.lock().unwrap();
+        sched.slots[self.slot_idx].closed = true;
+        let mut drained = std::mem::take(&mut sched.slots[self.slot_idx].ready);
+        while let Some(block) = drained.pop_front() {
+            sched.recycle_buf(block.buf);
+        }
+        sched.recycle_buf(old_buf);
+        self.shared.slot_ready_bytes[self.slot_idx].store(0, Ordering::Relaxed);
+    }
+}
+
+enum StreamByteReader<'a> {
+    Sync(PreadFileReader<'a>),
+    AsyncRing(RingSampleReader),
+}
+
+impl StreamByteReader<'_> {
+    #[inline]
+    fn take_counters(&mut self) -> IoCounters {
+        match self {
+            Self::Sync(r) => r.take_counters(),
+            Self::AsyncRing(r) => r.take_counters(),
+        }
+    }
+
+    #[inline]
+    fn buffered_bytes(&self) -> usize {
+        match self {
+            Self::Sync(r) => r.buffered_bytes(),
+            Self::AsyncRing(r) => r.buffered_bytes(),
+        }
+    }
+}
+
+impl Read for StreamByteReader<'_> {
+    #[inline]
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Sync(r) => r.read(out),
+            Self::AsyncRing(r) => r.read(out),
+        }
+    }
+}
+
+impl Seek for StreamByteReader<'_> {
+    #[inline]
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Sync(r) => r.seek(style),
+            Self::AsyncRing(r) => r.seek(style),
+        }
+    }
+}
+
 enum StreamReader<'a> {
     Unopened {
         next_vpos: Option<bgzf::VirtualPosition>,
     },
-    Open(bgzf::io::Reader<PreadFileReader<'a>>),
+    Open(bgzf::io::Reader<StreamByteReader<'a>>),
     Eof,
 }
 
@@ -1414,8 +1852,10 @@ fn process_stream_line(
 /// avoiding per-batch backward seeks and keeping large stripe-aligned reads forward-only.
 pub struct SampleStreamState<'a> {
     sample: &'a SampleDataset,
+    sample_idx: usize,
     buf_cap: usize,
     limiter: Option<&'a ReadLimiter>,
+    ring: Option<&'a RingPrefetcher>,
     reader: StreamReader<'a>,
     pending: Option<PendingRecord>,
     carryover_ref_blocks: Vec<(String, RefBlock)>,
@@ -1429,10 +1869,22 @@ impl<'a> SampleStreamState<'a> {
         buf_cap: usize,
         limiter: Option<&'a ReadLimiter>,
     ) -> Self {
+        Self::new_with_ring(sample, sample.sample_id as usize, buf_cap, limiter, None)
+    }
+
+    pub fn new_with_ring(
+        sample: &'a SampleDataset,
+        sample_idx: usize,
+        buf_cap: usize,
+        limiter: Option<&'a ReadLimiter>,
+        ring: Option<&'a RingPrefetcher>,
+    ) -> Self {
         Self {
             sample,
+            sample_idx,
             buf_cap,
             limiter,
+            ring,
             reader: StreamReader::Unopened { next_vpos: None },
             pending: None,
             carryover_ref_blocks: Vec::new(),
@@ -1447,7 +1899,16 @@ impl<'a> SampleStreamState<'a> {
     pub fn buffered_bytes(&self) -> usize {
         match &self.reader {
             StreamReader::Open(reader) => reader.get_ref().buffered_bytes(),
-            StreamReader::Unopened { .. } => 0,
+            StreamReader::Unopened { next_vpos } => {
+                if next_vpos.is_none()
+                    && self.sample.file.is_some()
+                    && let Some(ring) = self.ring
+                {
+                    ring.slot_buffered_bytes(self.sample_idx)
+                } else {
+                    0
+                }
+            }
             StreamReader::Eof => usize::MAX,
         }
     }
@@ -1546,11 +2007,19 @@ impl<'a> SampleStreamState<'a> {
             }
             StreamReader::Unopened { next_vpos } => {
                 let vpos = *next_vpos;
-                let mut reader = bgzf::io::Reader::new(PreadFileReader::from_sample_with_options(
-                    self.sample,
-                    self.buf_cap,
-                    self.limiter,
-                )?);
+                let byte_reader = if vpos.is_none()
+                    && self.sample.file.is_some()
+                    && let Some(ring) = self.ring
+                {
+                    StreamByteReader::AsyncRing(ring.open_sample(self.sample_idx))
+                } else {
+                    StreamByteReader::Sync(PreadFileReader::from_sample_with_options(
+                        self.sample,
+                        self.buf_cap,
+                        self.limiter,
+                    )?)
+                };
+                let mut reader = bgzf::io::Reader::new(byte_reader);
                 if let Some(pos) = vpos {
                     reader.seek(pos)?;
                 }
@@ -1890,6 +2359,62 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         assert_eq!((planned[1].start, planned[1].end), (400_001, 600_000));
         assert!(!planned[1].window_overlaps_targets(4)); // 400001..=500000 overlaps at 500000! Wait: 400001..=500000 includes 500_000!
         assert!(planned[1].window_overlaps_targets(5));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ring_prefetcher_delivers_exact_file_bytes_across_multiple_blocks() -> Result<()> {
+        use std::io::Write;
+
+        let dir = tempdir()?;
+        let specs = [
+            (0usize, dir.path().join("s0_13k.bin"), 13 * 1024 + 137),
+            (1usize, dir.path().join("s1_empty.bin"), 0usize),
+            (2usize, dir.path().join("s2_27k.bin"), 27 * 1024 + 91),
+        ];
+
+        let mut expected_bytes = Vec::new();
+        let mut samples = Vec::new();
+        for (idx, path, size) in &specs {
+            let payload: Vec<u8> = (0..*size)
+                .map(|j| (((j * 31) ^ (*idx * 97)) & 0xff) as u8)
+                .collect();
+            let mut f = File::create(path)?;
+            f.write_all(&payload)?;
+            f.sync_all()?;
+            drop(f);
+            expected_bytes.push(payload);
+
+            samples.push(SampleDataset {
+                sample_id: *idx as u32,
+                sample_name: format!("S{idx}"),
+                vcf_path: path.clone(),
+                index: LoadedIndex::MetadataOnly {
+                    all_contigs: Vec::new(),
+                    active_contigs: Vec::new(),
+                },
+                file: Some(Arc::new(File::open(path)?)),
+            });
+        }
+
+        // 4096-byte ring blocks with queue depth 3 across 2 background reader threads.
+        let ring = RingPrefetcher::new(&samples, 4096, 3, 2)?;
+        for (idx, expected) in expected_bytes.iter().enumerate() {
+            let mut reader = ring.open_sample(idx);
+            let mut actual = Vec::new();
+            let mut chunk = [0u8; 773];
+            loop {
+                let n = reader.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                actual.extend_from_slice(&chunk[..n]);
+            }
+            assert_eq!(&actual, expected);
+            let c = reader.take_counters();
+            assert_eq!(c.pread_bytes, expected.len() as u64);
+        }
 
         Ok(())
     }
