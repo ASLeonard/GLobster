@@ -194,6 +194,55 @@ pub fn aggregate_ref_blocks(
         return None;
     }
 
+    if let Some(first) = blocks.first()
+        && first.start <= span_start
+        && first.end >= span_end
+        && blocks.get(1).is_none_or(|next| next.start > span_end)
+    {
+        let raw_00 = first.pl_00;
+        let raw_01 = first.pl_01;
+        let raw_11 = first.pl_11;
+        let min_pl = if raw_00 == 0 {
+            0
+        } else {
+            raw_00.min(raw_01).min(raw_11)
+        };
+        let any_haploid = first.is_haploid();
+        let any_missing_gt = first.is_missing();
+        let all_have_gq = first.has_gq();
+        let mut flags = if any_haploid { REF_FLAG_HAPLOID } else { 0 };
+        if first.is_phased() && !any_haploid && !any_missing_gt {
+            flags |= REF_FLAG_PHASED;
+        }
+        if any_missing_gt {
+            flags |= REF_FLAG_MISSING_GT;
+        }
+        if all_have_gq {
+            flags |= REF_FLAG_HAS_GQ;
+        }
+        let agg_filter = match first.filter_status() {
+            FilterStatus::LowQual | FilterStatus::Other => FilterStatus::LowQual,
+            f => f,
+        };
+        return Some(RefBlock::new_with_pl00(
+            span_start,
+            span_end,
+            first.dp,
+            first.min_dp,
+            raw_00 - min_pl,
+            raw_01 - min_pl,
+            raw_11 - min_pl,
+            if all_have_gq { first.gq } else { 0 },
+            flags,
+            agg_filter,
+            if !any_haploid && !any_missing_gt {
+                first.phase_set()
+            } else {
+                None
+            },
+        ));
+    }
+
     let mut expected_pos = span_start;
     let mut agg_dp = u16::MAX;
     let mut min_dp = u16::MAX;
@@ -404,6 +453,9 @@ pub fn aggregate_ref_blocks_with_variants(
 ) -> Option<RefBlock> {
     if span_start > span_end {
         return None;
+    }
+    if variants.is_empty() || variants[0].pos > span_end {
+        return aggregate_ref_blocks(blocks, span_start, span_end);
     }
     // Fast path when no `VariantRecord` overlaps `[span_start, span_end]`
     let has_var_overlap = variants
