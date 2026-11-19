@@ -1482,6 +1482,8 @@ pub fn encode_window_records(
 
 #[cfg(target_os = "linux")]
 const OUTPUT_CACHE_RECLAIM_INTERVAL: u64 = 32 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const OUTPUT_CACHE_EVICT_LAG: u64 = 256 * 1024 * 1024;
 
 /// Sequential output writer that accepts pre-encoded (and optionally pre-compressed BGZF)
 /// Micro-Window byte buffers in genomic order and builds a `.tbi` or `.csi` index on the fly.
@@ -1490,6 +1492,7 @@ pub struct CohortVcfWriter {
     output_format: OutputFormat,
     compressed_offset: u64,
     last_sync_offset: u64,
+    last_evict_offset: u64,
     indexer: Option<OnTheFlyIndexer>,
 }
 
@@ -1552,12 +1555,13 @@ impl CohortVcfWriter {
             output_format,
             compressed_offset,
             last_sync_offset: 0,
+            last_evict_offset: 0,
             indexer,
         })
     }
 
     /// Initiates non-blocking writeback on each newly written 32 MiB output chunk while
-    /// evicting already-written earlier ranges from the Linux page cache.
+    /// evicting clean pages in a non-overlapping window trailing 256 MiB behind the write head.
     #[inline]
     fn maybe_reclaim_output_cache(&mut self) {
         #[cfg(target_os = "linux")]
@@ -1576,14 +1580,6 @@ impl CohortVcfWriter {
             use std::os::unix::io::AsRawFd;
             let fd = self.inner.get_ref().as_raw_fd();
             unsafe {
-                if self.last_sync_offset > 0 {
-                    let _ = libc::posix_fadvise(
-                        fd,
-                        0,
-                        self.last_sync_offset as libc::off_t,
-                        libc::POSIX_FADV_DONTNEED,
-                    );
-                }
                 let _ = libc::sync_file_range(
                     fd,
                     self.last_sync_offset as _,
@@ -1592,10 +1588,25 @@ impl CohortVcfWriter {
                 );
             }
             self.last_sync_offset = sync_end;
+            let evict_end = self
+                .last_sync_offset
+                .saturating_sub(OUTPUT_CACHE_EVICT_LAG)
+                & !4095u64;
+            if evict_end > self.last_evict_offset {
+                unsafe {
+                    let _ = libc::posix_fadvise(
+                        fd,
+                        self.last_evict_offset as libc::off_t,
+                        (evict_end - self.last_evict_offset) as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+                self.last_evict_offset = evict_end;
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = self.last_sync_offset;
+            let _ = (self.last_sync_offset, self.last_evict_offset);
         }
     }
 
@@ -1658,13 +1669,13 @@ impl CohortVcfWriter {
         }
         self.inner.flush()?;
         #[cfg(target_os = "linux")]
-        if self.last_sync_offset > 0 {
+        if self.last_sync_offset > self.last_evict_offset {
             use std::os::unix::io::AsRawFd;
             unsafe {
                 let _ = libc::posix_fadvise(
                     self.inner.get_ref().as_raw_fd(),
-                    0,
-                    self.last_sync_offset as libc::off_t,
+                    self.last_evict_offset as libc::off_t,
+                    (self.last_sync_offset - self.last_evict_offset) as libc::off_t,
                     libc::POSIX_FADV_DONTNEED,
                 );
             }
