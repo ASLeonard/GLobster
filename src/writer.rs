@@ -1480,12 +1480,16 @@ pub fn encode_window_records(
     Ok(encode_indexed_window_records(contig_name, records, bgzf_compress)?.bytes)
 }
 
+#[cfg(target_os = "linux")]
+const OUTPUT_CACHE_RECLAIM_INTERVAL: u64 = 32 * 1024 * 1024;
+
 /// Sequential output writer that accepts pre-encoded (and optionally pre-compressed BGZF)
 /// Micro-Window byte buffers in genomic order and builds a `.tbi` or `.csi` index on the fly.
 pub struct CohortVcfWriter {
     inner: BufWriter<File>,
     output_format: OutputFormat,
     compressed_offset: u64,
+    last_sync_offset: u64,
     indexer: Option<OnTheFlyIndexer>,
 }
 
@@ -1547,8 +1551,52 @@ impl CohortVcfWriter {
             inner,
             output_format,
             compressed_offset,
+            last_sync_offset: 0,
             indexer,
         })
+    }
+
+    /// Initiates non-blocking writeback on each newly written 32 MiB output chunk while
+    /// evicting already-written earlier ranges from the Linux page cache.
+    #[inline]
+    fn maybe_reclaim_output_cache(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let kernel_written = self
+                .compressed_offset
+                .saturating_sub(self.inner.buffer().len() as u64);
+            if kernel_written.saturating_sub(self.last_sync_offset) < OUTPUT_CACHE_RECLAIM_INTERVAL
+            {
+                return;
+            }
+            let sync_end = kernel_written & !4095u64;
+            if sync_end <= self.last_sync_offset {
+                return;
+            }
+            use std::os::unix::io::AsRawFd;
+            let fd = self.inner.get_ref().as_raw_fd();
+            unsafe {
+                if self.last_sync_offset > 0 {
+                    let _ = libc::posix_fadvise(
+                        fd,
+                        0,
+                        self.last_sync_offset as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+                let _ = libc::sync_file_range(
+                    fd,
+                    self.last_sync_offset as _,
+                    (sync_end - self.last_sync_offset) as _,
+                    libc::SYNC_FILE_RANGE_WRITE,
+                );
+            }
+            self.last_sync_offset = sync_end;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self.last_sync_offset;
+        }
     }
 
     /// Returns the detected [`OutputFormat`] (`VcfText`, `VcfBgzf`, or `Bcf`) for this writer.
@@ -1588,6 +1636,7 @@ impl CohortVcfWriter {
         }
         self.inner.write_all(&chunk.bytes)?;
         self.compressed_offset += chunk.bytes.len() as u64;
+        self.maybe_reclaim_output_cache();
         Ok(())
     }
 
@@ -1596,6 +1645,7 @@ impl CohortVcfWriter {
         if !chunk.is_empty() {
             self.inner.write_all(chunk)?;
             self.compressed_offset += chunk.len() as u64;
+            self.maybe_reclaim_output_cache();
         }
         Ok(())
     }
@@ -1607,6 +1657,18 @@ impl CohortVcfWriter {
             self.inner.write_all(&BGZF_EOF_BLOCK)?;
         }
         self.inner.flush()?;
+        #[cfg(target_os = "linux")]
+        if self.last_sync_offset > 0 {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let _ = libc::posix_fadvise(
+                    self.inner.get_ref().as_raw_fd(),
+                    0,
+                    self.last_sync_offset as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
         match self.indexer {
             Some(indexer) => Ok(Some(indexer.finish()?)),
             None => Ok(None),

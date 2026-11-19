@@ -955,6 +955,59 @@ fn pread_once(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     }
 }
 
+#[cfg(target_os = "linux")]
+const INPUT_FADVISE_DROP_INTERVAL: u64 = 8 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn drop_clean_page_cache(file: &File, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    use std::os::unix::io::AsRawFd;
+    unsafe {
+        let _ = libc::posix_fadvise(
+            file.as_raw_fd(),
+            offset as libc::off_t,
+            len as libc::off_t,
+            libc::POSIX_FADV_DONTNEED,
+        );
+    }
+}
+
+/// Evicts clean page cache strictly behind a forward-only sequential read cursor
+/// so multi-hundred-gigabyte cohorts do not bloat the node/cgroup page cache.
+#[inline]
+fn maybe_drop_sequential_input_cache(
+    file: &File,
+    last_dropped: &mut u64,
+    read_start: u64,
+    bytes_read: usize,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        if bytes_read == 0 {
+            if read_start > *last_dropped {
+                drop_clean_page_cache(file, *last_dropped, read_start - *last_dropped);
+                *last_dropped = read_start;
+            }
+            return;
+        }
+        let end = read_start + (bytes_read as u64);
+        if end.saturating_sub(*last_dropped) >= INPUT_FADVISE_DROP_INTERVAL {
+            let drop_end = end & !4095u64;
+            if drop_end > *last_dropped {
+                drop_clean_page_cache(file, *last_dropped, drop_end - *last_dropped);
+                *last_dropped = drop_end;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, last_dropped, read_start, bytes_read);
+    }
+}
+
 /// BGZF file reader with a configurable read-ahead buffer, optional concurrency limiter, and I/O counters.
 /// Unix uses positional reads on cached handles; other platforms open a per-reader file handle.
 struct PreadFileReader<'a> {
@@ -964,6 +1017,8 @@ struct PreadFileReader<'a> {
     buf_pos: usize,
     buf_len: usize,
     buf_cap: usize,
+    drop_behind: bool,
+    last_dropped_offset: u64,
     limiter: Option<&'a ReadLimiter>,
     counters: IoCounters,
 }
@@ -996,9 +1051,16 @@ impl<'a> PreadFileReader<'a> {
             buf_pos: 0,
             buf_len: 0,
             buf_cap: buf_cap.max(4096),
+            drop_behind: false,
+            last_dropped_offset: 0,
             limiter,
             counters: IoCounters::default(),
         })
+    }
+
+    #[inline]
+    fn enable_sequential_cache_drop(&mut self) {
+        self.drop_behind = true;
     }
 
     #[inline]
@@ -1038,26 +1100,44 @@ impl Read for PreadFileReader<'_> {
         #[cfg(unix)]
         {
             if out.len() >= self.buf_cap {
+                let read_start = self.pos;
                 let t_io = Instant::now();
-                let n = pread_once(self.source.as_file(), out, self.pos)?;
+                let n = pread_once(self.source.as_file(), out, read_start)?;
                 let dt = t_io.elapsed().as_nanos() as u64;
                 self.counters.pread_ns += dt;
                 self.counters.io_stall_ns += dt;
                 self.counters.pread_calls += 1;
                 self.counters.pread_bytes += n as u64;
+                if self.drop_behind {
+                    maybe_drop_sequential_input_cache(
+                        self.source.as_file(),
+                        &mut self.last_dropped_offset,
+                        read_start,
+                        n,
+                    );
+                }
                 self.pos += n as u64;
                 return Ok(n);
             }
             if self.buf.len() != self.buf_cap {
                 self.buf.resize(self.buf_cap, 0);
             }
+            let read_start = self.pos;
             let t_io = Instant::now();
-            let n = pread_once(self.source.as_file(), &mut self.buf, self.pos)?;
+            let n = pread_once(self.source.as_file(), &mut self.buf, read_start)?;
             let dt = t_io.elapsed().as_nanos() as u64;
             self.counters.pread_ns += dt;
             self.counters.io_stall_ns += dt;
             self.counters.pread_calls += 1;
             self.counters.pread_bytes += n as u64;
+            if self.drop_behind {
+                maybe_drop_sequential_input_cache(
+                    self.source.as_file(),
+                    &mut self.last_dropped_offset,
+                    read_start,
+                    n,
+                );
+            }
             self.buf_pos = 0;
             self.buf_len = n;
             if n == 0 {
@@ -1102,6 +1182,9 @@ impl Seek for PreadFileReader<'_> {
                 })?
             }
         };
+        if target < self.pos {
+            self.drop_behind = false;
+        }
         let buf_start = self.pos - (self.buf_pos as u64);
         let buf_end = buf_start + (self.buf_len as u64);
         if self.buf_len > 0 && target >= buf_start && target <= buf_end {
@@ -1348,6 +1431,7 @@ struct RingSlot {
     file: Option<Arc<File>>,
     ready: VecDeque<ReadyBlock>,
     next_offset: u64,
+    last_dropped_offset: u64,
     inflight: bool,
     waiting_consumer: bool,
     eof: bool,
@@ -1443,6 +1527,7 @@ impl RingPrefetcher {
                 file: s.file.clone(),
                 ready: VecDeque::with_capacity(max_blocks_per_slot),
                 next_offset: 0,
+                last_dropped_offset: 0,
                 inflight: false,
                 waiting_consumer: false,
                 eof: s.file.is_none(),
@@ -1485,7 +1570,7 @@ impl RingPrefetcher {
 
     fn reader_loop(shared: Arc<RingPrefetcherShared>) {
         loop {
-            let (slot_idx, file, offset, maybe_buf, block_size) = {
+            let (slot_idx, file, offset, mut last_dropped, maybe_buf, block_size) = {
                 let mut sched = shared.state.lock().unwrap();
                 loop {
                     if sched.shutdown {
@@ -1500,7 +1585,8 @@ impl RingPrefetcher {
                         slot.inflight = true;
                         let file = slot.file.as_ref().unwrap().clone();
                         let offset = slot.next_offset;
-                        break (idx, file, offset, maybe_buf, block_size);
+                        let last_dropped = slot.last_dropped_offset;
+                        break (idx, file, offset, last_dropped, maybe_buf, block_size);
                     }
                     sched = shared.reader_cv.wait(sched).unwrap();
                 }
@@ -1520,6 +1606,9 @@ impl RingPrefetcher {
                 f.seek(SeekFrom::Start(offset)).and_then(|_| f.read(&mut buf))
             };
             let pread_ns = t_io.elapsed().as_nanos() as u64;
+            if let Ok(n) = &read_res {
+                maybe_drop_sequential_input_cache(&file, &mut last_dropped, offset, *n);
+            }
 
             let mut sched = shared.state.lock().unwrap();
             let shutting_down = sched.shutdown;
@@ -1534,6 +1623,7 @@ impl RingPrefetcher {
                 continue;
             }
 
+            sched.slots[slot_idx].last_dropped_offset = last_dropped;
             match read_res {
                 Ok(0) => {
                     sched.slots[slot_idx].eof = true;
@@ -2019,11 +2109,15 @@ impl<'a> SampleStreamState<'a> {
                 {
                     StreamByteReader::AsyncRing(ring.open_sample(self.sample_idx))
                 } else {
-                    StreamByteReader::Sync(PreadFileReader::from_sample_with_options(
+                    let mut pread = PreadFileReader::from_sample_with_options(
                         self.sample,
                         self.buf_cap,
                         self.limiter,
-                    )?)
+                    )?;
+                    if vpos.is_none() {
+                        pread.enable_sequential_cache_drop();
+                    }
+                    StreamByteReader::Sync(pread)
                 };
                 let mut reader = bgzf::io::Reader::new(byte_reader);
                 if let Some(pos) = vpos {
@@ -2437,6 +2531,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
             file: Some(Arc::clone(&shared_file)),
             ready: VecDeque::new(),
             next_offset: 0,
+            last_dropped_offset: 0,
             inflight: false,
             waiting_consumer,
             eof: false,
