@@ -5,7 +5,8 @@ use std::marker::PhantomData;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use noodles::bgzf;
@@ -16,15 +17,79 @@ use noodles::tabix;
 use rayon::prelude::*;
 
 use crate::parser::{ParsedGvcfRecord, RegionWindowPacker, find_byte, parse_gvcf_line_after_chrom};
-use crate::schema::PackedWindowBuffer;
+use crate::schema::{PackedWindowBuffer, RefBlock, VariantRecord};
+
+/// Per-task / per-batch I/O telemetry counters for `pread` and `seek` diagnostics.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct IoCounters {
+    pub pread_calls: u64,
+    pub pread_bytes: u64,
+    pub pread_ns: u64,
+    pub wait_ns: u64,
+    pub seeks: u64,
+}
+
+impl IoCounters {
+    #[inline]
+    pub fn add_assign(&mut self, other: IoCounters) {
+        self.pread_calls += other.pread_calls;
+        self.pread_bytes += other.pread_bytes;
+        self.pread_ns += other.pread_ns;
+        self.wait_ns += other.wait_ns;
+        self.seeks += other.seeks;
+    }
+}
+
+/// Bounds how many threads may execute blocking OS file reads simultaneously
+/// so high core counts do not oversaturate shared parallel filesystem (Lustre) OSTs.
+pub struct ReadLimiter {
+    max_concurrent: usize,
+    active: Mutex<usize>,
+    cv: Condvar,
+}
+
+/// RAII permit held across an individual OS read call and released on drop.
+pub struct ReadPermit<'a>(&'a ReadLimiter);
+
+impl Drop for ReadPermit<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.0.active.lock().unwrap();
+        *guard -= 1;
+        self.0.cv.notify_one();
+    }
+}
+
+impl ReadLimiter {
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            max_concurrent: max_concurrent.max(1),
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn acquire(&self) -> ReadPermit<'_> {
+        let mut guard = self.active.lock().unwrap();
+        while *guard >= self.max_concurrent {
+            guard = self.cv.wait(guard).unwrap();
+        }
+        *guard += 1;
+        ReadPermit(self)
+    }
+}
 
 /// In-memory representation of a sample's `.tbi` or `.csi` index.
 /// Keeping the index in memory (~50-100 KB per sample) avoids opening index file descriptors
-/// during parallel macro-region sweeps.
+/// during parallel macro-region sweeps, while `MetadataOnly` discards the bins after startup
+/// when running in sequential streaming mode.
 #[derive(Debug, Clone)]
 pub enum LoadedIndex {
     Tabix(tabix::Index),
     Csi(csi::Index),
+    MetadataOnly {
+        all_contigs: Vec<String>,
+        active_contigs: Vec<String>,
+    },
 }
 
 impl LoadedIndex {
@@ -35,7 +100,7 @@ impl LoadedIndex {
         let tbi_path = PathBuf::from(tbi_os);
         if tbi_path.exists() {
             let idx = tabix::fs::read(&tbi_path)
-                .with_context(|| format!("failed to read tabix index {}", tbi_path.display()))?;
+                .with_context(|| format!("failed to open/read tabix index {}", tbi_path.display()))?;
             return Ok(LoadedIndex::Tabix(idx));
         }
 
@@ -44,7 +109,7 @@ impl LoadedIndex {
         let csi_path = PathBuf::from(csi_os);
         if csi_path.exists() {
             let idx = csi::fs::read(&csi_path)
-                .with_context(|| format!("failed to read CSI index {}", csi_path.display()))?;
+                .with_context(|| format!("failed to open/read CSI index {}", csi_path.display()))?;
             return Ok(LoadedIndex::Csi(idx));
         }
 
@@ -56,11 +121,24 @@ impl LoadedIndex {
         )
     }
 
+    /// Reads `<vcf_path>.tbi`/`.csi` via noodles to inspect contig names and non-empty bins,
+    /// then drops the heavy bin/chunk tables immediately for low-memory sequential streaming.
+    pub fn load_metadata_only(vcf_path: &Path) -> Result<Self> {
+        let idx = Self::load_for_vcf(vcf_path)?;
+        let all_contigs = idx.reference_sequence_names();
+        let active_contigs = idx.active_contig_names();
+        Ok(LoadedIndex::MetadataOnly {
+            all_contigs,
+            active_contigs,
+        })
+    }
+
     /// Returns the ordered list of reference sequence names stored in this index header, if present.
     pub fn reference_sequence_names(&self) -> Vec<String> {
         let header = match self {
             LoadedIndex::Tabix(idx) => idx.header(),
             LoadedIndex::Csi(idx) => idx.header(),
+            LoadedIndex::MetadataOnly { all_contigs, .. } => return all_contigs.clone(),
         };
         match header {
             Some(h) => h
@@ -72,11 +150,52 @@ impl LoadedIndex {
         }
     }
 
+    /// Returns contig names in index order that have at least one non-empty bin.
+    pub fn active_contig_names(&self) -> Vec<String> {
+        match self {
+            LoadedIndex::MetadataOnly { active_contigs, .. } => active_contigs.clone(),
+            LoadedIndex::Tabix(idx) => idx
+                .header()
+                .map(|h| {
+                    h.reference_sequence_names()
+                        .iter()
+                        .enumerate()
+                        .filter(|&(ref_seq_id, _)| {
+                            idx.reference_sequences()
+                                .get(ref_seq_id)
+                                .is_some_and(|rs| !rs.bins().is_empty())
+                        })
+                        .map(|(_, b)| String::from_utf8_lossy(b.as_ref()).into_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            LoadedIndex::Csi(idx) => idx
+                .header()
+                .map(|h| {
+                    h.reference_sequence_names()
+                        .iter()
+                        .enumerate()
+                        .filter(|&(ref_seq_id, _)| {
+                            idx.reference_sequences()
+                                .get(ref_seq_id)
+                                .is_some_and(|rs| !rs.bins().is_empty())
+                        })
+                        .map(|(_, b)| String::from_utf8_lossy(b.as_ref()).into_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
     /// Returns true if this index contains at least one non-empty bin for `contig_name`.
     pub fn has_contig_data(&self, contig_name: &str) -> bool {
+        if let LoadedIndex::MetadataOnly { active_contigs, .. } = self {
+            return active_contigs.iter().any(|c| c == contig_name);
+        }
         let header = match self {
             LoadedIndex::Tabix(idx) => idx.header(),
             LoadedIndex::Csi(idx) => idx.header(),
+            LoadedIndex::MetadataOnly { .. } => unreachable!(),
         };
         let Some(header) = header else {
             return false;
@@ -96,6 +215,7 @@ impl LoadedIndex {
                 .reference_sequences()
                 .get(ref_seq_id)
                 .is_some_and(|rs| !rs.bins().is_empty()),
+            LoadedIndex::MetadataOnly { .. } => unreachable!(),
         }
     }
 
@@ -107,9 +227,13 @@ impl LoadedIndex {
         start_1based: u32,
         end_1based: u32,
     ) -> Result<Vec<Chunk>> {
+        if matches!(self, LoadedIndex::MetadataOnly { .. }) {
+            bail!("query_chunks called on MetadataOnly index");
+        }
         let header = match self {
             LoadedIndex::Tabix(idx) => idx.header(),
             LoadedIndex::Csi(idx) => idx.header(),
+            LoadedIndex::MetadataOnly { .. } => unreachable!(),
         };
         let Some(header) = header else {
             return Ok(Vec::new());
@@ -130,6 +254,7 @@ impl LoadedIndex {
         let mut chunks = match self {
             LoadedIndex::Tabix(idx) => idx.query(ref_seq_id, interval)?,
             LoadedIndex::Csi(idx) => idx.query(ref_seq_id, interval)?,
+            LoadedIndex::MetadataOnly { .. } => unreachable!(),
         };
 
         Ok(coalesce_chunks(&mut chunks))
@@ -239,6 +364,32 @@ impl CohortMetadata {
             })
             .cloned()
             .collect()
+    }
+
+    /// Returns true if every sample's active contigs appear in strictly increasing
+    /// cohort contig order (`self.contigs`), enabling single-pass sequential streaming.
+    pub fn is_monotonically_ordered(&self) -> bool {
+        let rank: HashMap<&str, usize> = self
+            .contigs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.name.as_str(), i))
+            .collect();
+        for sample in &self.samples {
+            let mut prev: Option<usize> = None;
+            for name in sample.index.active_contig_names() {
+                let Some(&r) = rank.get(name.as_str()) else {
+                    return false;
+                };
+                if let Some(p) = prev
+                    && r <= p
+                {
+                    return false;
+                }
+                prev = Some(r);
+            }
+        }
+        true
     }
 }
 
@@ -608,6 +759,15 @@ fn inspect_gvcf_header_from_file(
 /// Loads all sample `.tbi`/`.csi` indexes into memory and extracts sample names and contigs
 /// in parallel across all input files while preserving deterministic sample and contig order.
 pub fn load_cohort_metadata(vcf_paths: &[PathBuf]) -> Result<CohortMetadata> {
+    load_cohort_metadata_with_options(vcf_paths, true)
+}
+
+/// Loads cohort metadata and optionally retains full `.tbi`/`.csi` bin tables (`keep_indexes = true`)
+/// or drops them immediately after extracting contig order/presence (`keep_indexes = false`).
+pub fn load_cohort_metadata_with_options(
+    vcf_paths: &[PathBuf],
+    keep_indexes: bool,
+) -> Result<CohortMetadata> {
     if vcf_paths.is_empty() {
         bail!("no input gVCF files provided");
     }
@@ -616,7 +776,11 @@ pub fn load_cohort_metadata(vcf_paths: &[PathBuf]) -> Result<CohortMetadata> {
     let loaded_per_sample: Vec<_> = vcf_paths
         .par_iter()
         .map(|path| -> Result<_> {
-            let index = LoadedIndex::load_for_vcf(path)?;
+            let index = if keep_indexes {
+                LoadedIndex::load_for_vcf(path)?
+            } else {
+                LoadedIndex::load_metadata_only(path)?
+            };
             let file = File::open(path)
                 .with_context(|| format!("failed to open gVCF {}", path.display()))?;
             let (sample_name, header_contigs) = inspect_gvcf_header_from_file(&file, path)?;
@@ -787,18 +951,25 @@ fn pread_once(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-/// BGZF file reader with a 64 KiB read-ahead buffer. Unix uses positional reads on cached handles;
-/// other platforms open a per-reader file handle to avoid sharing a mutable OS file offset.
+/// BGZF file reader with a configurable read-ahead buffer, optional concurrency limiter, and I/O counters.
+/// Unix uses positional reads on cached handles; other platforms open a per-reader file handle.
 struct PreadFileReader<'a> {
     source: PreadSource<'a>,
     pos: u64,
     buf: Vec<u8>,
     buf_pos: usize,
     buf_len: usize,
+    buf_cap: usize,
+    limiter: Option<&'a ReadLimiter>,
+    counters: IoCounters,
 }
 
 impl<'a> PreadFileReader<'a> {
-    fn from_sample(sample: &'a SampleDataset) -> Result<Self> {
+    fn from_sample_with_options(
+        sample: &'a SampleDataset,
+        buf_cap: usize,
+        limiter: Option<&'a ReadLimiter>,
+    ) -> Result<Self> {
         #[cfg(unix)]
         let source = match &sample.file {
             Some(f) => PreadSource::Borrowed(f.as_ref()),
@@ -820,7 +991,15 @@ impl<'a> PreadFileReader<'a> {
             buf: Vec::new(),
             buf_pos: 0,
             buf_len: 0,
+            buf_cap: buf_cap.max(4096),
+            limiter,
+            counters: IoCounters::default(),
         })
+    }
+
+    #[inline]
+    fn take_counters(&mut self) -> IoCounters {
+        std::mem::take(&mut self.counters)
     }
 }
 
@@ -838,17 +1017,32 @@ impl Read for PreadFileReader<'_> {
             return Ok(n);
         }
 
+        let _permit = self.limiter.map(|l| {
+            let t_w = Instant::now();
+            let p = l.acquire();
+            self.counters.wait_ns += t_w.elapsed().as_nanos() as u64;
+            p
+        });
+
         #[cfg(unix)]
         {
-            if out.len() >= PREAD_BUF_CAP {
+            if out.len() >= self.buf_cap {
+                let t_io = Instant::now();
                 let n = pread_once(self.source.as_file(), out, self.pos)?;
+                self.counters.pread_ns += t_io.elapsed().as_nanos() as u64;
+                self.counters.pread_calls += 1;
+                self.counters.pread_bytes += n as u64;
                 self.pos += n as u64;
                 return Ok(n);
             }
-            if self.buf.len() != PREAD_BUF_CAP {
-                self.buf.resize(PREAD_BUF_CAP, 0);
+            if self.buf.len() != self.buf_cap {
+                self.buf.resize(self.buf_cap, 0);
             }
+            let t_io = Instant::now();
             let n = pread_once(self.source.as_file(), &mut self.buf, self.pos)?;
+            self.counters.pread_ns += t_io.elapsed().as_nanos() as u64;
+            self.counters.pread_calls += 1;
+            self.counters.pread_bytes += n as u64;
             self.buf_pos = 0;
             self.buf_len = n;
             if n == 0 {
@@ -864,8 +1058,12 @@ impl Read for PreadFileReader<'_> {
         #[cfg(not(unix))]
         {
             let mut f = self.source.as_file();
+            let t_io = Instant::now();
             f.seek(SeekFrom::Start(self.pos))?;
             let n = f.read(out)?;
+            self.counters.pread_ns += t_io.elapsed().as_nanos() as u64;
+            self.counters.pread_calls += 1;
+            self.counters.pread_bytes += n as u64;
             self.pos += n as u64;
             Ok(n)
         }
@@ -892,6 +1090,7 @@ impl Seek for PreadFileReader<'_> {
         if self.buf_len > 0 && target >= buf_start && target <= buf_end {
             self.buf_pos = (target - buf_start) as usize;
         } else {
+            self.counters.seeks += 1;
             self.buf_pos = 0;
             self.buf_len = 0;
         }
@@ -956,6 +1155,32 @@ pub fn read_sample_sub_region(
     window_size: u32,
     target_intervals: Option<&[TargetInterval]>,
 ) -> Result<Vec<(u32, PackedWindowBuffer)>> {
+    let (windows, _) = read_sample_sub_region_with_options(
+        sample,
+        contig_name,
+        sub_start,
+        sub_end,
+        window_size,
+        target_intervals,
+        PREAD_BUF_CAP,
+        None,
+    )?;
+    Ok(windows)
+}
+
+/// Variant of [`read_sample_sub_region`] with configurable read-ahead buffer size,
+/// optional concurrency limiter, and returned [`IoCounters`].
+#[allow(clippy::too_many_arguments)]
+pub fn read_sample_sub_region_with_options(
+    sample: &SampleDataset,
+    contig_name: &str,
+    sub_start: u32,
+    sub_end: u32,
+    window_size: u32,
+    target_intervals: Option<&[TargetInterval]>,
+    buf_cap: usize,
+    limiter: Option<&ReadLimiter>,
+) -> Result<(Vec<(u32, PackedWindowBuffer)>, IoCounters)> {
     let target_intervals = target_intervals.map(|intervals| {
         let mut sorted = intervals.to_vec();
         TargetRegions::coalesce_in_place(&mut sorted);
@@ -983,16 +1208,16 @@ pub fn read_sample_sub_region(
                 all_chunks.extend(sub);
             }
             if !has_overlap {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), IoCounters::default()));
             }
             (coalesce_chunks(&mut all_chunks), max_end.min(sub_end))
         }
     };
     if chunks.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), IoCounters::default()));
     }
 
-    let pread_reader = PreadFileReader::from_sample(sample)?;
+    let pread_reader = PreadFileReader::from_sample_with_options(sample, buf_cap, limiter)?;
     let mut reader = bgzf::io::Reader::new(pread_reader);
     let mut packer = RegionWindowPacker::new(sub_start, sub_end, window_size);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
@@ -1036,24 +1261,24 @@ pub fn read_sample_sub_region(
                 break;
             }
 
-            if line_buf.is_empty() {
-                if let Some(nl_idx) = find_byte(avail, b'\n') {
-                    let raw = &avail[..nl_idx];
-                    let line_slice = raw.strip_suffix(b"\r").unwrap_or(raw);
-                    let stop = process_gvcf_line_bytes(
-                        line_slice,
-                        contig_bytes,
-                        effective_end,
-                        &mut saw_target_contig,
-                        &mut packer,
-                        target_intervals,
-                    )?;
-                    reader.consume(nl_idx + 1);
-                    if stop {
-                        break 'chunks;
-                    }
-                    continue;
+            if line_buf.is_empty()
+                && let Some(nl_idx) = find_byte(avail, b'\n')
+            {
+                let raw = &avail[..nl_idx];
+                let line_slice = raw.strip_suffix(b"\r").unwrap_or(raw);
+                let stop = process_gvcf_line_bytes(
+                    line_slice,
+                    contig_bytes,
+                    effective_end,
+                    &mut saw_target_contig,
+                    &mut packer,
+                    target_intervals,
+                )?;
+                reader.consume(nl_idx + 1);
+                if stop {
+                    break 'chunks;
                 }
+                continue;
             }
 
             if let Some(nl_idx) = find_byte(avail, b'\n') {
@@ -1081,7 +1306,340 @@ pub fn read_sample_sub_region(
         highest_vpos = Some(reader.virtual_position());
     }
 
-    Ok(packer.into_non_empty_windows())
+    let counters = reader.get_mut().take_counters();
+    Ok((packer.into_non_empty_windows(), counters))
+}
+
+enum PendingRecord {
+    RefBlock {
+        chrom: String,
+        block: RefBlock,
+    },
+    Variant {
+        chrom: String,
+        record: VariantRecord,
+    },
+}
+
+enum StreamReader<'a> {
+    Unopened {
+        next_vpos: Option<bgzf::VirtualPosition>,
+    },
+    Open(bgzf::io::Reader<PreadFileReader<'a>>),
+    Eof,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_stream_line(
+    line_slice: &[u8],
+    contig_name: &str,
+    contig_bytes: &[u8],
+    target_rank: usize,
+    contig_ranks: &HashMap<&[u8], usize>,
+    sub_start: u32,
+    sub_end: u32,
+    packer: &mut RegionWindowPacker,
+    carryover_ref_blocks: &mut Vec<(String, RefBlock)>,
+    carryover_variants: &mut Vec<(String, VariantRecord)>,
+    pending: &mut Option<PendingRecord>,
+) -> Result<bool> {
+    if line_slice.is_empty() || line_slice[0] == b'#' {
+        return Ok(false);
+    }
+    let Some(tab_idx) = find_byte(line_slice, b'\t') else {
+        return Ok(false);
+    };
+    let chrom = &line_slice[..tab_idx];
+    if chrom == contig_bytes {
+        if let Some(rec) = parse_gvcf_line_after_chrom(chrom, &line_slice[tab_idx + 1..])? {
+            match rec {
+                ParsedGvcfRecord::RefBlock { block: rb, .. } => {
+                    if rb.start > sub_end {
+                        *pending = Some(PendingRecord::RefBlock {
+                            chrom: contig_name.to_string(),
+                            block: rb,
+                        });
+                        return Ok(true);
+                    }
+                    if rb.end > sub_end {
+                        carryover_ref_blocks.push((contig_name.to_string(), rb));
+                    }
+                    if rb.end >= sub_start {
+                        packer.push_ref_block(rb);
+                    }
+                }
+                ParsedGvcfRecord::Variant { record: var, .. } => {
+                    if var.pos > sub_end {
+                        *pending = Some(PendingRecord::Variant {
+                            chrom: contig_name.to_string(),
+                            record: var,
+                        });
+                        return Ok(true);
+                    }
+                    let var_end = var.end_pos();
+                    if var_end > sub_end {
+                        carryover_variants.push((contig_name.to_string(), var.clone()));
+                    }
+                    if var_end >= sub_start {
+                        packer.push_variant(var);
+                    }
+                }
+            }
+        }
+    } else if contig_ranks.get(chrom).is_some_and(|&r| r > target_rank)
+        && let Some(rec) = parse_gvcf_line_after_chrom(chrom, &line_slice[tab_idx + 1..])?
+    {
+        let chrom_str = String::from_utf8_lossy(chrom).into_owned();
+        *pending = Some(match rec {
+            ParsedGvcfRecord::RefBlock { block, .. } => PendingRecord::RefBlock {
+                chrom: chrom_str,
+                block,
+            },
+            ParsedGvcfRecord::Variant { record, .. } => PendingRecord::Variant {
+                chrom: chrom_str,
+                record,
+            },
+        });
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Persistent sequential BGZF stream cursor per sample for whole-genome passes,
+/// avoiding per-batch backward seeks and keeping large stripe-aligned reads forward-only.
+pub struct SampleStreamState<'a> {
+    sample: &'a SampleDataset,
+    buf_cap: usize,
+    limiter: Option<&'a ReadLimiter>,
+    reader: StreamReader<'a>,
+    pending: Option<PendingRecord>,
+    carryover_ref_blocks: Vec<(String, RefBlock)>,
+    carryover_variants: Vec<(String, VariantRecord)>,
+    line_buf: Vec<u8>,
+}
+
+impl<'a> SampleStreamState<'a> {
+    pub fn new(
+        sample: &'a SampleDataset,
+        buf_cap: usize,
+        limiter: Option<&'a ReadLimiter>,
+    ) -> Self {
+        Self {
+            sample,
+            buf_cap,
+            limiter,
+            reader: StreamReader::Unopened { next_vpos: None },
+            pending: None,
+            carryover_ref_blocks: Vec::new(),
+            carryover_variants: Vec::new(),
+            line_buf: Vec::with_capacity(512),
+        }
+    }
+
+    pub fn read_region(
+        &mut self,
+        contig_name: &str,
+        target_rank: usize,
+        contig_ranks: &HashMap<&[u8], usize>,
+        sub_start: u32,
+        sub_end: u32,
+        window_size: u32,
+    ) -> Result<(Vec<(u32, PackedWindowBuffer)>, IoCounters)> {
+        let mut packer = RegionWindowPacker::new(sub_start, sub_end, window_size);
+
+        // Step A: Replay carryover records from prior regions that still overlap this window range.
+        if !self.carryover_ref_blocks.is_empty() {
+            let prev = std::mem::take(&mut self.carryover_ref_blocks);
+            for (chrom, rb) in prev {
+                if chrom == contig_name {
+                    if rb.end >= sub_start {
+                        packer.push_ref_block(rb);
+                    }
+                    if rb.end > sub_end {
+                        self.carryover_ref_blocks.push((chrom, rb));
+                    }
+                }
+            }
+        }
+        if !self.carryover_variants.is_empty() {
+            let prev = std::mem::take(&mut self.carryover_variants);
+            for (chrom, var) in prev {
+                if chrom == contig_name {
+                    let var_end = var.end_pos();
+                    if var_end >= sub_start {
+                        packer.push_variant(var.clone());
+                    }
+                    if var_end > sub_end {
+                        self.carryover_variants.push((chrom, var));
+                    }
+                }
+            }
+        }
+
+        // Step B: Inspect single lookahead record left over from the previous read_region call.
+        if let Some(pending) = self.pending.take() {
+            match pending {
+                PendingRecord::RefBlock { chrom, block: rb } => {
+                    if chrom == contig_name {
+                        if rb.start > sub_end {
+                            self.pending = Some(PendingRecord::RefBlock { chrom, block: rb });
+                            return Ok((packer.into_non_empty_windows(), IoCounters::default()));
+                        }
+                        if rb.end > sub_end {
+                            self.carryover_ref_blocks.push((chrom, rb));
+                        }
+                        if rb.end >= sub_start {
+                            packer.push_ref_block(rb);
+                        }
+                    } else if contig_ranks
+                        .get(chrom.as_bytes())
+                        .is_some_and(|&r| r > target_rank)
+                    {
+                        self.pending = Some(PendingRecord::RefBlock { chrom, block: rb });
+                        return Ok((packer.into_non_empty_windows(), IoCounters::default()));
+                    }
+                }
+                PendingRecord::Variant { chrom, record: var } => {
+                    if chrom == contig_name {
+                        if var.pos > sub_end {
+                            self.pending = Some(PendingRecord::Variant { chrom, record: var });
+                            return Ok((packer.into_non_empty_windows(), IoCounters::default()));
+                        }
+                        let var_end = var.end_pos();
+                        if var_end > sub_end {
+                            self.carryover_variants.push((chrom, var.clone()));
+                        }
+                        if var_end >= sub_start {
+                            packer.push_variant(var);
+                        }
+                    } else if contig_ranks
+                        .get(chrom.as_bytes())
+                        .is_some_and(|&r| r > target_rank)
+                    {
+                        self.pending = Some(PendingRecord::Variant { chrom, record: var });
+                        return Ok((packer.into_non_empty_windows(), IoCounters::default()));
+                    }
+                }
+            }
+        }
+
+        // Step C: Open (or reuse) sequential BGZF reader positioned at the next unconsumed line.
+        match &self.reader {
+            StreamReader::Eof => {
+                return Ok((packer.into_non_empty_windows(), IoCounters::default()));
+            }
+            StreamReader::Unopened { next_vpos } => {
+                let vpos = *next_vpos;
+                let mut reader = bgzf::io::Reader::new(PreadFileReader::from_sample_with_options(
+                    self.sample,
+                    self.buf_cap,
+                    self.limiter,
+                )?);
+                if let Some(pos) = vpos {
+                    reader.seek(pos)?;
+                }
+                self.reader = StreamReader::Open(reader);
+            }
+            StreamReader::Open(_) => {}
+        }
+
+        let StreamReader::Open(reader) = &mut self.reader else {
+            unreachable!();
+        };
+
+        // Step D: Scan forward sequentially until past `sub_end`, onto a later contig, or EOF.
+        let contig_bytes = contig_name.as_bytes();
+        let mut hit_eof = false;
+        loop {
+            let avail = reader.fill_buf()?;
+            if avail.is_empty() {
+                if !self.line_buf.is_empty() {
+                    let line_slice = self.line_buf.strip_suffix(b"\r").unwrap_or(&self.line_buf);
+                    let _ = process_stream_line(
+                        line_slice,
+                        contig_name,
+                        contig_bytes,
+                        target_rank,
+                        contig_ranks,
+                        sub_start,
+                        sub_end,
+                        &mut packer,
+                        &mut self.carryover_ref_blocks,
+                        &mut self.carryover_variants,
+                        &mut self.pending,
+                    )?;
+                    self.line_buf.clear();
+                }
+                hit_eof = true;
+                break;
+            }
+
+            if self.line_buf.is_empty()
+                && let Some(nl_idx) = find_byte(avail, b'\n')
+            {
+                let raw = &avail[..nl_idx];
+                let line_slice = raw.strip_suffix(b"\r").unwrap_or(raw);
+                let stop = process_stream_line(
+                    line_slice,
+                    contig_name,
+                    contig_bytes,
+                    target_rank,
+                    contig_ranks,
+                    sub_start,
+                    sub_end,
+                    &mut packer,
+                    &mut self.carryover_ref_blocks,
+                    &mut self.carryover_variants,
+                    &mut self.pending,
+                )?;
+                reader.consume(nl_idx + 1);
+                if stop {
+                    break;
+                }
+                continue;
+            }
+
+            if let Some(nl_idx) = find_byte(avail, b'\n') {
+                self.line_buf.extend_from_slice(&avail[..nl_idx]);
+                reader.consume(nl_idx + 1);
+                let line_slice = self.line_buf.strip_suffix(b"\r").unwrap_or(&self.line_buf);
+                let stop = process_stream_line(
+                    line_slice,
+                    contig_name,
+                    contig_bytes,
+                    target_rank,
+                    contig_ranks,
+                    sub_start,
+                    sub_end,
+                    &mut packer,
+                    &mut self.carryover_ref_blocks,
+                    &mut self.carryover_variants,
+                    &mut self.pending,
+                )?;
+                self.line_buf.clear();
+                if stop {
+                    break;
+                }
+            } else {
+                self.line_buf.extend_from_slice(avail);
+                let len = avail.len();
+                reader.consume(len);
+            }
+        }
+
+        // Step E: Collect I/O counters and retire EOF streams or uncached file handles.
+        let counters = reader.get_mut().take_counters();
+        if hit_eof {
+            self.reader = StreamReader::Eof;
+        } else if self.sample.file.is_none() {
+            let vpos = reader.virtual_position();
+            self.reader = StreamReader::Unopened {
+                next_vpos: Some(vpos),
+            };
+        }
+
+        Ok((packer.into_non_empty_windows(), counters))
+    }
 }
 
 /// Reads only indexed records overlapping `intervals` within a macro-region, bounding
