@@ -1001,6 +1001,11 @@ impl<'a> PreadFileReader<'a> {
     fn take_counters(&mut self) -> IoCounters {
         std::mem::take(&mut self.counters)
     }
+
+    #[inline]
+    fn buffered_bytes(&self) -> usize {
+        self.buf_len.saturating_sub(self.buf_pos)
+    }
 }
 
 impl Read for PreadFileReader<'_> {
@@ -1433,6 +1438,17 @@ impl<'a> SampleStreamState<'a> {
             carryover_ref_blocks: Vec::new(),
             carryover_variants: Vec::new(),
             line_buf: Vec::with_capacity(512),
+        }
+    }
+
+    /// Returns the compressed bytes currently buffered in memory without requiring an OS read.
+    /// Returns `usize::MAX` for EOF streams so they are scheduled last.
+    #[inline]
+    pub fn buffered_bytes(&self) -> usize {
+        match &self.reader {
+            StreamReader::Open(reader) => reader.get_ref().buffered_bytes(),
+            StreamReader::Unopened { .. } => 0,
+            StreamReader::Eof => usize::MAX,
         }
     }
 

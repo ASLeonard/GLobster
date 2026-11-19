@@ -132,13 +132,17 @@ struct Cli {
     #[arg(long = "io-mode", value_enum, default_value_t = CliIoMode::Auto)]
     io_mode: CliIoMode,
 
-    /// Per-sample sequential read buffer size in KiB (default: auto, up to 1024 KiB in stream mode or 64 KiB in indexed mode).
+    /// Per-sample sequential read buffer size in KiB (default: auto, up to 2048 KiB in stream mode or 64 KiB in indexed mode).
     #[arg(long = "read-buffer-kb", value_name = "KIB")]
     read_buffer_kb: Option<usize>,
 
-    /// Maximum concurrent in-flight OS read syscalls (0 = unlimited; default: min(threads, 8) in stream mode, unlimited in indexed mode).
+    /// Maximum concurrent in-flight OS read syscalls (0 = unlimited; default: min(io_threads, 16) in stream mode, unlimited in indexed mode).
     #[arg(long = "io-concurrency", value_name = "N")]
     io_concurrency: Option<usize>,
+
+    /// Number of Rayon threads reserved for Stage 1 I/O + BGZF decompression when prefetching (default: auto, 3/4 of --threads).
+    #[arg(long = "io-threads", value_name = "N")]
+    io_threads: Option<usize>,
 
     /// Number of future batches to prefetch on a background I/O thread (0 = inline, 1 = double-buffered).
     #[arg(long = "prefetch-batches", default_value_t = 1, value_name = "N")]
@@ -260,6 +264,7 @@ fn main() -> Result<()> {
             mode: cli.io_mode.into(),
             read_buffer_kb: cli.read_buffer_kb,
             io_concurrency: cli.io_concurrency,
+            io_threads: cli.io_threads,
             prefetch_batches: cli.prefetch_batches,
             async_writer: !cli.no_async_writer,
         },
@@ -484,6 +489,7 @@ mod tests {
         assert_eq!(cli_default.io_mode, CliIoMode::Auto);
         assert_eq!(cli_default.read_buffer_kb, None);
         assert_eq!(cli_default.io_concurrency, None);
+        assert_eq!(cli_default.io_threads, None);
         assert_eq!(cli_default.prefetch_batches, 1);
         assert!(!cli_default.no_async_writer);
 
@@ -498,6 +504,8 @@ mod tests {
             "2048",
             "--io-concurrency",
             "0",
+            "--io-threads",
+            "20",
             "--prefetch-batches",
             "2",
             "--no-async-writer",
@@ -505,6 +513,7 @@ mod tests {
         assert_eq!(cli_custom.io_mode, CliIoMode::Indexed);
         assert_eq!(cli_custom.read_buffer_kb, Some(2048));
         assert_eq!(cli_custom.io_concurrency, Some(0));
+        assert_eq!(cli_custom.io_threads, Some(20));
         assert_eq!(cli_custom.prefetch_batches, 2);
         assert!(cli_custom.no_async_writer);
     }
