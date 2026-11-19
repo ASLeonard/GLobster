@@ -140,9 +140,13 @@ struct Cli {
     #[arg(long = "io-concurrency", value_name = "N")]
     io_concurrency: Option<usize>,
 
-    /// Number of Rayon threads reserved for Stage 1 I/O + BGZF decompression when prefetching (default: auto).
+    /// Number of Rayon threads reserved for Stage 1 I/O + BGZF decompression when prefetching (default: auto, 3/4 of --threads).
     #[arg(long = "io-threads", value_name = "N")]
     io_threads: Option<usize>,
+
+    /// Number of Rayon threads reserved for Stage 2 genotyping/encoding when prefetching (default: auto, 3/4 of --threads).
+    #[arg(long = "compute-threads", value_name = "N")]
+    compute_threads: Option<usize>,
 
     /// Per-sample async read-ahead ring buffer depth in blocks (0 = disabled/synchronous; default: auto, up to 4 blocks within a 2 GiB cohort budget in stream mode).
     #[arg(long = "read-ahead-blocks", value_name = "N")]
@@ -269,6 +273,7 @@ fn main() -> Result<()> {
             read_buffer_kb: cli.read_buffer_kb,
             io_concurrency: cli.io_concurrency,
             io_threads: cli.io_threads,
+            compute_threads: cli.compute_threads,
             read_ahead_blocks: cli.read_ahead_blocks,
             prefetch_batches: cli.prefetch_batches,
             async_writer: !cli.no_async_writer,
@@ -495,6 +500,7 @@ mod tests {
         assert_eq!(cli_default.read_buffer_kb, None);
         assert_eq!(cli_default.io_concurrency, None);
         assert_eq!(cli_default.io_threads, None);
+        assert_eq!(cli_default.compute_threads, None);
         assert_eq!(cli_default.read_ahead_blocks, None);
         assert_eq!(cli_default.prefetch_batches, 1);
         assert!(!cli_default.no_async_writer);
@@ -512,6 +518,8 @@ mod tests {
             "0",
             "--io-threads",
             "20",
+            "--compute-threads",
+            "24",
             "--read-ahead-blocks",
             "8",
             "--prefetch-batches",
@@ -522,6 +530,7 @@ mod tests {
         assert_eq!(cli_custom.read_buffer_kb, Some(2048));
         assert_eq!(cli_custom.io_concurrency, Some(0));
         assert_eq!(cli_custom.io_threads, Some(20));
+        assert_eq!(cli_custom.compute_threads, Some(24));
         assert_eq!(cli_custom.read_ahead_blocks, Some(8));
         assert_eq!(cli_custom.prefetch_batches, 2);
         assert!(cli_custom.no_async_writer);

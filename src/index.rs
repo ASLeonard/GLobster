@@ -1349,6 +1349,7 @@ struct RingSlot {
     ready: VecDeque<ReadyBlock>,
     next_offset: u64,
     inflight: bool,
+    waiting_consumer: bool,
     eof: bool,
     closed: bool,
     error: Option<io::Error>,
@@ -1373,8 +1374,9 @@ impl RingScheduler {
         }
     }
 
-    /// Picks the eligible slot with the lowest ready queue depth (round-robin from `scan_cursor`),
-    /// returning an empty ring slot immediately if found.
+    /// Picks the next eligible slot in round-robin order from `scan_cursor`,
+    /// prioritizing any slot whose consumer thread is actively waiting on an empty queue,
+    /// and otherwise returning the lowest-depth queue (breaking early at depth 0 when idle).
     fn pick_next_slot(&self) -> Option<usize> {
         let n = self.slots.len();
         if n == 0 {
@@ -1397,7 +1399,7 @@ impl RingScheduler {
             if depth >= self.max_blocks_per_slot {
                 continue;
             }
-            if depth == 0 {
+            if slot.waiting_consumer || (self.waiting_consumers == 0 && depth == 0) {
                 return Some(idx);
             }
             if depth < best_depth {
@@ -1442,6 +1444,7 @@ impl RingPrefetcher {
                 ready: VecDeque::with_capacity(max_blocks_per_slot),
                 next_offset: 0,
                 inflight: false,
+                waiting_consumer: false,
                 eof: s.file.is_none(),
                 closed: s.file.is_none(),
                 error: None,
@@ -1661,11 +1664,13 @@ impl Read for RingSampleReader {
                 }
                 if waited_start.is_none() {
                     waited_start = Some(Instant::now());
-                    self.shared.reader_cv.notify_one();
                 }
+                self.shared.reader_cv.notify_one();
+                sched.slots[self.slot_idx].waiting_consumer = true;
                 sched.waiting_consumers += 1;
                 sched = self.shared.consumer_cv.wait(sched).unwrap();
                 sched.waiting_consumers -= 1;
+                sched.slots[self.slot_idx].waiting_consumer = false;
             }
         }?;
 
@@ -1711,6 +1716,7 @@ impl Drop for RingSampleReader {
         self.cur_pos = 0;
         self.cur_len = 0;
         let mut sched = self.shared.state.lock().unwrap();
+        sched.slots[self.slot_idx].waiting_consumer = false;
         sched.slots[self.slot_idx].closed = true;
         let mut drained = std::mem::take(&mut sched.slots[self.slot_idx].ready);
         while let Some(block) = drained.pop_front() {
@@ -2415,6 +2421,48 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
             let c = reader.take_counters();
             assert_eq!(c.pread_bytes, expected.len() as u64);
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ring_scheduler_prioritizes_waiting_consumer_over_non_waiting_empty_slots() -> Result<()>
+    {
+        let dir = tempdir()?;
+        let dummy_path = dir.path().join("dummy.bin");
+        File::create(&dummy_path)?;
+        let shared_file = Arc::new(File::open(&dummy_path)?);
+
+        let mk_slot = |waiting_consumer: bool| RingSlot {
+            file: Some(Arc::clone(&shared_file)),
+            ready: VecDeque::new(),
+            next_offset: 0,
+            inflight: false,
+            waiting_consumer,
+            eof: false,
+            closed: false,
+            error: None,
+        };
+
+        let mut sched = RingScheduler {
+            slots: vec![mk_slot(false), mk_slot(false), mk_slot(true)],
+            free_bufs: Vec::new(),
+            max_free_bufs: 4,
+            max_blocks_per_slot: 4,
+            block_size: 4096,
+            scan_cursor: 0,
+            waiting_consumers: 1,
+            shutdown: false,
+        };
+
+        // Even though slots 0 and 1 are empty and come earlier in scan order,
+        // slot 2 has an actively waiting consumer and must be dispatched first.
+        assert_eq!(sched.pick_next_slot(), Some(2));
+
+        // Once no consumer is waiting, empty slot 0 at scan_cursor is picked immediately.
+        sched.slots[2].waiting_consumer = false;
+        sched.waiting_consumers = 0;
+        assert_eq!(sched.pick_next_slot(), Some(0));
 
         Ok(())
     }

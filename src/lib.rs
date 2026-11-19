@@ -75,8 +75,11 @@ pub struct IoConfig {
     /// mode, unlimited in indexed mode; `Some(0)` = unlimited).
     pub io_concurrency: Option<usize>,
     /// Number of Rayon worker threads reserved for Stage 1 I/O + BGZF decompression when
-    /// `prefetch_batches > 0` (`None` = auto).
+    /// `prefetch_batches > 0` (`None` = auto: `3/4` of total threads).
     pub io_threads: Option<usize>,
+    /// Number of Rayon worker threads reserved for Stage 2 genotyping/encoding when
+    /// `prefetch_batches > 0` (`None` = auto: `3/4` of total threads).
+    pub compute_threads: Option<usize>,
     /// Per-sample asynchronous read-ahead ring buffer depth in blocks of `read_buffer_kb`
     /// (`None` = auto: up to `4` blocks within a 2048 MiB cohort budget in stream mode; `Some(0)` = disabled).
     pub read_ahead_blocks: Option<usize>,
@@ -93,6 +96,7 @@ impl Default for IoConfig {
             read_buffer_kb: None,
             io_concurrency: None,
             io_threads: None,
+            compute_threads: None,
             read_ahead_blocks: None,
             prefetch_batches: 1,
             async_writer: true,
@@ -1219,20 +1223,12 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             .io_config
             .io_threads
             .map(|n| n.clamp(1, num_threads))
-            .unwrap_or_else(|| {
-                if use_ring {
-                    (num_threads * 9 / 16).clamp(1, num_threads - 1)
-                } else {
-                    (num_threads * 3 / 4).clamp(1, num_threads)
-                }
-            });
-        let compute_t = if use_ring {
-            num_threads.saturating_sub(io_t).clamp(1, num_threads)
-        } else if config.io_config.io_threads.is_some() {
-            num_threads.saturating_sub(io_t / 2).clamp(1, num_threads)
-        } else {
-            (num_threads * 5 / 8).clamp(1, num_threads)
-        };
+            .unwrap_or_else(|| (num_threads * 3 / 4).clamp(1, num_threads));
+        let compute_t = config
+            .io_config
+            .compute_threads
+            .map(|n| n.clamp(1, num_threads))
+            .unwrap_or_else(|| (num_threads * 3 / 4).clamp(1, num_threads));
         let io_p = rayon::ThreadPoolBuilder::new()
             .num_threads(io_t)
             .thread_name(|i| format!("globster-io-{i}"))
@@ -3608,6 +3604,7 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             read_buffer_kb: Some(4),
             io_concurrency: Some(0),
             io_threads: None,
+            compute_threads: None,
             read_ahead_blocks: Some(0),
             prefetch_batches: 0,
             async_writer: false,
@@ -3617,6 +3614,7 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             read_buffer_kb: Some(4),
             io_concurrency: Some(2),
             io_threads: Some(2),
+            compute_threads: Some(2),
             read_ahead_blocks: Some(3),
             prefetch_batches: 1,
             async_writer: true,
@@ -3626,6 +3624,7 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             read_buffer_kb: Some(4),
             io_concurrency: Some(2),
             io_threads: Some(2),
+            compute_threads: Some(2),
             read_ahead_blocks: Some(0),
             prefetch_batches: 1,
             async_writer: true,
