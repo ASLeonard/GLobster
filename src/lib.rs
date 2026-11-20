@@ -39,10 +39,10 @@ use crate::pvcf::{
 };
 use crate::schema::PackedWindowBuffer;
 use crate::store::RegionStore;
-use crate::unifier::{UnifiedSite, unify_window_sites_with_options};
+use crate::unifier::unify_window_sites_with_carriers;
 use crate::writer::{
     CohortVcfWriter, EncodedWindowChunk, OutputIndexFormat, SITE_PAR_CHUNK_SIZE,
-    encode_indexed_window_records_for_format, encode_site_slice_for_format,
+    encode_indexed_window_records_for_format, encode_site_slice_indexed_for_format,
     genotype_and_encode_window_for_format,
 };
 
@@ -1454,7 +1454,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                                 return Ok(Vec::new());
                             }
                             let t_unify = Instant::now();
-                            let unified_sites: Vec<UnifiedSite> = unify_window_sites_with_options(
+                            let unified = unify_window_sites_with_carriers(
                                 &sample_windows,
                                 slot.win_start,
                                 slot.win_end,
@@ -1465,17 +1465,38 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                             let u_us = t_unify.elapsed().as_micros() as u64;
                             unify_max_us.fetch_max(u_us, Ordering::Relaxed);
                             unify_sum_us.fetch_add(u_us, Ordering::Relaxed);
-                            if unified_sites.is_empty() {
+                            let total_sites = unified.sites.len();
+                            if total_sites == 0 {
                                 return Ok(Vec::new());
                             }
-                            unified_sites
-                                .par_chunks(SITE_PAR_CHUNK_SIZE)
-                                .map(|sites_slice| {
-                                    encode_site_slice_for_format(
+                            let num_chunks = total_sites.div_ceil(SITE_PAR_CHUNK_SIZE);
+                            if num_chunks == 1 {
+                                return Ok(vec![encode_site_slice_indexed_for_format(
+                                    slot.contig_id,
+                                    &slot.contig_name,
+                                    &sample_windows,
+                                    &unified,
+                                    0,
+                                    total_sites,
+                                    slot.win_end,
+                                    Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                    &config.filter_config,
+                                    &aggregator,
+                                    output_format,
+                                )?]);
+                            }
+                            (0..num_chunks)
+                                .into_par_iter()
+                                .map(|chunk_idx| {
+                                    let start = chunk_idx * SITE_PAR_CHUNK_SIZE;
+                                    let end = (start + SITE_PAR_CHUNK_SIZE).min(total_sites);
+                                    encode_site_slice_indexed_for_format(
                                         slot.contig_id,
                                         &slot.contig_name,
                                         &sample_windows,
-                                        sites_slice,
+                                        &unified,
+                                        start,
+                                        end,
                                         slot.win_end,
                                         Some(&ploidy_contexts[slot.batch_contig_idx]),
                                         &config.filter_config,

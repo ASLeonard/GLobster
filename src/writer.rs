@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -18,12 +19,12 @@ use rayon::prelude::*;
 
 use crate::genotyper::{
     FilterConfig, FormatAggregator, MergedSiteRecord, SOA_FT_MISSING, SampleColumns, SiteFilter,
-    for_each_genotyped_site_slice_with_context,
+    for_each_genotyped_site_slice_indexed,
 };
 use crate::index::{ContigInfo, TargetInterval};
 use crate::ploidy::ContigPloidyContext;
 use crate::schema::{FilterStatus, GenotypeAllele, PackedWindowBuffer};
-use crate::unifier::{UnifiedSite, unify_window_sites_with_options};
+use crate::unifier::{UnifiedWindow, unify_window_sites_with_carriers};
 
 /// Output file format for the merged population dataset, auto-detected from the file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -795,9 +796,8 @@ fn write_bcf_u32_array(out: &mut Vec<u8>, values: &[u32]) {
 }
 
 #[inline]
-fn write_bcf_soa_i16_scalars(out: &mut Vec<u8>, key: u8, values: &[i16]) {
+fn write_bcf_soa_i16_scalars(out: &mut Vec<u8>, key: u8, values: &[i16], max_val: i16) {
     out.extend_from_slice(&[0x11, key]);
-    let max_val = values.iter().copied().fold(0i16, i16::max);
     if max_val <= 127 {
         out.push(0x11);
         out.reserve(values.len());
@@ -817,9 +817,8 @@ fn write_bcf_soa_i16_scalars(out: &mut Vec<u8>, key: u8, values: &[i16]) {
 }
 
 #[inline]
-fn write_bcf_soa_i32_scalars(out: &mut Vec<u8>, key: u8, values: &[i32]) {
+fn write_bcf_soa_i32_scalars(out: &mut Vec<u8>, key: u8, values: &[i32], max_val: i32) {
     out.extend_from_slice(&[0x11, key]);
-    let max_val = values.iter().copied().fold(0i32, i32::max);
     if max_val <= 127 {
         out.push(0x11);
         out.reserve(values.len());
@@ -850,11 +849,8 @@ fn write_bcf_soa_u16_vectors(
     stride: usize,
     max_len: usize,
     num_samples: usize,
+    max_val: u16,
 ) {
-    let max_val = data
-        .iter()
-        .copied()
-        .fold(0i16, |acc, v| acc.max(v as i16)) as u16;
     if max_val <= 127 {
         write_bcf_type_descriptor(out, 1, max_len);
         out.reserve(num_samples * max_len);
@@ -890,6 +886,15 @@ fn write_bcf_soa_u16_vectors(
         }
     }
 }
+
+const FT_PADDED_LUT: [[u8; 8]; 6] = [
+    *b"PASS\0\0\0\0",
+    *b"RefCall\0",
+    *b"LowQual\0",
+    *b"NoCall\0\0",
+    *b"LowQual\0",
+    *b".\0\0\0\0\0\0\0",
+];
 
 /// Appends a single `MergedSiteRecord` in binary BCF v2.2 format to `out`.
 pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &mut Vec<u8>) {
@@ -1030,6 +1035,20 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
                 Some(idx) => (((idx as u8).saturating_add(1)) << 1) | 0x01,
                 None => 0,
             }));
+        } else if cols.max_ploidy == 2 && !cols.any_haploid && !cols.any_phased {
+            out.extend_from_slice(&[0x11, BCF_STR_GT, 0x21]);
+            out.reserve(cols.len() * 2);
+            for (&g0, &g1) in cols.gt0.iter().zip(cols.gt1.iter()) {
+                let a0 = match g0.index() {
+                    Some(idx) => ((idx as u8).saturating_add(1)) << 1,
+                    None => 0,
+                };
+                let a1 = match g1.index() {
+                    Some(idx) => ((idx as u8).saturating_add(1)) << 1,
+                    None => 0,
+                };
+                out.extend_from_slice(&[a0, a1]);
+            }
         } else {
             out.extend_from_slice(&[0x11, BCF_STR_GT, 0x21]);
             out.reserve(cols.len() * 2);
@@ -1060,17 +1079,24 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
         }
 
         // GQ (Number=1, Integer)
-        write_bcf_soa_i16_scalars(out, BCF_STR_GQ, &cols.gq);
+        write_bcf_soa_i16_scalars(out, BCF_STR_GQ, &cols.gq, cols.max_gq);
 
         // DP (Number=1, Integer)
-        write_bcf_soa_i32_scalars(out, BCF_STR_DP, &cols.dp);
+        write_bcf_soa_i32_scalars(out, BCF_STR_DP, &cols.dp, cols.max_dp);
 
         // MIN_DP (Number=1, Integer)
-        write_bcf_soa_i32_scalars(out, BCF_STR_MIN_DP, &cols.min_dp);
+        write_bcf_soa_i32_scalars(out, BCF_STR_MIN_DP, &cols.min_dp, cols.max_min_dp);
 
         // AD (Number=R, Integer)
         out.extend_from_slice(&[0x11, BCF_STR_AD]);
-        write_bcf_soa_u16_vectors(out, &cols.ad_data, cols.ad_stride, cols.max_ad_len, cols.len());
+        write_bcf_soa_u16_vectors(
+            out,
+            &cols.ad_data,
+            cols.ad_stride,
+            cols.max_ad_len,
+            cols.len(),
+            cols.max_ad as u16,
+        );
 
         // VAF (Number=A, Float)
         out.extend_from_slice(&[0x11, BCF_STR_VAF]);
@@ -1079,51 +1105,92 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
         let float_missing = BCF_FLOAT_MISSING_BITS.to_le_bytes();
         let float_eov = BCF_FLOAT_EOV_BITS.to_le_bytes();
         let vaf_stride = cols.vaf_stride;
-        for i in 0..cols.len() {
-            let len = cols.vaf_len[i] as usize;
-            if len == 0 {
-                out.extend_from_slice(&float_missing);
-                for _ in 1..max_vaf_len {
-                    out.extend_from_slice(&float_eov);
+        out.reserve(cols.len() * max_vaf_len * 4);
+        if !cols.any_vaf {
+            if max_vaf_len == 1 {
+                for _ in 0..cols.len() {
+                    out.extend_from_slice(&float_missing);
                 }
             } else {
-                let base = i * vaf_stride;
-                for &v in &cols.vaf_data[base..base + len] {
+                for _ in 0..cols.len() {
+                    out.extend_from_slice(&float_missing);
+                    for _ in 1..max_vaf_len {
+                        out.extend_from_slice(&float_eov);
+                    }
+                }
+            }
+        } else if max_vaf_len == 1 {
+            for i in 0..cols.len() {
+                if cols.vaf_len[i] == 0 {
+                    out.extend_from_slice(&float_missing);
+                } else {
+                    let v = cols.vaf_data[i * vaf_stride];
                     let rounded = (v * 10000.0).round() / 10000.0;
                     out.extend_from_slice(&rounded.to_le_bytes());
                 }
-                for _ in len..max_vaf_len {
-                    out.extend_from_slice(&float_eov);
+            }
+        } else {
+            for i in 0..cols.len() {
+                let len = cols.vaf_len[i] as usize;
+                if len == 0 {
+                    out.extend_from_slice(&float_missing);
+                    for _ in 1..max_vaf_len {
+                        out.extend_from_slice(&float_eov);
+                    }
+                } else {
+                    let base = i * vaf_stride;
+                    for &v in &cols.vaf_data[base..base + len] {
+                        let rounded = (v * 10000.0).round() / 10000.0;
+                        out.extend_from_slice(&rounded.to_le_bytes());
+                    }
+                    for _ in len..max_vaf_len {
+                        out.extend_from_slice(&float_eov);
+                    }
                 }
             }
         }
 
         // PL (Number=G, Integer)
         out.extend_from_slice(&[0x11, BCF_STR_PL]);
-        write_bcf_soa_u16_vectors(out, &cols.pl_data, cols.pl_stride, cols.max_pl_len, cols.len());
+        write_bcf_soa_u16_vectors(
+            out,
+            &cols.pl_data,
+            cols.pl_stride,
+            cols.max_pl_len,
+            cols.len(),
+            cols.max_pl as u16,
+        );
 
         // FT (Number=1, Type=String / raw_ty = 7)
         out.extend_from_slice(&[0x11, BCF_STR_FT]);
         let max_ft_len = cols.max_ft_len;
         write_bcf_type_descriptor(out, 7, max_ft_len);
-        for &ft_byte in &cols.ft {
-            if ft_byte == SOA_FT_MISSING {
-                out.push(b'.');
-                for _ in 1..max_ft_len {
-                    out.push(0x00);
-                }
-            } else {
-                let bytes = FilterStatus::from_u8(ft_byte).as_bytes();
-                out.extend_from_slice(bytes);
-                for _ in bytes.len()..max_ft_len {
-                    out.push(0x00);
+        out.reserve(cols.len() * max_ft_len);
+        if max_ft_len <= 8 {
+            for &ft_byte in &cols.ft {
+                let lut_idx = if ft_byte <= 4 { ft_byte as usize } else { 5 };
+                out.extend_from_slice(&FT_PADDED_LUT[lut_idx][..max_ft_len]);
+            }
+        } else {
+            for &ft_byte in &cols.ft {
+                if ft_byte == SOA_FT_MISSING {
+                    out.push(b'.');
+                    for _ in 1..max_ft_len {
+                        out.push(0x00);
+                    }
+                } else {
+                    let bytes = FilterStatus::from_u8(ft_byte).as_bytes();
+                    out.extend_from_slice(bytes);
+                    for _ in bytes.len()..max_ft_len {
+                        out.push(0x00);
+                    }
                 }
             }
         }
 
         // PS (Number=1, Integer; emitted when at least one sample at this site has a phase set)
         if has_ps {
-            write_bcf_soa_i32_scalars(out, BCF_STR_PS, &cols.ps);
+            write_bcf_soa_i32_scalars(out, BCF_STR_PS, &cols.ps, cols.max_ps);
         }
     }
 
@@ -1255,25 +1322,35 @@ pub fn encode_indexed_window_records(
 
 pub(crate) const SITE_PAR_CHUNK_SIZE: usize = 256;
 
+thread_local! {
+    static ENCODE_SCRATCH_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(8192));
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_site_slice_for_format<A: FormatAggregator>(
+pub(crate) fn encode_site_slice_indexed_for_format<A: FormatAggregator>(
     contig_id: u16,
     contig_name: &str,
     sample_windows: &[PackedWindowBuffer],
-    sites_slice: &[UnifiedSite],
+    unified_window: &UnifiedWindow,
+    slice_start: usize,
+    slice_end: usize,
     window_end: u32,
     contig_ploidy: Option<&ContigPloidyContext>,
     filter_config: &FilterConfig,
     aggregator: &A,
     output_format: OutputFormat,
 ) -> Result<(usize, EncodedWindowChunk)> {
+    let slice_len = slice_end.saturating_sub(slice_start);
+
     match output_format {
         OutputFormat::VcfText => {
             let approx_line_len = 64 + sample_windows.len() * 28;
-            let mut bytes = Vec::with_capacity(sites_slice.len().max(1) * approx_line_len);
-            let site_count = for_each_genotyped_site_slice_with_context(
+            let mut bytes = Vec::with_capacity(slice_len.max(1) * approx_line_len);
+            let site_count = for_each_genotyped_site_slice_indexed(
                 sample_windows,
-                sites_slice,
+                unified_window,
+                slice_start,
+                slice_end,
                 window_end,
                 contig_ploidy,
                 filter_config,
@@ -1294,78 +1371,48 @@ pub(crate) fn encode_site_slice_for_format<A: FormatAggregator>(
                 },
             ))
         }
-        OutputFormat::VcfBgzf => {
-            let approx_line_len = 64 + sample_windows.len() * 28;
+        OutputFormat::VcfBgzf | OutputFormat::Bcf => {
+            let is_bcf = output_format == OutputFormat::Bcf;
+            let approx_rec_len = 64 + sample_windows.len() * if is_bcf { 20 } else { 28 };
             let mut writer = bgzf::io::Writer::new(Vec::with_capacity(
-                sites_slice.len().max(1) * approx_line_len / 6 + 1024,
+                slice_len.max(1) * approx_rec_len / 6 + 1024,
             ));
-            let mut line_buf = Vec::with_capacity(approx_line_len);
-            let mut index_entries = Vec::with_capacity(sites_slice.len());
-            let site_count = for_each_genotyped_site_slice_with_context(
-                sample_windows,
-                sites_slice,
-                window_end,
-                contig_ploidy,
-                filter_config,
-                aggregator,
-                |rec| {
-                    let local_start_vpos = writer.virtual_position();
-                    line_buf.clear();
-                    format_site_record(contig_name, rec, &mut line_buf);
-                    writer.write_all(&line_buf)?;
-                    let local_end_vpos = writer.virtual_position();
-                    index_entries.push(WindowIndexEntry {
-                        start_pos: rec.site.pos,
-                        end_pos: rec.site.end_pos(),
-                        local_start_vpos,
-                        local_end_vpos,
-                    });
-                    Ok(())
-                },
-            )?;
-            if site_count == 0 {
-                return Ok((0, EncodedWindowChunk::default()));
-            }
-            writer.flush()?;
-            let mut bytes = writer.into_inner();
-            shrink_excess_bgzf_capacity(&mut bytes);
-            Ok((
-                site_count,
-                EncodedWindowChunk {
-                    bytes,
-                    index_entries,
-                },
-            ))
-        }
-        OutputFormat::Bcf => {
-            let approx_rec_len = 64 + sample_windows.len() * 20;
-            let mut writer = bgzf::io::Writer::new(Vec::with_capacity(
-                sites_slice.len().max(1) * approx_rec_len / 6 + 1024,
-            ));
-            let mut rec_buf = Vec::with_capacity(approx_rec_len);
-            let mut index_entries = Vec::with_capacity(sites_slice.len());
-            let site_count = for_each_genotyped_site_slice_with_context(
-                sample_windows,
-                sites_slice,
-                window_end,
-                contig_ploidy,
-                filter_config,
-                aggregator,
-                |rec| {
-                    let local_start_vpos = writer.virtual_position();
-                    rec_buf.clear();
-                    format_bcf_site_record(contig_id, rec, &mut rec_buf);
-                    writer.write_all(&rec_buf)?;
-                    let local_end_vpos = writer.virtual_position();
-                    index_entries.push(WindowIndexEntry {
-                        start_pos: rec.site.pos,
-                        end_pos: rec.site.end_pos(),
-                        local_start_vpos,
-                        local_end_vpos,
-                    });
-                    Ok(())
-                },
-            )?;
+            let mut index_entries = Vec::with_capacity(slice_len);
+            let site_count = ENCODE_SCRATCH_BUF.with(|cell| {
+                let mut rec_buf = cell.borrow_mut();
+                rec_buf.clear();
+                if rec_buf.capacity() < approx_rec_len {
+                    rec_buf.reserve(approx_rec_len);
+                }
+                for_each_genotyped_site_slice_indexed(
+                    sample_windows,
+                    unified_window,
+                    slice_start,
+                    slice_end,
+                    window_end,
+                    contig_ploidy,
+                    filter_config,
+                    aggregator,
+                    |rec| {
+                        let local_start_vpos = writer.virtual_position();
+                        rec_buf.clear();
+                        if is_bcf {
+                            format_bcf_site_record(contig_id, rec, &mut rec_buf);
+                        } else {
+                            format_site_record(contig_name, rec, &mut rec_buf);
+                        }
+                        writer.write_all(&rec_buf)?;
+                        let local_end_vpos = writer.virtual_position();
+                        index_entries.push(WindowIndexEntry {
+                            start_pos: rec.site.pos,
+                            end_pos: rec.site.end_pos(),
+                            local_start_vpos,
+                            local_end_vpos,
+                        });
+                        Ok(())
+                    },
+                )
+            })?;
             if site_count == 0 {
                 return Ok((0, EncodedWindowChunk::default()));
             }
@@ -1400,7 +1447,7 @@ pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
     aggregator: &A,
     output_format: OutputFormat,
 ) -> Result<(usize, EncodedWindowChunk)> {
-    let unified_sites = unify_window_sites_with_options(
+    let unified = unify_window_sites_with_carriers(
         sample_windows,
         window_start,
         window_end,
@@ -1408,16 +1455,19 @@ pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
         contig_ploidy,
         filter_config.spanning_deletions,
     );
-    if unified_sites.is_empty() {
+    let total = unified.sites.len();
+    if total == 0 {
         return Ok((0, EncodedWindowChunk::default()));
     }
 
-    if unified_sites.len() <= SITE_PAR_CHUNK_SIZE || rayon::current_num_threads() <= 1 {
-        return encode_site_slice_for_format(
+    if total <= SITE_PAR_CHUNK_SIZE || rayon::current_num_threads() <= 1 {
+        return encode_site_slice_indexed_for_format(
             contig_id,
             contig_name,
             sample_windows,
-            &unified_sites,
+            &unified,
+            0,
+            total,
             window_end,
             contig_ploidy,
             filter_config,
@@ -1426,14 +1476,19 @@ pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
         );
     }
 
-    let sub_chunks: Vec<(usize, EncodedWindowChunk)> = unified_sites
-        .par_chunks(SITE_PAR_CHUNK_SIZE)
-        .map(|sites_slice| {
-            encode_site_slice_for_format(
+    let num_chunks = total.div_ceil(SITE_PAR_CHUNK_SIZE);
+    let sub_chunks: Vec<(usize, EncodedWindowChunk)> = (0..num_chunks)
+        .into_par_iter()
+        .map(|chunk_idx| {
+            let start = chunk_idx * SITE_PAR_CHUNK_SIZE;
+            let end = (start + SITE_PAR_CHUNK_SIZE).min(total);
+            encode_site_slice_indexed_for_format(
                 contig_id,
                 contig_name,
                 sample_windows,
-                sites_slice,
+                &unified,
+                start,
+                end,
                 window_end,
                 contig_ploidy,
                 filter_config,
