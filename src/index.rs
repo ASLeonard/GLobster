@@ -1552,10 +1552,12 @@ impl RingPrefetcher {
         let slot_ready_bytes: Vec<AtomicUsize> =
             (0..samples.len()).map(|_| AtomicUsize::new(0)).collect();
         let max_ring_blocks = active_files.saturating_mul(max_blocks_per_slot).max(16);
+        let byte_budget_bufs = (256 * 1024 * 1024 / block_size).clamp(16, 256);
         let max_free_bufs = num_readers
             .saturating_mul(4)
             .max(active_files / 2)
-            .clamp(32, 256)
+            .min(byte_budget_bufs)
+            .max(16)
             .min(max_ring_blocks);
 
         let shared = Arc::new(RingPrefetcherShared {

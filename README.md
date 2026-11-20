@@ -154,6 +154,14 @@ globster \
 | `--macro-region-size <INT>` | Macro-Region span in base pairs | `30000000` |
 | `--window-size <INT>` | Micro-Window span in base pairs | `100000` |
 | `--memtable-mb <INT>` | Max SurrealKV in-memory memtable size (MiB) per Macro-Region | `256` |
+| `--io-mode <MODE>` | Input reading strategy (`auto`, `stream`, `indexed`) | `auto` |
+| `--read-buffer-kb <KIB>` | Per-sample read buffer size in KiB | Auto (up to `2048` in stream mode, `64` in indexed) |
+| `--io-concurrency <N>` | Max concurrent OS read threads/syscalls (`0` = unlimited) | Auto (up to `32` in ring stream mode) |
+| `--read-ahead-blocks <N>` | Per-sample async read-ahead ring buffer depth (`0` = disabled) | Auto (up to `4` blocks within `2 GiB`) |
+| `--prefetch-batches <N>` | Future batches prefetched asynchronously (`0` = inline) | `1` |
+| `--no-async-writer` | Disable background writer/indexer thread offloading | Async enabled |
+| `--compression-level`, `--compress-level <LEVEL>` | BGZF output compression level (`0`–`12`) | `4` |
+| `-v`, `--verbose` | Emit detailed per-batch I/O, timing, and memory diagnostics | Off |
 
 ---
 

@@ -68,17 +68,17 @@ pub enum IoMode {
 pub struct IoConfig {
     /// Input reading strategy (`Auto`, `Stream`, or `Indexed`).
     pub mode: IoMode,
-    /// Per-sample sequential read buffer size in KiB (`None` = auto: up to 1024 KiB in stream mode,
-    /// scaled within a 512 MiB cohort budget; 64 KiB in indexed mode).
+    /// Per-sample sequential read buffer size in KiB (`None` = auto: up to 2048 KiB in stream mode,
+    /// scaled within a 1024 MiB cohort budget; 64 KiB in indexed mode).
     pub read_buffer_kb: Option<usize>,
-    /// Maximum concurrent in-flight OS read syscalls (`None` = auto: up to `16` in stream
-    /// mode, unlimited in indexed mode; `Some(0)` = unlimited).
+    /// Maximum concurrent in-flight OS read syscalls (`None` = auto: up to `32` in ring stream
+    /// mode, up to `16` in non-ring stream mode, unlimited in indexed mode; `Some(0)` = unlimited).
     pub io_concurrency: Option<usize>,
     /// Number of Rayon worker threads reserved for Stage 1 I/O + BGZF decompression when
-    /// `prefetch_batches > 0` (`None` = auto: `3/4` of total threads).
+    /// split pools are active (`None` = share global pool with ring prefetch, or `3/4` of threads otherwise).
     pub io_threads: Option<usize>,
     /// Number of Rayon worker threads reserved for Stage 2 genotyping/encoding when
-    /// `prefetch_batches > 0` (`None` = auto: `3/4` of total threads).
+    /// split pools are active (`None` = share global pool with ring prefetch, or `3/4` of threads otherwise).
     pub compute_threads: Option<usize>,
     /// Per-sample asynchronous read-ahead ring buffer depth in blocks of `read_buffer_kb`
     /// (`None` = auto: up to `4` blocks within a 2048 MiB cohort budget in stream mode; `Some(0)` = disabled).
@@ -1199,7 +1199,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         kb.max(4) * 1024
     } else if use_stream {
         let per_sample_budget =
-            (512 * 1024 * 1024 / num_samples.max(1)).clamp(64 * 1024, 1024 * 1024);
+            (1024 * 1024 * 1024 / num_samples.max(1)).clamp(64 * 1024, 2 * 1024 * 1024);
         (per_sample_budget / (64 * 1024)).max(1) * (64 * 1024)
     } else {
         64 * 1024
@@ -1251,7 +1251,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         let r_threads = match config.io_config.io_concurrency {
             Some(0) => num_threads,
             Some(n) => n,
-            None => num_threads.min(16),
+            None => num_threads.min(32),
         }
         .min(num_samples)
         .max(1);

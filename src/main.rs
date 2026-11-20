@@ -132,19 +132,19 @@ struct Cli {
     #[arg(long = "io-mode", value_enum, default_value_t = CliIoMode::Auto)]
     io_mode: CliIoMode,
 
-    /// Per-sample sequential read buffer size in KiB (default: auto, up to 1024 KiB in stream mode or 64 KiB in indexed mode).
+    /// Per-sample sequential read buffer size in KiB (default: auto, up to 2048 KiB in stream mode or 64 KiB in indexed mode).
     #[arg(long = "read-buffer-kb", value_name = "KIB")]
     read_buffer_kb: Option<usize>,
 
-    /// Maximum concurrent in-flight OS read syscalls (0 = unlimited; default: up to 16 in stream mode, unlimited in indexed mode).
+    /// Maximum concurrent in-flight OS read syscalls (0 = unlimited; default: up to 32 in ring stream mode, 16 in non-ring stream mode, unlimited in indexed mode).
     #[arg(long = "io-concurrency", value_name = "N")]
     io_concurrency: Option<usize>,
 
-    /// Number of Rayon threads reserved for Stage 1 I/O + BGZF decompression when prefetching (default: auto, 3/4 of --threads).
+    /// Optional override for Stage 1 I/O + BGZF decompression Rayon threads (default shares the global Rayon pool when ring prefetching is enabled, else 3/4 of --threads).
     #[arg(long = "io-threads", value_name = "N")]
     io_threads: Option<usize>,
 
-    /// Number of Rayon threads reserved for Stage 2 genotyping/encoding when prefetching (default: auto, 3/4 of --threads).
+    /// Optional override for Stage 2 genotyping/encoding Rayon threads (default shares the global Rayon pool when ring prefetching is enabled, else 3/4 of --threads).
     #[arg(long = "compute-threads", value_name = "N")]
     compute_threads: Option<usize>,
 
