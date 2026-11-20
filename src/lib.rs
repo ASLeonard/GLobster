@@ -889,11 +889,6 @@ fn assemble_ingested_batch(
     }
 }
 
-struct StreamWorkerResult<'a> {
-    streams: Vec<(usize, SampleStreamState<'a>)>,
-    outputs: Vec<IngestTaskOutput>,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn ingest_batch_in_memory<'a>(
     batch_idx: usize,
@@ -929,92 +924,76 @@ fn ingest_batch_in_memory<'a>(
         let queue = Mutex::new(std::mem::take(streams));
         let aborted = AtomicBool::new(false);
 
-        let run_worker = || -> Result<StreamWorkerResult<'a>> {
-            let mut local_streams = Vec::new();
-            let mut local_outputs = Vec::new();
-            loop {
-                if aborted.load(Ordering::Relaxed) {
-                    break;
-                }
-                let next = queue.lock().unwrap().pop();
-                let Some((sample_idx, mut stream)) = next else {
-                    break;
-                };
-                let res = (|| -> Result<IngestTaskOutput> {
-                    let t_task = Instant::now();
-                    let mut sample_counters = IoCounters::default();
-                    let mut region_chunks = Vec::with_capacity(region_plans.len());
-                    let sample_name = &samples[sample_idx].sample_name;
-                    for rp in &region_plans {
-                        let (sparse, c) = stream.read_region(
-                            rp.contig_name,
-                            rp.target_rank,
-                            contig_ranks,
-                            rp.start,
-                            rp.end,
-                            rp.window_size,
-                        )?;
-                        sample_counters.add_assign(c);
-                        for (_, buf) in &sparse {
-                            ploidy_config.validate_sample_window(
+        let run_tasks = || -> Result<Vec<((usize, SampleStreamState<'a>), IngestTaskOutput)>> {
+            let results = (0..num_tasks)
+                .into_par_iter()
+                .with_max_len(1)
+                .map(|_| -> Result<Option<((usize, SampleStreamState<'a>), IngestTaskOutput)>> {
+                    if aborted.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    let next = queue.lock().unwrap().pop();
+                    let Some((sample_idx, mut stream)) = next else {
+                        return Ok(None);
+                    };
+                    let res = (|| -> Result<IngestTaskOutput> {
+                        let t_task = Instant::now();
+                        let mut sample_counters = IoCounters::default();
+                        let mut region_chunks = Vec::with_capacity(region_plans.len());
+                        let sample_name = &samples[sample_idx].sample_name;
+                        for rp in &region_plans {
+                            let (sparse, c) = stream.read_region(
                                 rp.contig_name,
-                                sample_name,
-                                buf,
+                                rp.target_rank,
+                                contig_ranks,
+                                rp.start,
+                                rp.end,
+                                rp.window_size,
                             )?;
+                            sample_counters.add_assign(c);
+                            for (_, buf) in &sparse {
+                                ploidy_config.validate_sample_window(
+                                    rp.contig_name,
+                                    sample_name,
+                                    buf,
+                                )?;
+                            }
+                            if !sparse.is_empty() {
+                                region_chunks.push((
+                                    rp.region_slot_base,
+                                    rp.region_start_win,
+                                    sparse,
+                                ));
+                            }
                         }
-                        if !sparse.is_empty() {
-                            region_chunks.push((rp.region_slot_base, rp.region_start_win, sparse));
+                        Ok(IngestTaskOutput {
+                            sample_idx,
+                            task_ns: t_task.elapsed().as_nanos() as u64,
+                            counters: sample_counters,
+                            region_chunks,
+                        })
+                    })();
+                    match res {
+                        Ok(out) => Ok(Some(((sample_idx, stream), out))),
+                        Err(e) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            Err(e)
                         }
                     }
-                    Ok(IngestTaskOutput {
-                        sample_idx,
-                        task_ns: t_task.elapsed().as_nanos() as u64,
-                        counters: sample_counters,
-                        region_chunks,
-                    })
-                })();
-                match res {
-                    Ok(out) => {
-                        local_streams.push((sample_idx, stream));
-                        local_outputs.push(out);
-                    }
-                    Err(e) => {
-                        aborted.store(true, Ordering::Relaxed);
-                        local_streams.push((sample_idx, stream));
-                        return Err(e);
-                    }
-                }
-            }
-            Ok(StreamWorkerResult {
-                streams: local_streams,
-                outputs: local_outputs,
-            })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(results.into_iter().flatten().collect())
+        };
+        let completed = match io_pool {
+            Some(pool) => pool.install(run_tasks)?,
+            None => run_tasks()?,
         };
 
-        let worker_threads = io_pool.map_or_else(rayon::current_num_threads, |p| p.current_num_threads());
-        let worker_count = worker_threads.min(num_tasks).max(1);
-        let worker_results: Mutex<Vec<Result<StreamWorkerResult<'a>>>> =
-            Mutex::new(Vec::with_capacity(worker_count));
-        let run_workers = || {
-            rayon::scope(|s| {
-                for _ in 0..worker_count {
-                    s.spawn(|_| {
-                        let res = run_worker();
-                        worker_results.lock().unwrap().push(res);
-                    });
-                }
-            });
-        };
-        match io_pool {
-            Some(pool) => pool.install(run_workers),
-            None => run_workers(),
-        }
-
-        let mut task_outputs = Vec::with_capacity(num_tasks);
-        for worker_res in worker_results.into_inner().unwrap() {
-            let mut chunk = worker_res?;
-            streams.append(&mut chunk.streams);
-            task_outputs.append(&mut chunk.outputs);
+        let mut task_outputs = Vec::with_capacity(completed.len());
+        streams.reserve(completed.len());
+        for (stream_entry, out) in completed {
+            streams.push(stream_entry);
+            task_outputs.push(out);
         }
 
         return Ok(Some(assemble_ingested_batch(
@@ -1358,19 +1337,22 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         let mut batch_writer = if config.io_config.async_writer {
             let writer_ref = &mut vcf_writer;
             let (tx, rx) = std::sync::mpsc::sync_channel::<WriteBatch>(1);
-            let handle = scope.spawn(move || -> Result<f64> {
-                let mut total_secs = 0.0f64;
-                while let Ok(batch) = rx.recv() {
-                    let t_write = Instant::now();
-                    for (slot_idx, chunk) in batch.chunks {
-                        writer_ref.write_encoded_window(&batch.contig_names[slot_idx], &chunk)?;
+            let handle = std::thread::Builder::new()
+                .name(String::from("globster-wr"))
+                .spawn_scoped(scope, move || -> Result<f64> {
+                    let mut total_secs = 0.0f64;
+                    while let Ok(batch) = rx.recv() {
+                        let t_write = Instant::now();
+                        for (slot_idx, chunk) in batch.chunks {
+                            writer_ref.write_encoded_window(&batch.contig_names[slot_idx], &chunk)?;
+                        }
+                        let elapsed = t_write.elapsed();
+                        last_writer_us_ref.store(elapsed.as_micros() as u64, Ordering::Relaxed);
+                        total_secs += elapsed.as_secs_f64();
                     }
-                    let elapsed = t_write.elapsed();
-                    last_writer_us_ref.store(elapsed.as_micros() as u64, Ordering::Relaxed);
-                    total_secs += elapsed.as_secs_f64();
-                }
-                Ok(total_secs)
-            });
+                    Ok(total_secs)
+                })
+                .context("failed spawning background writer thread")?;
             BatchWriter::Async {
                 tx,
                 handle,
@@ -1446,6 +1428,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 let unify_sum_us = AtomicU64::new(0);
                 let per_slot: Vec<Vec<(usize, EncodedWindowChunk)>> = table
                     .into_par_iter()
+                    .with_max_len(1)
                     .enumerate()
                     .map(
                         |(slot_idx, sample_windows)| -> Result<Vec<(usize, EncodedWindowChunk)>> {
@@ -1487,6 +1470,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                             }
                             (0..num_chunks)
                                 .into_par_iter()
+                                .with_max_len(1)
                                 .map(|chunk_idx| {
                                     let start = chunk_idx * SITE_PAR_CHUNK_SIZE;
                                     let end = (start + SITE_PAR_CHUNK_SIZE).min(total_sites);
@@ -1594,7 +1578,9 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             let limiter_ref = limiter.as_ref();
             let io_pool_ref = io_pool.as_ref();
 
-            let ingest_handle = scope.spawn(move || -> Result<()> {
+            let ingest_handle = std::thread::Builder::new()
+                .name(String::from("globster-ing"))
+                .spawn_scoped(scope, move || -> Result<()> {
                 let mut streams = if use_stream {
                     Some(
                         samples_ref
@@ -1637,7 +1623,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                     }
                 }
                 Ok(())
-            });
+                })
+                .context("failed spawning background ingest thread")?;
 
             let mut loop_res: Result<()> = Ok(());
             loop {

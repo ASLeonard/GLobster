@@ -240,6 +240,7 @@ fn main() -> Result<()> {
         if threads > 0 {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
+                .thread_name(|_| String::from("globster-wrk"))
                 .build_global()
                 .context("failed to initialize global Rayon thread pool")?;
         }
