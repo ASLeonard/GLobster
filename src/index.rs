@@ -18,7 +18,10 @@ use noodles::csi::{self, BinningIndex, binning_index::index::reference_sequence:
 use noodles::tabix;
 use rayon::prelude::*;
 
-use crate::parser::{ParsedGvcfRecord, RegionWindowPacker, find_byte, parse_gvcf_line_after_chrom};
+use crate::parser::{
+    ParsedGvcfRecord, RegionWindowPacker, find_byte, parse_gvcf_line_after_chrom,
+    try_parse_canonical_ref_block_after_chrom,
+};
 use crate::schema::{PackedWindowBuffer, RefBlock, VariantRecord};
 
 /// Per-task / per-batch I/O telemetry counters for `pread` and `seek` diagnostics.
@@ -1219,7 +1222,18 @@ fn process_gvcf_line_bytes(
         return Ok(*saw_target_contig);
     }
     *saw_target_contig = true;
-    match parse_gvcf_line_after_chrom(chrom, &line_slice[tab_idx + 1..])? {
+    let after_chrom = &line_slice[tab_idx + 1..];
+    if let Some(rb) = try_parse_canonical_ref_block_after_chrom(after_chrom) {
+        if rb.start > effective_end {
+            // Coordinate-sorted within contig: can stop reading this chunk
+            return Ok(true);
+        }
+        if filter_intervals.is_none_or(|ivs| overlaps_sorted_intervals(ivs, rb.start, rb.end)) {
+            packer.push_ref_block(rb);
+        }
+        return Ok(false);
+    }
+    match parse_gvcf_line_after_chrom(chrom, after_chrom)? {
         Some(ParsedGvcfRecord::RefBlock { block: rb, .. }) => {
             if rb.start > effective_end {
                 // Coordinate-sorted within contig: can stop reading this chunk
@@ -1537,7 +1551,12 @@ impl RingPrefetcher {
             .collect();
         let slot_ready_bytes: Vec<AtomicUsize> =
             (0..samples.len()).map(|_| AtomicUsize::new(0)).collect();
-        let max_free_bufs = num_readers.saturating_mul(2).max(16);
+        let max_ring_blocks = active_files.saturating_mul(max_blocks_per_slot).max(16);
+        let max_free_bufs = num_readers
+            .saturating_mul(4)
+            .max(active_files / 2)
+            .clamp(32, 256)
+            .min(max_ring_blocks);
 
         let shared = Arc::new(RingPrefetcherShared {
             state: Mutex::new(RingScheduler {
@@ -1868,6 +1887,113 @@ enum StreamReader<'a> {
     Eof,
 }
 
+#[inline(always)]
+fn strip_contig_tab_fast<'a>(line: &'a [u8], contig_with_tab: &[u8]) -> Option<&'a [u8]> {
+    let n = contig_with_tab.len();
+    if line.len() < n {
+        return None;
+    }
+    let matched = match n {
+        2 => line[0] == contig_with_tab[0] && line[1] == contig_with_tab[1],
+        3 => {
+            line[0] == contig_with_tab[0]
+                && line[1] == contig_with_tab[1]
+                && line[2] == contig_with_tab[2]
+        }
+        4 => line[0..4] == contig_with_tab[0..4],
+        5 => line[0..4] == contig_with_tab[0..4] && line[4] == contig_with_tab[4],
+        6 => line[0..4] == contig_with_tab[0..4] && line[4..6] == contig_with_tab[4..6],
+        _ => &line[..n] == contig_with_tab,
+    };
+    if matched { Some(&line[n..]) } else { None }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn process_non_canonical_same_contig_line(
+    contig_name: &str,
+    contig_bytes: &[u8],
+    after_chrom: &[u8],
+    sub_start: u32,
+    sub_end: u32,
+    packer: &mut RegionWindowPacker,
+    carryover_ref_blocks: &mut Vec<(String, RefBlock)>,
+    carryover_variants: &mut Vec<(String, VariantRecord)>,
+    pending: &mut Option<PendingRecord>,
+) -> Result<bool> {
+    if let Some(rec) = parse_gvcf_line_after_chrom(contig_bytes, after_chrom)? {
+        match rec {
+            ParsedGvcfRecord::RefBlock { block: rb, .. } => {
+                if rb.start > sub_end {
+                    *pending = Some(PendingRecord::RefBlock {
+                        chrom: contig_name.to_string(),
+                        block: rb,
+                    });
+                    return Ok(true);
+                }
+                if rb.end > sub_end {
+                    carryover_ref_blocks.push((contig_name.to_string(), rb));
+                }
+                if rb.end >= sub_start {
+                    packer.push_ref_block(rb);
+                }
+            }
+            ParsedGvcfRecord::Variant { record: var, .. } => {
+                if var.pos > sub_end {
+                    *pending = Some(PendingRecord::Variant {
+                        chrom: contig_name.to_string(),
+                        record: var,
+                    });
+                    return Ok(true);
+                }
+                let var_end = var.end_pos();
+                if var_end > sub_end {
+                    carryover_variants.push((contig_name.to_string(), var.clone()));
+                }
+                if var_end >= sub_start {
+                    packer.push_variant(var);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cold]
+#[inline(never)]
+fn process_other_contig_stream_line(
+    line_slice: &[u8],
+    target_rank: usize,
+    contig_ranks: &HashMap<&[u8], usize>,
+    pending: &mut Option<PendingRecord>,
+) -> Result<bool> {
+    if line_slice.is_empty() || line_slice[0] == b'#' {
+        return Ok(false);
+    }
+    let Some(tab_idx) = find_byte(line_slice, b'\t') else {
+        return Ok(false);
+    };
+    let chrom = &line_slice[..tab_idx];
+    if contig_ranks.get(chrom).is_some_and(|&r| r > target_rank)
+        && let Some(rec) = parse_gvcf_line_after_chrom(chrom, &line_slice[tab_idx + 1..])?
+    {
+        let chrom_str = String::from_utf8_lossy(chrom).into_owned();
+        *pending = Some(match rec {
+            ParsedGvcfRecord::RefBlock { block, .. } => PendingRecord::RefBlock {
+                chrom: chrom_str,
+                block,
+            },
+            ParsedGvcfRecord::Variant { record, .. } => PendingRecord::Variant {
+                chrom: chrom_str,
+                record,
+            },
+        });
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_stream_line(
     line_slice: &[u8],
@@ -1890,58 +2016,36 @@ fn process_stream_line(
     };
     let chrom = &line_slice[..tab_idx];
     if chrom == contig_bytes {
-        if let Some(rec) = parse_gvcf_line_after_chrom(chrom, &line_slice[tab_idx + 1..])? {
-            match rec {
-                ParsedGvcfRecord::RefBlock { block: rb, .. } => {
-                    if rb.start > sub_end {
-                        *pending = Some(PendingRecord::RefBlock {
-                            chrom: contig_name.to_string(),
-                            block: rb,
-                        });
-                        return Ok(true);
-                    }
-                    if rb.end > sub_end {
-                        carryover_ref_blocks.push((contig_name.to_string(), rb));
-                    }
-                    if rb.end >= sub_start {
-                        packer.push_ref_block(rb);
-                    }
-                }
-                ParsedGvcfRecord::Variant { record: var, .. } => {
-                    if var.pos > sub_end {
-                        *pending = Some(PendingRecord::Variant {
-                            chrom: contig_name.to_string(),
-                            record: var,
-                        });
-                        return Ok(true);
-                    }
-                    let var_end = var.end_pos();
-                    if var_end > sub_end {
-                        carryover_variants.push((contig_name.to_string(), var.clone()));
-                    }
-                    if var_end >= sub_start {
-                        packer.push_variant(var);
-                    }
-                }
+        let after_chrom = &line_slice[tab_idx + 1..];
+        if let Some(rb) = try_parse_canonical_ref_block_after_chrom(after_chrom) {
+            if rb.start > sub_end {
+                *pending = Some(PendingRecord::RefBlock {
+                    chrom: contig_name.to_string(),
+                    block: rb,
+                });
+                return Ok(true);
             }
+            if rb.end > sub_end {
+                carryover_ref_blocks.push((contig_name.to_string(), rb));
+            }
+            if rb.end >= sub_start {
+                packer.push_ref_block(rb);
+            }
+            return Ok(false);
         }
-    } else if contig_ranks.get(chrom).is_some_and(|&r| r > target_rank)
-        && let Some(rec) = parse_gvcf_line_after_chrom(chrom, &line_slice[tab_idx + 1..])?
-    {
-        let chrom_str = String::from_utf8_lossy(chrom).into_owned();
-        *pending = Some(match rec {
-            ParsedGvcfRecord::RefBlock { block, .. } => PendingRecord::RefBlock {
-                chrom: chrom_str,
-                block,
-            },
-            ParsedGvcfRecord::Variant { record, .. } => PendingRecord::Variant {
-                chrom: chrom_str,
-                record,
-            },
-        });
-        return Ok(true);
+        return process_non_canonical_same_contig_line(
+            contig_name,
+            contig_bytes,
+            after_chrom,
+            sub_start,
+            sub_end,
+            packer,
+            carryover_ref_blocks,
+            carryover_variants,
+            pending,
+        );
     }
-    Ok(false)
+    process_other_contig_stream_line(line_slice, target_rank, contig_ranks, pending)
 }
 
 /// Persistent sequential BGZF stream cursor per sample for whole-genome passes,
@@ -1957,6 +2061,8 @@ pub struct SampleStreamState<'a> {
     carryover_ref_blocks: Vec<(String, RefBlock)>,
     carryover_variants: Vec<(String, VariantRecord)>,
     line_buf: Vec<u8>,
+    ref_block_cap_hint: usize,
+    variant_cap_hint: usize,
 }
 
 impl<'a> SampleStreamState<'a> {
@@ -1986,6 +2092,8 @@ impl<'a> SampleStreamState<'a> {
             carryover_ref_blocks: Vec::new(),
             carryover_variants: Vec::new(),
             line_buf: Vec::with_capacity(512),
+            ref_block_cap_hint: 0,
+            variant_cap_hint: 0,
         }
     }
 
@@ -2018,7 +2126,13 @@ impl<'a> SampleStreamState<'a> {
         sub_end: u32,
         window_size: u32,
     ) -> Result<(Vec<(u32, PackedWindowBuffer)>, IoCounters)> {
-        let mut packer = RegionWindowPacker::new(sub_start, sub_end, window_size);
+        let mut packer = RegionWindowPacker::with_capacity_hints(
+            sub_start,
+            sub_end,
+            window_size,
+            self.ref_block_cap_hint,
+            self.variant_cap_hint,
+        );
 
         // Step A: Replay carryover records from prior regions that still overlap this window range.
         if !self.carryover_ref_blocks.is_empty() {
@@ -2134,6 +2248,19 @@ impl<'a> SampleStreamState<'a> {
 
         // Step D: Scan forward sequentially until past `sub_end`, onto a later contig, or EOF.
         let contig_bytes = contig_name.as_bytes();
+        let mut stack_contig_tab = [0u8; 64];
+        let mut heap_contig_tab = Vec::new();
+        let contig_with_tab: &[u8] = if contig_bytes.len() < stack_contig_tab.len() {
+            let n = contig_bytes.len();
+            stack_contig_tab[..n].copy_from_slice(contig_bytes);
+            stack_contig_tab[n] = b'\t';
+            &stack_contig_tab[..=n]
+        } else {
+            heap_contig_tab.reserve(contig_bytes.len() + 1);
+            heap_contig_tab.extend_from_slice(contig_bytes);
+            heap_contig_tab.push(b'\t');
+            &heap_contig_tab
+        };
         let mut hit_eof = false;
         loop {
             let avail = reader.fill_buf()?;
@@ -2159,57 +2286,100 @@ impl<'a> SampleStreamState<'a> {
                 break;
             }
 
-            if self.line_buf.is_empty()
-                && let Some(nl_idx) = find_byte(avail, b'\n')
-            {
-                let raw = &avail[..nl_idx];
-                let line_slice = raw.strip_suffix(b"\r").unwrap_or(raw);
-                let stop = process_stream_line(
-                    line_slice,
-                    contig_name,
-                    contig_bytes,
-                    target_rank,
-                    contig_ranks,
-                    sub_start,
-                    sub_end,
-                    &mut packer,
-                    &mut self.carryover_ref_blocks,
-                    &mut self.carryover_variants,
-                    &mut self.pending,
-                )?;
-                reader.consume(nl_idx + 1);
-                if stop {
-                    break;
+            let mut pos = 0usize;
+            if !self.line_buf.is_empty() {
+                if let Some(nl_idx) = memchr::memchr(b'\n', avail) {
+                    self.line_buf.extend_from_slice(&avail[..nl_idx]);
+                    pos = nl_idx + 1;
+                    let line_slice = self.line_buf.strip_suffix(b"\r").unwrap_or(&self.line_buf);
+                    let stop = process_stream_line(
+                        line_slice,
+                        contig_name,
+                        contig_bytes,
+                        target_rank,
+                        contig_ranks,
+                        sub_start,
+                        sub_end,
+                        &mut packer,
+                        &mut self.carryover_ref_blocks,
+                        &mut self.carryover_variants,
+                        &mut self.pending,
+                    )?;
+                    self.line_buf.clear();
+                    if stop {
+                        reader.consume(pos);
+                        break;
+                    }
+                } else {
+                    self.line_buf.extend_from_slice(avail);
+                    let len = avail.len();
+                    reader.consume(len);
+                    continue;
                 }
-                continue;
             }
 
-            if let Some(nl_idx) = find_byte(avail, b'\n') {
-                self.line_buf.extend_from_slice(&avail[..nl_idx]);
-                reader.consume(nl_idx + 1);
-                let line_slice = self.line_buf.strip_suffix(b"\r").unwrap_or(&self.line_buf);
-                let stop = process_stream_line(
+            let mut stopped = false;
+            while let Some(rel_nl) = memchr::memchr(b'\n', &avail[pos..]) {
+                let nl_idx = pos + rel_nl;
+                let raw = &avail[pos..nl_idx];
+                pos = nl_idx + 1;
+                let line_slice = if !raw.is_empty() && raw[raw.len() - 1] == b'\r' {
+                    &raw[..raw.len() - 1]
+                } else {
+                    raw
+                };
+                if let Some(after_chrom) = strip_contig_tab_fast(line_slice, contig_with_tab) {
+                    if let Some(rb) = try_parse_canonical_ref_block_after_chrom(after_chrom) {
+                        if rb.start > sub_end {
+                            self.pending = Some(PendingRecord::RefBlock {
+                                chrom: contig_name.to_string(),
+                                block: rb,
+                            });
+                            stopped = true;
+                            break;
+                        }
+                        if rb.end > sub_end {
+                            self.carryover_ref_blocks.push((contig_name.to_string(), rb));
+                        }
+                        if rb.end >= sub_start {
+                            packer.push_ref_block(rb);
+                        }
+                        continue;
+                    }
+                    if process_non_canonical_same_contig_line(
+                        contig_name,
+                        contig_bytes,
+                        after_chrom,
+                        sub_start,
+                        sub_end,
+                        &mut packer,
+                        &mut self.carryover_ref_blocks,
+                        &mut self.carryover_variants,
+                        &mut self.pending,
+                    )? {
+                        stopped = true;
+                        break;
+                    }
+                } else if process_other_contig_stream_line(
                     line_slice,
-                    contig_name,
-                    contig_bytes,
                     target_rank,
                     contig_ranks,
-                    sub_start,
-                    sub_end,
-                    &mut packer,
-                    &mut self.carryover_ref_blocks,
-                    &mut self.carryover_variants,
                     &mut self.pending,
-                )?;
-                self.line_buf.clear();
-                if stop {
+                )? {
+                    stopped = true;
                     break;
                 }
-            } else {
-                self.line_buf.extend_from_slice(avail);
-                let len = avail.len();
-                reader.consume(len);
             }
+
+            if stopped {
+                reader.consume(pos);
+                break;
+            }
+            if pos < avail.len() {
+                self.line_buf.extend_from_slice(&avail[pos..]);
+            }
+            let avail_len = avail.len();
+            reader.consume(avail_len);
         }
 
         // Step E: Collect I/O counters and retire EOF streams or uncached file handles.
@@ -2223,7 +2393,31 @@ impl<'a> SampleStreamState<'a> {
             };
         }
 
-        Ok((packer.into_non_empty_windows(), counters))
+        let windows = packer.into_non_empty_windows();
+        if !windows.is_empty() {
+            let mut total_rb = 0usize;
+            let mut total_var = 0usize;
+            for (_, w) in &windows {
+                total_rb += w.ref_blocks.len();
+                total_var += w.variants.len();
+            }
+            let avg_rb = total_rb / windows.len();
+            let avg_var = total_var / windows.len();
+            let target_rb = (avg_rb + avg_rb / 8 + 16).min(16_384);
+            let target_var = (avg_var + avg_var / 8 + 8).min(4_096);
+            self.ref_block_cap_hint = if self.ref_block_cap_hint == 0 {
+                target_rb
+            } else {
+                (self.ref_block_cap_hint * 3 + target_rb) / 4
+            };
+            self.variant_cap_hint = if self.variant_cap_hint == 0 {
+                target_var
+            } else {
+                (self.variant_cap_hint * 3 + target_var) / 4
+            };
+        }
+
+        Ok((windows, counters))
     }
 }
 
