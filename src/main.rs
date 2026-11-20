@@ -3,12 +3,29 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use globster::genotyper::FilterConfig;
 use globster::index::TargetRegions;
 use globster::ploidy::PloidyConfig;
-use globster::writer::OutputIndexFormat;
-use globster::{MergeConfig, run_merge_pipeline};
+use globster::writer::{DEFAULT_BGZF_COMPRESSION_LEVEL, OutputIndexFormat};
+use globster::{IoConfig, IoMode, MergeConfig, run_merge_pipeline};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliIoMode {
+    Auto,
+    Stream,
+    Indexed,
+}
+
+impl From<CliIoMode> for IoMode {
+    fn from(mode: CliIoMode) -> Self {
+        match mode {
+            CliIoMode::Auto => IoMode::Auto,
+            CliIoMode::Stream => IoMode::Stream,
+            CliIoMode::Indexed => IoMode::Indexed,
+        }
+    }
+}
 
 /// GLobster: High-performance, low-memory DeepVariant gVCF to population VCF merger.
 #[derive(Debug, Parser)]
@@ -110,6 +127,48 @@ struct Cli {
     /// Print detailed per-batch progress (contig coordinates, active windows, phase timings, and running site totals) to stderr.
     #[arg(short = 'v', long = "verbose")]
     verbose: bool,
+
+    /// Input reading strategy: `auto` (stream whole-genome if monotonic, else indexed), `stream`, or `indexed`.
+    #[arg(long = "io-mode", value_enum, default_value_t = CliIoMode::Auto)]
+    io_mode: CliIoMode,
+
+    /// Per-sample sequential read buffer size in KiB (default: auto, up to 2048 KiB in stream mode or 64 KiB in indexed mode).
+    #[arg(long = "read-buffer-kb", value_name = "KIB")]
+    read_buffer_kb: Option<usize>,
+
+    /// Maximum concurrent in-flight OS read syscalls (0 = unlimited; default: up to 32 in ring stream mode, 16 in non-ring stream mode, unlimited in indexed mode).
+    #[arg(long = "io-concurrency", value_name = "N")]
+    io_concurrency: Option<usize>,
+
+    /// Optional override for Stage 1 I/O + BGZF decompression Rayon threads (default shares the global Rayon pool when ring prefetching is enabled, else 3/4 of --threads).
+    #[arg(long = "io-threads", value_name = "N")]
+    io_threads: Option<usize>,
+
+    /// Optional override for Stage 2 genotyping/encoding Rayon threads (default shares the global Rayon pool when ring prefetching is enabled, else 3/4 of --threads).
+    #[arg(long = "compute-threads", value_name = "N")]
+    compute_threads: Option<usize>,
+
+    /// Per-sample async read-ahead ring buffer depth in blocks (0 = disabled/synchronous; default: auto, up to 4 blocks within a 2 GiB cohort budget in stream mode).
+    #[arg(long = "read-ahead-blocks", value_name = "N")]
+    read_ahead_blocks: Option<usize>,
+
+    /// Number of future batches to prefetch on a background I/O thread (0 = inline, 1 = double-buffered).
+    #[arg(long = "prefetch-batches", default_value_t = 1, value_name = "N")]
+    prefetch_batches: usize,
+
+    /// Disable background writer thread offloading for Phase 3 output writing and indexing.
+    #[arg(long = "no-async-writer")]
+    no_async_writer: bool,
+
+    /// BGZF output compression level (0 = uncompressed, 1 = fastest, 4 = fast default, 6 = zlib default, up to 12).
+    #[arg(
+        long = "compression-level",
+        visible_alias = "compress-level",
+        default_value_t = DEFAULT_BGZF_COMPRESSION_LEVEL,
+        value_name = "LEVEL",
+        value_parser = clap::value_parser!(u8).range(0..=12)
+    )]
+    compression_level: u8,
 }
 
 fn collect_input_paths(cli: &Cli) -> Result<Vec<PathBuf>> {
@@ -191,6 +250,7 @@ fn main() -> Result<()> {
         if threads > 0 {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
+                .thread_name(|_| String::from("globster-wrk"))
                 .build_global()
                 .context("failed to initialize global Rayon thread pool")?;
         }
@@ -219,6 +279,17 @@ fn main() -> Result<()> {
         window_size: cli.window_size,
         max_memtable_mb: cli.memtable_mb,
         verbose: cli.verbose,
+        io_config: IoConfig {
+            mode: cli.io_mode.into(),
+            read_buffer_kb: cli.read_buffer_kb,
+            io_concurrency: cli.io_concurrency,
+            io_threads: cli.io_threads,
+            compute_threads: cli.compute_threads,
+            read_ahead_blocks: cli.read_ahead_blocks,
+            prefetch_batches: cli.prefetch_batches,
+            async_writer: !cli.no_async_writer,
+            compression_level: cli.compression_level,
+        },
     };
 
     let start = Instant::now();
@@ -229,8 +300,19 @@ fn main() -> Result<()> {
         Some(idx) => format!(" (index: {})", idx.display()),
         None => String::new(),
     };
+    let io_note = if stats.total_pread_calls > 0 {
+        format!(
+            " | io: {:.1} MiB, {} reads, {} seeks, pread_sum {:.2}s",
+            stats.total_pread_bytes as f64 / (1024.0 * 1024.0),
+            stats.total_pread_calls,
+            stats.total_seeks,
+            stats.total_pread_secs,
+        )
+    } else {
+        String::new()
+    };
     eprintln!(
-        "[globster] Merged {} samples across {} contigs ({} macro-regions, {} variant sites) into {}{} in {:.2}s (meta {:.2}s | ingest {:.2}s | genotype+bgzf {:.2}s | write+index {:.2}s)",
+        "[globster] Merged {} samples across {} contigs ({} macro-regions, {} variant sites) into {}{} in {:.2}s (meta {:.2}s | ingest {:.2}s | genotype+bgzf {:.2}s | write+index {:.2}s){}",
         stats.num_samples,
         stats.num_contigs,
         stats.num_macro_regions,
@@ -242,6 +324,7 @@ fn main() -> Result<()> {
         stats.ingest_parse_secs,
         stats.genotype_encode_secs,
         stats.write_index_secs,
+        io_note,
     );
 
     Ok(())
@@ -420,5 +503,72 @@ mod tests {
             "--verbose",
         ]);
         assert!(cli_long.verbose);
+    }
+
+    #[test]
+    fn test_cli_io_redesign_flags_parsing() {
+        let cli_default = Cli::parse_from(["globster", "/tmp/a.g.vcf.gz", "-o", "out.vcf.gz"]);
+        assert_eq!(cli_default.io_mode, CliIoMode::Auto);
+        assert_eq!(cli_default.read_buffer_kb, None);
+        assert_eq!(cli_default.io_concurrency, None);
+        assert_eq!(cli_default.io_threads, None);
+        assert_eq!(cli_default.compute_threads, None);
+        assert_eq!(cli_default.read_ahead_blocks, None);
+        assert_eq!(cli_default.prefetch_batches, 1);
+        assert!(!cli_default.no_async_writer);
+        assert_eq!(cli_default.compression_level, 4);
+
+        let cli_custom = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.bcf",
+            "--io-mode",
+            "indexed",
+            "--read-buffer-kb",
+            "2048",
+            "--io-concurrency",
+            "0",
+            "--io-threads",
+            "20",
+            "--compute-threads",
+            "24",
+            "--read-ahead-blocks",
+            "8",
+            "--prefetch-batches",
+            "2",
+            "--no-async-writer",
+            "--compression-level",
+            "1",
+        ]);
+        assert_eq!(cli_custom.io_mode, CliIoMode::Indexed);
+        assert_eq!(cli_custom.read_buffer_kb, Some(2048));
+        assert_eq!(cli_custom.io_concurrency, Some(0));
+        assert_eq!(cli_custom.io_threads, Some(20));
+        assert_eq!(cli_custom.compute_threads, Some(24));
+        assert_eq!(cli_custom.read_ahead_blocks, Some(8));
+        assert_eq!(cli_custom.prefetch_batches, 2);
+        assert!(cli_custom.no_async_writer);
+        assert_eq!(cli_custom.compression_level, 1);
+
+        let cli_alias = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.bcf",
+            "--compress-level",
+            "6",
+        ]);
+        assert_eq!(cli_alias.compression_level, 6);
+
+        assert!(Cli::try_parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.bcf",
+            "--compression-level",
+            "13",
+        ])
+        .is_err());
     }
 }
