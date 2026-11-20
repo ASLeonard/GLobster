@@ -41,9 +41,9 @@ use crate::schema::PackedWindowBuffer;
 use crate::store::RegionStore;
 use crate::unifier::unify_window_sites_with_carriers;
 use crate::writer::{
-    CohortVcfWriter, EncodedWindowChunk, OutputIndexFormat, SITE_PAR_CHUNK_SIZE,
-    encode_indexed_window_records_for_format, encode_site_slice_indexed_for_format,
-    genotype_and_encode_window_for_format,
+    CohortVcfWriter, DEFAULT_BGZF_COMPRESSION_LEVEL, EncodedWindowChunk, OutputIndexFormat,
+    SITE_PAR_CHUNK_SIZE, bgzf_compression_level, encode_indexed_window_records_for_format_with_level,
+    encode_site_slice_indexed_for_format, genotype_and_encode_window_for_format_with_level,
 };
 
 /// Maximum coordinate supported by the Tabix (`.tbi`) linear/binning index ($2^{29}$ bp).
@@ -87,6 +87,8 @@ pub struct IoConfig {
     pub prefetch_batches: usize,
     /// Whether to offload Phase 3 output writing and indexing onto a background writer thread.
     pub async_writer: bool,
+    /// BGZF output compression level (`0` = uncompressed, `1` = fastest, `4` = fast default, `6` = zlib default, up to `12`).
+    pub compression_level: u8,
 }
 
 impl Default for IoConfig {
@@ -100,6 +102,7 @@ impl Default for IoConfig {
             read_ahead_blocks: None,
             prefetch_batches: 1,
             async_writer: true,
+            compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
         }
     }
 }
@@ -1086,6 +1089,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     if let Some(pvcf_path) = &config.base_pvcf {
         return run_pvcf_update_pipeline(config, pvcf_path);
     }
+    let _ = bgzf_compression_level(config.io_config.compression_level)?;
     let pipeline_start = Instant::now();
     let t_meta = Instant::now();
     if config.verbose {
@@ -1140,11 +1144,12 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         config.index_format
     };
 
-    let mut vcf_writer = CohortVcfWriter::create_with_index(
+    let mut vcf_writer = CohortVcfWriter::create_with_options(
         &config.output_vcf,
         &cohort.contigs,
         &sample_names,
         effective_index_format,
+        config.io_config.compression_level,
     )?;
     let output_format = vcf_writer.output_format();
     let aggregator = DefaultDeepVariantAggregator;
@@ -1306,7 +1311,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             String::new()
         };
         eprintln!(
-            "[globster] Planned {} batch(es) across {} macro-region(s) (max {} windows/batch, window={} bp, memtable={} MiB) | io_mode={}, buf={} KiB, io_concurrency={}, ring={}, prefetch={}{}, async_writer={}",
+            "[globster] Planned {} batch(es) across {} macro-region(s) (max {} windows/batch, window={} bp, memtable={} MiB) | io_mode={}, buf={} KiB, io_concurrency={}, ring={}, prefetch={}{}, async_writer={}, zlevel={}",
             total_batches,
             macro_regions.len(),
             max_batch_windows,
@@ -1319,6 +1324,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             config.io_config.prefetch_batches,
             pool_desc,
             config.io_config.async_writer,
+            config.io_config.compression_level,
         );
     }
 
@@ -1466,6 +1472,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                                     &config.filter_config,
                                     &aggregator,
                                     output_format,
+                                    config.io_config.compression_level,
                                 )?]);
                             }
                             (0..num_chunks)
@@ -1486,6 +1493,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                                         &config.filter_config,
                                         &aggregator,
                                         output_format,
+                                        config.io_config.compression_level,
                                     )
                                 })
                                 .collect::<Result<Vec<_>>>()
@@ -1905,18 +1913,20 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                                 }
                                 let sample_buffers =
                                     store.load_window(slot.contig_id, slot.win_id, num_samples)?;
-                                let (site_count, chunk) = genotype_and_encode_window_for_format(
-                                    slot.contig_id,
-                                    &slot.contig_name,
-                                    &sample_buffers,
-                                    slot.win_start,
-                                    slot.win_end,
-                                    slot.win_targets.as_deref(),
-                                    Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                    &config.filter_config,
-                                    &aggregator,
-                                    output_format,
-                                )?;
+                                let (site_count, chunk) =
+                                    genotype_and_encode_window_for_format_with_level(
+                                        slot.contig_id,
+                                        &slot.contig_name,
+                                        &sample_buffers,
+                                        slot.win_start,
+                                        slot.win_end,
+                                        slot.win_targets.as_deref(),
+                                        Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                        &config.filter_config,
+                                        &aggregator,
+                                        output_format,
+                                        config.io_config.compression_level,
+                                    )?;
                                 Ok((slot_idx, site_count, chunk))
                             })
                             .collect::<Result<Vec<_>>>()?;
@@ -2103,6 +2113,7 @@ fn run_pvcf_update_pipeline(
         );
     }
 
+    let _ = bgzf_compression_level(config.io_config.compression_level)?;
     let pvcf_start = Instant::now();
     let t_meta = Instant::now();
     if config.verbose {
@@ -2174,11 +2185,12 @@ fn run_pvcf_update_pipeline(
         config.index_format
     };
 
-    let mut vcf_writer = CohortVcfWriter::create_with_index(
+    let mut vcf_writer = CohortVcfWriter::create_with_options(
         &config.output_vcf,
         &contigs,
         &all_sample_names,
         effective_index_format,
+        config.io_config.compression_level,
     )?;
     let output_format = vcf_writer.output_format();
     let aggregator = DefaultDeepVariantAggregator;
@@ -2432,11 +2444,12 @@ fn run_pvcf_update_pipeline(
                     return Ok((0, EncodedWindowChunk::default()));
                 }
                 let site_count = merged_records.len();
-                let encoded = encode_indexed_window_records_for_format(
+                let encoded = encode_indexed_window_records_for_format_with_level(
                     region.contig_id,
                     &region.contig_name,
                     &merged_records,
                     output_format,
+                    config.io_config.compression_level,
                 )?;
                 Ok((site_count, encoded))
             })
@@ -3625,6 +3638,7 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             read_ahead_blocks: Some(0),
             prefetch_batches: 0,
             async_writer: false,
+            compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
         };
         let stream_ring_cfg = IoConfig {
             mode: IoMode::Stream,
@@ -3635,6 +3649,7 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             read_ahead_blocks: Some(3),
             prefetch_batches: 1,
             async_writer: true,
+            compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
         };
         let stream_sync_cfg = IoConfig {
             mode: IoMode::Stream,
@@ -3645,6 +3660,7 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             read_ahead_blocks: Some(0),
             prefetch_batches: 1,
             async_writer: true,
+            compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
         };
 
         let run_with_io = |out_name: &str, io_config: IoConfig| -> Result<(PathBuf, MergeStats)> {

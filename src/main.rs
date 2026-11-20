@@ -7,7 +7,7 @@ use clap::{Parser, ValueEnum};
 use globster::genotyper::FilterConfig;
 use globster::index::TargetRegions;
 use globster::ploidy::PloidyConfig;
-use globster::writer::OutputIndexFormat;
+use globster::writer::{DEFAULT_BGZF_COMPRESSION_LEVEL, OutputIndexFormat};
 use globster::{IoConfig, IoMode, MergeConfig, run_merge_pipeline};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -159,6 +159,16 @@ struct Cli {
     /// Disable background writer thread offloading for Phase 3 output writing and indexing.
     #[arg(long = "no-async-writer")]
     no_async_writer: bool,
+
+    /// BGZF output compression level (0 = uncompressed, 1 = fastest, 4 = fast default, 6 = zlib default, up to 12).
+    #[arg(
+        long = "compression-level",
+        visible_alias = "compress-level",
+        default_value_t = DEFAULT_BGZF_COMPRESSION_LEVEL,
+        value_name = "LEVEL",
+        value_parser = clap::value_parser!(u8).range(0..=12)
+    )]
+    compression_level: u8,
 }
 
 fn collect_input_paths(cli: &Cli) -> Result<Vec<PathBuf>> {
@@ -278,6 +288,7 @@ fn main() -> Result<()> {
             read_ahead_blocks: cli.read_ahead_blocks,
             prefetch_batches: cli.prefetch_batches,
             async_writer: !cli.no_async_writer,
+            compression_level: cli.compression_level,
         },
     };
 
@@ -505,6 +516,7 @@ mod tests {
         assert_eq!(cli_default.read_ahead_blocks, None);
         assert_eq!(cli_default.prefetch_batches, 1);
         assert!(!cli_default.no_async_writer);
+        assert_eq!(cli_default.compression_level, 4);
 
         let cli_custom = Cli::parse_from([
             "globster",
@@ -526,6 +538,8 @@ mod tests {
             "--prefetch-batches",
             "2",
             "--no-async-writer",
+            "--compression-level",
+            "1",
         ]);
         assert_eq!(cli_custom.io_mode, CliIoMode::Indexed);
         assert_eq!(cli_custom.read_buffer_kb, Some(2048));
@@ -535,5 +549,26 @@ mod tests {
         assert_eq!(cli_custom.read_ahead_blocks, Some(8));
         assert_eq!(cli_custom.prefetch_batches, 2);
         assert!(cli_custom.no_async_writer);
+        assert_eq!(cli_custom.compression_level, 1);
+
+        let cli_alias = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.bcf",
+            "--compress-level",
+            "6",
+        ]);
+        assert_eq!(cli_alias.compression_level, 6);
+
+        assert!(Cli::try_parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.bcf",
+            "--compression-level",
+            "13",
+        ])
+        .is_err());
     }
 }
