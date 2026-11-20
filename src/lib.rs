@@ -991,13 +991,27 @@ fn ingest_batch_in_memory<'a>(
             })
         };
 
-        let worker_results = match io_pool {
-            Some(pool) => pool.broadcast(|_| run_worker()),
-            None => rayon::broadcast(|_| run_worker()),
+        let worker_threads = io_pool.map_or_else(rayon::current_num_threads, |p| p.current_num_threads());
+        let worker_count = worker_threads.min(num_tasks).max(1);
+        let worker_results: Mutex<Vec<Result<StreamWorkerResult<'a>>>> =
+            Mutex::new(Vec::with_capacity(worker_count));
+        let run_workers = || {
+            rayon::scope(|s| {
+                for _ in 0..worker_count {
+                    s.spawn(|_| {
+                        let res = run_worker();
+                        worker_results.lock().unwrap().push(res);
+                    });
+                }
+            });
         };
+        match io_pool {
+            Some(pool) => pool.install(run_workers),
+            None => run_workers(),
+        }
 
         let mut task_outputs = Vec::with_capacity(num_tasks);
-        for worker_res in worker_results {
+        for worker_res in worker_results.into_inner().unwrap() {
             let mut chunk = worker_res?;
             streams.append(&mut chunk.streams);
             task_outputs.append(&mut chunk.outputs);
@@ -1218,7 +1232,12 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let use_ring = read_ahead_blocks > 0;
 
     let use_prefetch = all_in_memory && config.io_config.prefetch_batches > 0;
-    let (io_threads, compute_threads, io_pool, compute_pool) = if use_prefetch && num_threads >= 2 {
+    let use_separate_pools = use_prefetch
+        && num_threads >= 2
+        && (config.io_config.io_threads.is_some()
+            || config.io_config.compute_threads.is_some()
+            || !use_ring);
+    let (io_threads, compute_threads, io_pool, compute_pool) = if use_separate_pools {
         let io_t = config
             .io_config
             .io_threads
@@ -1302,6 +1321,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         };
         let pool_desc = if io_pool.is_some() {
             format!(" (io_threads={io_threads}, compute_threads={compute_threads})")
+        } else if use_prefetch {
+            format!(" (shared_pool={num_threads})")
         } else {
             String::new()
         };
@@ -1413,84 +1434,72 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 );
             }
 
-            // Phase 2: Flat batch-wide parallel Micro-Window unification, genotyping, VCF/BCF2 & BGZF encoding
+            // Phase 2: Fused per-window parallel Micro-Window unification, genotyping, VCF/BCF2 & BGZF encoding
             struct Phase2Output {
-                encoded: Vec<(usize, usize, EncodedWindowChunk)>,
-                unify_ms: f64,
-                encode_ms: f64,
-                drop_ms: f64,
+                per_slot: Vec<Vec<(usize, EncodedWindowChunk)>>,
+                unify_max_ms: f64,
+                total_slices: usize,
             }
             let t_geno = Instant::now();
             let run_phase2 = || -> Result<Phase2Output> {
-                let t_unify = Instant::now();
-                let window_unified_sites: Vec<Vec<UnifiedSite>> = (0..num_slots)
+                let unify_max_us = AtomicU64::new(0);
+                let unify_sum_us = AtomicU64::new(0);
+                let per_slot: Vec<Vec<(usize, EncodedWindowChunk)>> = table
                     .into_par_iter()
-                    .map(|slot_idx| {
-                        let slot = &slots[slot_idx];
-                        if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
-                            return Vec::new();
-                        }
-                        unify_window_sites_with_options(
-                            &table[slot_idx],
-                            slot.win_start,
-                            slot.win_end,
-                            slot.win_targets.as_deref(),
-                            Some(&ploidy_contexts[slot.batch_contig_idx]),
-                            config.filter_config.spanning_deletions,
-                        )
-                    })
-                    .collect();
-                let unify_ms = t_unify.elapsed().as_secs_f64() * 1000.0;
-
-                let t_encode = Instant::now();
-                let slice_tasks: Vec<(usize, &[UnifiedSite])> = window_unified_sites
-                    .iter()
                     .enumerate()
-                    .flat_map(|(slot_idx, sites)| {
-                        sites
-                            .chunks(SITE_PAR_CHUNK_SIZE)
-                            .map(move |slice| (slot_idx, slice))
-                    })
-                    .collect();
-                let encoded = slice_tasks
-                    .into_par_iter()
                     .map(
-                        |(slot_idx, sites_slice)| -> Result<(usize, usize, EncodedWindowChunk)> {
+                        |(slot_idx, sample_windows)| -> Result<Vec<(usize, EncodedWindowChunk)>> {
                             let slot = &slots[slot_idx];
-                            let (site_count, chunk) = encode_site_slice_for_format(
-                                slot.contig_id,
-                                &slot.contig_name,
-                                &table[slot_idx],
-                                sites_slice,
+                            if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
+                                return Ok(Vec::new());
+                            }
+                            let t_unify = Instant::now();
+                            let unified_sites: Vec<UnifiedSite> = unify_window_sites_with_options(
+                                &sample_windows,
+                                slot.win_start,
                                 slot.win_end,
+                                slot.win_targets.as_deref(),
                                 Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                &config.filter_config,
-                                &aggregator,
-                                output_format,
-                            )?;
-                            Ok((slot_idx, site_count, chunk))
+                                config.filter_config.spanning_deletions,
+                            );
+                            let u_us = t_unify.elapsed().as_micros() as u64;
+                            unify_max_us.fetch_max(u_us, Ordering::Relaxed);
+                            unify_sum_us.fetch_add(u_us, Ordering::Relaxed);
+                            if unified_sites.is_empty() {
+                                return Ok(Vec::new());
+                            }
+                            unified_sites
+                                .par_chunks(SITE_PAR_CHUNK_SIZE)
+                                .map(|sites_slice| {
+                                    encode_site_slice_for_format(
+                                        slot.contig_id,
+                                        &slot.contig_name,
+                                        &sample_windows,
+                                        sites_slice,
+                                        slot.win_end,
+                                        Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                        &config.filter_config,
+                                        &aggregator,
+                                        output_format,
+                                    )
+                                })
+                                .collect::<Result<Vec<_>>>()
                         },
                     )
                     .collect::<Result<Vec<_>>>()?;
-                let encode_ms = t_encode.elapsed().as_secs_f64() * 1000.0;
 
-                let t_drop = Instant::now();
-                window_unified_sites.into_par_iter().for_each(drop);
-                table.into_par_iter().for_each(drop);
-                let drop_ms = t_drop.elapsed().as_secs_f64() * 1000.0;
-
+                let total_slices = per_slot.iter().map(Vec::len).sum();
+                let _ = unify_sum_us.load(Ordering::Relaxed);
                 Ok(Phase2Output {
-                    encoded,
-                    unify_ms,
-                    encode_ms,
-                    drop_ms,
+                    per_slot,
+                    unify_max_ms: unify_max_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                    total_slices,
                 })
             };
             let Phase2Output {
-                encoded,
-                unify_ms,
-                encode_ms,
-                drop_ms,
+                per_slot,
+                unify_max_ms,
+                total_slices,
             } = match compute_pool.as_ref() {
                 Some(pool) => pool.install(run_phase2)?,
                 None => run_phase2()?,
@@ -1501,12 +1510,14 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
 
             // Phase 3: Hand off encoded chunks to writer
             let mut batch_sites = 0usize;
-            let mut chunks = Vec::with_capacity(encoded.len());
-            for (slot_idx, site_count, chunk) in encoded {
-                batch_sites += site_count;
-                acc.total_variant_sites += site_count;
-                if !chunk.bytes.is_empty() {
-                    chunks.push((slot_idx, chunk));
+            let mut chunks = Vec::with_capacity(total_slices);
+            for (slot_idx, slot_chunks) in per_slot.into_iter().enumerate() {
+                for (site_count, chunk) in slot_chunks {
+                    batch_sites += site_count;
+                    acc.total_variant_sites += site_count;
+                    if !chunk.bytes.is_empty() {
+                        chunks.push((slot_idx, chunk));
+                    }
                 }
             }
             let contig_names: Vec<String> = slots.into_iter().map(|s| s.contig_name).collect();
@@ -1522,7 +1533,6 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             }
 
             acc.completed_windows += num_slots;
-            trim_allocator_memory();
 
             if config.verbose {
                 let pct_after = if total_planned_windows > 0 {
@@ -1531,16 +1541,15 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                     100.0
                 };
                 eprintln!(
-                    "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Completed {}: geno={:.2}s (unify={:.0}ms, encode={:.0}ms, drop={:.0}ms), write_wait={:.2}s (prev_writer={:.1}ms) | +{} sites (total: {} sites){}",
+                    "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Completed {}: geno={:.2}s (unify_max={:.0}ms, slices={}), write_wait={:.2}s (prev_writer={:.1}ms) | +{} sites (total: {} sites){}",
                     batch_idx + 1,
                     total_batches,
                     pct_after,
                     pipeline_start.elapsed().as_secs_f64(),
                     batch_desc,
                     batch_geno_secs,
-                    unify_ms,
-                    encode_ms,
-                    drop_ms,
+                    unify_max_ms,
+                    total_slices,
                     write_wait_secs,
                     last_writer_ms,
                     batch_sites,
