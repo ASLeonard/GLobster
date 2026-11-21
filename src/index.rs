@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -20,7 +21,8 @@ use rayon::prelude::*;
 
 use crate::parser::{
     ParsedGvcfRecord, RegionWindowPacker, find_byte, parse_gvcf_line_after_chrom,
-    try_parse_canonical_ref_block_after_chrom,
+    parse_gvcf_line_after_chrom_non_canonical, try_parse_canonical_ref_block_after_chrom,
+    try_parse_canonical_ref_block_after_chrom_no_cr,
 };
 use crate::schema::{PackedWindowBuffer, RefBlock, VariantRecord};
 
@@ -99,6 +101,41 @@ pub enum LoadedIndex {
     },
 }
 
+#[inline]
+fn drop_entire_file_page_cache(path: &Path) {
+    #[cfg(target_os = "linux")]
+    if let Ok(f) = File::open(path) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+    }
+}
+
+/// Advises `POSIX_FADV_RANDOM` on all cached open sample file handles to suppress kernel
+/// read-ahead when userspace ring prefetching is active.
+pub fn advise_samples_random(samples: &[SampleDataset]) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        for sample in samples {
+            if let Some(file) = &sample.file {
+                unsafe {
+                    let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = samples;
+    }
+}
+
 impl LoadedIndex {
     /// Automatically detects and loads `<vcf_path>.tbi` or `<vcf_path>.csi`.
     pub fn load_for_vcf(vcf_path: &Path) -> Result<Self> {
@@ -108,6 +145,7 @@ impl LoadedIndex {
         if tbi_path.exists() {
             let idx = tabix::fs::read(&tbi_path)
                 .with_context(|| format!("failed to open/read tabix index {}", tbi_path.display()))?;
+            drop_entire_file_page_cache(&tbi_path);
             return Ok(LoadedIndex::Tabix(idx));
         }
 
@@ -117,6 +155,7 @@ impl LoadedIndex {
         if csi_path.exists() {
             let idx = csi::fs::read(&csi_path)
                 .with_context(|| format!("failed to open/read CSI index {}", csi_path.display()))?;
+            drop_entire_file_page_cache(&csi_path);
             return Ok(LoadedIndex::Csi(idx));
         }
 
@@ -959,7 +998,7 @@ fn pread_once(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
 }
 
 #[cfg(target_os = "linux")]
-const INPUT_FADVISE_DROP_INTERVAL: u64 = 8 * 1024 * 1024;
+const INPUT_FADVISE_DROP_INTERVAL: u64 = 4 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 #[inline]
@@ -1075,6 +1114,55 @@ impl<'a> PreadFileReader<'a> {
     fn buffered_bytes(&self) -> usize {
         self.buf_len.saturating_sub(self.buf_pos)
     }
+
+    fn refill_buf(&mut self) -> io::Result<bool> {
+        if self.buf_pos < self.buf_len {
+            return Ok(true);
+        }
+        let _permit = self.limiter.map(|l| {
+            let t_w = Instant::now();
+            let p = l.acquire();
+            let w = t_w.elapsed().as_nanos() as u64;
+            self.counters.wait_ns += w;
+            self.counters.io_stall_ns += w;
+            p
+        });
+
+        if self.buf.len() != self.buf_cap {
+            self.buf.resize(self.buf_cap, 0);
+        }
+        let read_start = self.pos;
+        #[cfg(unix)]
+        let (n, dt) = {
+            let t_io = Instant::now();
+            let n = pread_once(self.source.as_file(), &mut self.buf, read_start)?;
+            (n, t_io.elapsed().as_nanos() as u64)
+        };
+        #[cfg(not(unix))]
+        let (n, dt) = {
+            let mut f = self.source.as_file();
+            let t_io = Instant::now();
+            f.seek(SeekFrom::Start(read_start))?;
+            let n = f.read(&mut self.buf)?;
+            (n, t_io.elapsed().as_nanos() as u64)
+        };
+        self.counters.pread_ns += dt;
+        self.counters.io_stall_ns += dt;
+        self.counters.pread_calls += 1;
+        self.counters.pread_bytes += n as u64;
+        #[cfg(unix)]
+        if self.drop_behind {
+            maybe_drop_sequential_input_cache(
+                self.source.as_file(),
+                &mut self.last_dropped_offset,
+                read_start,
+                n,
+            );
+        }
+        self.buf_pos = 0;
+        self.buf_len = n;
+        Ok(n > 0)
+    }
 }
 
 impl Read for PreadFileReader<'_> {
@@ -1091,43 +1179,19 @@ impl Read for PreadFileReader<'_> {
             return Ok(n);
         }
 
-        let _permit = self.limiter.map(|l| {
-            let t_w = Instant::now();
-            let p = l.acquire();
-            let w = t_w.elapsed().as_nanos() as u64;
-            self.counters.wait_ns += w;
-            self.counters.io_stall_ns += w;
-            p
-        });
-
         #[cfg(unix)]
-        {
-            if out.len() >= self.buf_cap {
-                let read_start = self.pos;
-                let t_io = Instant::now();
-                let n = pread_once(self.source.as_file(), out, read_start)?;
-                let dt = t_io.elapsed().as_nanos() as u64;
-                self.counters.pread_ns += dt;
-                self.counters.io_stall_ns += dt;
-                self.counters.pread_calls += 1;
-                self.counters.pread_bytes += n as u64;
-                if self.drop_behind {
-                    maybe_drop_sequential_input_cache(
-                        self.source.as_file(),
-                        &mut self.last_dropped_offset,
-                        read_start,
-                        n,
-                    );
-                }
-                self.pos += n as u64;
-                return Ok(n);
-            }
-            if self.buf.len() != self.buf_cap {
-                self.buf.resize(self.buf_cap, 0);
-            }
+        if out.len() >= self.buf_cap {
+            let _permit = self.limiter.map(|l| {
+                let t_w = Instant::now();
+                let p = l.acquire();
+                let w = t_w.elapsed().as_nanos() as u64;
+                self.counters.wait_ns += w;
+                self.counters.io_stall_ns += w;
+                p
+            });
             let read_start = self.pos;
             let t_io = Instant::now();
-            let n = pread_once(self.source.as_file(), &mut self.buf, read_start)?;
+            let n = pread_once(self.source.as_file(), out, read_start)?;
             let dt = t_io.elapsed().as_nanos() as u64;
             self.counters.pread_ns += dt;
             self.counters.io_stall_ns += dt;
@@ -1141,32 +1205,35 @@ impl Read for PreadFileReader<'_> {
                     n,
                 );
             }
-            self.buf_pos = 0;
-            self.buf_len = n;
-            if n == 0 {
-                return Ok(0);
-            }
-            let to_copy = n.min(out.len());
-            out[..to_copy].copy_from_slice(&self.buf[..to_copy]);
-            self.buf_pos = to_copy;
-            self.pos += to_copy as u64;
-            Ok(to_copy)
+            self.pos += n as u64;
+            return Ok(n);
         }
 
-        #[cfg(not(unix))]
-        {
-            let mut f = self.source.as_file();
-            let t_io = Instant::now();
-            f.seek(SeekFrom::Start(self.pos))?;
-            let n = f.read(out)?;
-            let dt = t_io.elapsed().as_nanos() as u64;
-            self.counters.pread_ns += dt;
-            self.counters.io_stall_ns += dt;
-            self.counters.pread_calls += 1;
-            self.counters.pread_bytes += n as u64;
-            self.pos += n as u64;
-            Ok(n)
+        if !self.refill_buf()? {
+            return Ok(0);
         }
+        let to_copy = self.buf_len.min(out.len());
+        out[..to_copy].copy_from_slice(&self.buf[..to_copy]);
+        self.buf_pos = to_copy;
+        self.pos += to_copy as u64;
+        Ok(to_copy)
+    }
+}
+
+impl BufferedByteSource for PreadFileReader<'_> {
+    #[inline]
+    fn fill_compressed_buf(&mut self) -> io::Result<&[u8]> {
+        if !self.refill_buf()? {
+            return Ok(&[]);
+        }
+        Ok(&self.buf[self.buf_pos..self.buf_len])
+    }
+
+    #[inline]
+    fn consume_compressed(&mut self, amt: usize) {
+        let actual = amt.min(self.buf_len.saturating_sub(self.buf_pos));
+        self.buf_pos += actual;
+        self.pos += actual as u64;
     }
 }
 
@@ -1233,7 +1300,7 @@ fn process_gvcf_line_bytes(
         }
         return Ok(false);
     }
-    match parse_gvcf_line_after_chrom(chrom, after_chrom)? {
+    match parse_gvcf_line_after_chrom_non_canonical(chrom, after_chrom)? {
         Some(ParsedGvcfRecord::RefBlock { block: rb, .. }) => {
             if rb.start > effective_end {
                 // Coordinate-sorted within contig: can stop reading this chunk
@@ -1332,7 +1399,7 @@ pub fn read_sample_sub_region_with_options(
     }
 
     let pread_reader = PreadFileReader::from_sample_with_options(sample, buf_cap, limiter)?;
-    let mut reader = bgzf::io::Reader::new(pread_reader);
+    let mut reader = FastBgzfReader::new(pread_reader);
     let mut packer = RegionWindowPacker::new(sub_start, sub_end, window_size);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
     let contig_bytes = contig_name.as_bytes();
@@ -1727,20 +1794,10 @@ impl RingSampleReader {
         self.cur_len.saturating_sub(self.cur_pos)
             + self.shared.slot_ready_bytes[self.slot_idx].load(Ordering::Relaxed)
     }
-}
 
-impl Read for RingSampleReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
+    fn refill_buf(&mut self) -> io::Result<bool> {
         if self.cur_pos < self.cur_len {
-            let avail = self.cur_len - self.cur_pos;
-            let n = avail.min(out.len());
-            out[..n].copy_from_slice(&self.cur_buf[self.cur_pos..self.cur_pos + n]);
-            self.cur_pos += n;
-            self.pos += n as u64;
-            return Ok(n);
+            return Ok(true);
         }
 
         let old_buf = std::mem::take(&mut self.cur_buf);
@@ -1792,7 +1849,7 @@ impl Read for RingSampleReader {
         }
 
         let Some(block) = next_block else {
-            return Ok(0);
+            return Ok(false);
         };
         self.counters.pread_calls += 1;
         self.counters.pread_bytes += block.len as u64;
@@ -1800,12 +1857,41 @@ impl Read for RingSampleReader {
         self.cur_buf = block.buf;
         self.cur_pos = 0;
         self.cur_len = block.len;
+        Ok(true)
+    }
+}
 
-        let to_copy = self.cur_len.min(out.len());
-        out[..to_copy].copy_from_slice(&self.cur_buf[..to_copy]);
-        self.cur_pos = to_copy;
+impl Read for RingSampleReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if !self.refill_buf()? {
+            return Ok(0);
+        }
+        let avail = self.cur_len - self.cur_pos;
+        let to_copy = avail.min(out.len());
+        out[..to_copy].copy_from_slice(&self.cur_buf[self.cur_pos..self.cur_pos + to_copy]);
+        self.cur_pos += to_copy;
         self.pos += to_copy as u64;
         Ok(to_copy)
+    }
+}
+
+impl BufferedByteSource for RingSampleReader {
+    #[inline]
+    fn fill_compressed_buf(&mut self) -> io::Result<&[u8]> {
+        if !self.refill_buf()? {
+            return Ok(&[]);
+        }
+        Ok(&self.cur_buf[self.cur_pos..self.cur_len])
+    }
+
+    #[inline]
+    fn consume_compressed(&mut self, amt: usize) {
+        let actual = amt.min(self.cur_len.saturating_sub(self.cur_pos));
+        self.cur_pos += actual;
+        self.pos += actual as u64;
     }
 }
 
@@ -1881,11 +1967,303 @@ impl Seek for StreamByteReader<'_> {
     }
 }
 
+impl BufferedByteSource for StreamByteReader<'_> {
+    #[inline]
+    fn fill_compressed_buf(&mut self) -> io::Result<&[u8]> {
+        match self {
+            Self::Sync(r) => r.fill_compressed_buf(),
+            Self::AsyncRing(r) => r.fill_compressed_buf(),
+        }
+    }
+
+    #[inline]
+    fn consume_compressed(&mut self, amt: usize) {
+        match self {
+            Self::Sync(r) => r.consume_compressed(amt),
+            Self::AsyncRing(r) => r.consume_compressed(amt),
+        }
+    }
+}
+
+trait BufferedByteSource: Read + Seek {
+    fn fill_compressed_buf(&mut self) -> io::Result<&[u8]>;
+    fn consume_compressed(&mut self, amt: usize);
+}
+
+thread_local! {
+    static BGZF_DECOMPRESSOR: RefCell<libdeflater::Decompressor> =
+        RefCell::new(libdeflater::Decompressor::new());
+}
+
+const FAST_BGZF_HEADER_SIZE: usize = 18;
+const FAST_BGZF_TRAILER_SIZE: usize = 8;
+const FAST_BGZF_MIN_FRAME_SIZE: usize = FAST_BGZF_HEADER_SIZE + FAST_BGZF_TRAILER_SIZE;
+const FAST_BGZF_MAX_ISIZE: usize = 65_536;
+
+#[inline]
+fn is_valid_bgzf_header(src: &[u8]) -> bool {
+    src.len() >= FAST_BGZF_HEADER_SIZE
+        && src[0..2] == [0x1f, 0x8b]
+        && src[2] == 0x08
+        && src[3] == 0x04
+        && src[10..12] == [0x06, 0x00]
+        && src[12..14] == *b"BC"
+        && src[14..16] == [0x02, 0x00]
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        match reader.read(&mut buf[read..]) {
+            Ok(0) => {
+                if read == 0 {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading BGZF header",
+                ));
+            }
+            Ok(n) => read += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+#[inline]
+fn decode_bgzf_frame_slice(frame: &[u8], dst_full: &mut [u8; FAST_BGZF_MAX_ISIZE]) -> io::Result<usize> {
+    if frame.len() < FAST_BGZF_MIN_FRAME_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BGZF frame size",
+        ));
+    }
+    let cdata = &frame[FAST_BGZF_HEADER_SIZE..frame.len() - FAST_BGZF_TRAILER_SIZE];
+    let trailer = &frame[frame.len() - FAST_BGZF_TRAILER_SIZE..];
+    let expected_crc = u32::from_le_bytes(trailer[0..4].try_into().unwrap());
+    let isize = u32::from_le_bytes(trailer[4..8].try_into().unwrap()) as usize;
+    if isize > FAST_BGZF_MAX_ISIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BGZF ISIZE",
+        ));
+    }
+    let dst = &mut dst_full[..isize];
+    let decoded = BGZF_DECOMPRESSOR
+        .with(|cell| {
+            cell.borrow_mut()
+                .deflate_decompress(cdata, dst)
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if decoded != isize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "decompressed BGZF block size mismatch",
+        ));
+    }
+    if libdeflater::crc32(dst) != expected_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "BGZF block data checksum mismatch",
+        ));
+    }
+    Ok(isize)
+}
+
+/// High-throughput BGZF reader using a zero-copy compressed buffer fast path when a full frame
+/// fits inside the source buffer and reusing a single thread-local `libdeflater::Decompressor`.
+struct FastBgzfReader<R> {
+    inner: R,
+    frame_buf: Vec<u8>,
+    uncompressed: Box<[u8; FAST_BGZF_MAX_ISIZE]>,
+    uncompressed_pos: usize,
+    uncompressed_len: usize,
+    block_cpos: u64,
+    next_cpos: u64,
+}
+
+impl<R: BufferedByteSource> FastBgzfReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            frame_buf: Vec::with_capacity(65_536),
+            uncompressed: Box::new([0u8; FAST_BGZF_MAX_ISIZE]),
+            uncompressed_pos: 0,
+            uncompressed_len: 0,
+            block_cpos: 0,
+            next_cpos: 0,
+        }
+    }
+
+    #[inline]
+    fn get_ref(&self) -> &R {
+        &self.inner
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
+    #[inline]
+    fn virtual_position(&self) -> bgzf::VirtualPosition {
+        if self.uncompressed_pos < self.uncompressed_len {
+            bgzf::VirtualPosition::try_from((self.block_cpos, self.uncompressed_pos as u16))
+                .expect("BGZF compressed virtual position overflow")
+        } else {
+            bgzf::VirtualPosition::try_from((self.next_cpos, 0))
+                .expect("BGZF next virtual position overflow")
+        }
+    }
+
+    fn read_next_nonempty_block(&mut self) -> io::Result<usize> {
+        loop {
+            let fast_outcome: Option<(usize, usize)> = {
+                let avail = self.inner.fill_compressed_buf()?;
+                if avail.is_empty() {
+                    self.block_cpos = self.next_cpos;
+                    self.uncompressed_pos = 0;
+                    self.uncompressed_len = 0;
+                    return Ok(0);
+                }
+                if avail.len() >= FAST_BGZF_HEADER_SIZE {
+                    if !is_valid_bgzf_header(&avail[..FAST_BGZF_HEADER_SIZE]) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid BGZF header",
+                        ));
+                    }
+                    let bsize = u16::from_le_bytes([avail[16], avail[17]]);
+                    let block_size = usize::from(bsize) + 1;
+                    if block_size < FAST_BGZF_MIN_FRAME_SIZE {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid BGZF frame size",
+                        ));
+                    }
+                    if avail.len() >= block_size {
+                        let isize = decode_bgzf_frame_slice(
+                            &avail[..block_size],
+                            &mut self.uncompressed,
+                        )?;
+                        Some((block_size, isize))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            let (block_size, isize) = if let Some((bs, isz)) = fast_outcome {
+                self.inner.consume_compressed(bs);
+                (bs, isz)
+            } else {
+                self.frame_buf.resize(FAST_BGZF_HEADER_SIZE, 0);
+                if !read_exact_or_eof(&mut self.inner, &mut self.frame_buf[..FAST_BGZF_HEADER_SIZE])?
+                {
+                    self.block_cpos = self.next_cpos;
+                    self.uncompressed_pos = 0;
+                    self.uncompressed_len = 0;
+                    return Ok(0);
+                }
+                if !is_valid_bgzf_header(&self.frame_buf[..FAST_BGZF_HEADER_SIZE]) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BGZF header",
+                    ));
+                }
+                let bsize = u16::from_le_bytes([self.frame_buf[16], self.frame_buf[17]]);
+                let bs = usize::from(bsize) + 1;
+                if bs < FAST_BGZF_MIN_FRAME_SIZE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BGZF frame size",
+                    ));
+                }
+                self.frame_buf.resize(bs, 0);
+                self.inner.read_exact(&mut self.frame_buf[FAST_BGZF_HEADER_SIZE..bs])?;
+                let isz = decode_bgzf_frame_slice(&self.frame_buf[..bs], &mut self.uncompressed)?;
+                (bs, isz)
+            };
+
+            self.block_cpos = self.next_cpos;
+            self.next_cpos += block_size as u64;
+            self.uncompressed_pos = 0;
+            self.uncompressed_len = isize;
+            if isize > 0 {
+                return Ok(isize);
+            }
+        }
+    }
+
+    #[inline]
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.uncompressed_pos >= self.uncompressed_len {
+            self.read_next_nonempty_block()?;
+        }
+        Ok(&self.uncompressed[self.uncompressed_pos..self.uncompressed_len])
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        self.uncompressed_pos = (self.uncompressed_pos + amt).min(self.uncompressed_len);
+    }
+
+    fn seek(&mut self, pos: bgzf::VirtualPosition) -> io::Result<bgzf::VirtualPosition> {
+        let (cpos, upos) = pos.into();
+        self.inner.seek(SeekFrom::Start(cpos))?;
+        self.block_cpos = cpos;
+        self.next_cpos = cpos;
+        self.uncompressed_pos = 0;
+        self.uncompressed_len = 0;
+
+        if let Err(e) = self.read_next_nonempty_block() {
+            self.block_cpos = cpos;
+            self.next_cpos = cpos;
+            self.uncompressed_pos = 0;
+            self.uncompressed_len = 0;
+            return Err(e);
+        }
+
+        if usize::from(upos) <= self.uncompressed_len {
+            self.uncompressed_pos = usize::from(upos);
+        } else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        Ok(pos)
+    }
+}
+
+impl<R: BufferedByteSource> Read for FastBgzfReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let avail = self.fill_buf()?;
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: BufferedByteSource> BufRead for FastBgzfReader<R> {
+    #[inline]
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        FastBgzfReader::fill_buf(self)
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        FastBgzfReader::consume(self, amt);
+    }
+}
+
 enum StreamReader<'a> {
     Unopened {
         next_vpos: Option<bgzf::VirtualPosition>,
     },
-    Open(bgzf::io::Reader<StreamByteReader<'a>>),
+    Open(FastBgzfReader<StreamByteReader<'a>>),
     Eof,
 }
 
@@ -1924,7 +2302,7 @@ fn process_non_canonical_same_contig_line(
     carryover_variants: &mut Vec<(String, VariantRecord)>,
     pending: &mut Option<PendingRecord>,
 ) -> Result<bool> {
-    if let Some(rec) = parse_gvcf_line_after_chrom(contig_bytes, after_chrom)? {
+    if let Some(rec) = parse_gvcf_line_after_chrom_non_canonical(contig_bytes, after_chrom)? {
         match rec {
             ParsedGvcfRecord::RefBlock { block: rb, .. } => {
                 if rb.start > sub_end {
@@ -2019,7 +2397,7 @@ fn process_stream_line(
     let chrom = &line_slice[..tab_idx];
     if chrom == contig_bytes {
         let after_chrom = &line_slice[tab_idx + 1..];
-        if let Some(rb) = try_parse_canonical_ref_block_after_chrom(after_chrom) {
+        if let Some(rb) = try_parse_canonical_ref_block_after_chrom_no_cr(after_chrom) {
             if rb.start > sub_end {
                 *pending = Some(PendingRecord::RefBlock {
                     chrom: contig_name.to_string(),
@@ -2235,7 +2613,7 @@ impl<'a> SampleStreamState<'a> {
                     }
                     StreamByteReader::Sync(pread)
                 };
-                let mut reader = bgzf::io::Reader::new(byte_reader);
+                let mut reader = FastBgzfReader::new(byte_reader);
                 if let Some(pos) = vpos {
                     reader.seek(pos)?;
                 }
@@ -2331,7 +2709,7 @@ impl<'a> SampleStreamState<'a> {
                     raw
                 };
                 if let Some(after_chrom) = strip_contig_tab_fast(line_slice, contig_with_tab) {
-                    if let Some(rb) = try_parse_canonical_ref_block_after_chrom(after_chrom) {
+                    if let Some(rb) = try_parse_canonical_ref_block_after_chrom_no_cr(after_chrom) {
                         if rb.start > sub_end {
                             self.pending = Some(PendingRecord::RefBlock {
                                 chrom: contig_name.to_string(),
@@ -2754,6 +3132,170 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         sched.slots[2].waiting_consumer = false;
         sched.waiting_consumers = 0;
         assert_eq!(sched.pick_next_slot(), Some(0));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_fast_bgzf_reader_parity_straddling_seek_and_errors() -> Result<()> {
+        use std::io::Write;
+
+        struct SmallChunkSource {
+            data: Vec<u8>,
+            pos: usize,
+            max_chunk: usize,
+        }
+
+        impl Read for SmallChunkSource {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = out.len().min(self.max_chunk).min(self.data.len() - self.pos);
+                out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        impl Seek for SmallChunkSource {
+            fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+                let target = match style {
+                    SeekFrom::Start(p) => p as i64,
+                    SeekFrom::Current(d) => self.pos as i64 + d,
+                    SeekFrom::End(d) => self.data.len() as i64 + d,
+                };
+                if target < 0 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
+                }
+                self.pos = (target as usize).min(self.data.len());
+                Ok(self.pos as u64)
+            }
+        }
+
+        impl BufferedByteSource for SmallChunkSource {
+            fn fill_compressed_buf(&mut self) -> io::Result<&[u8]> {
+                let end = (self.pos + self.max_chunk).min(self.data.len());
+                Ok(&self.data[self.pos..end])
+            }
+            fn consume_compressed(&mut self, amt: usize) {
+                self.pos = (self.pos + amt).min(self.data.len());
+            }
+        }
+
+        // Build > 200 KiB synthetic lines spanning 4+ BGZF blocks PLUS an embedded empty BGZF block.
+        let mut lines = Vec::new();
+        for i in 0..4000 {
+            let line = format!("chr1\t{}\t.\tA\t<*>\t0\t.\tEND={}\tGT:GQ:MIN_DP:PL\t0/0:45:30:0,45,450\n", i * 100 + 1, i * 100 + 99);
+            lines.push(line);
+        }
+        let payload: Vec<u8> = lines.iter().flat_map(|s| s.as_bytes()).copied().collect();
+        let half = payload.len() / 2;
+
+        let mut raw_bgzf = Vec::new();
+        {
+            let mut w1 = bgzf::io::Writer::new(&mut raw_bgzf);
+            w1.write_all(&payload[..half])?;
+            let _ = w1.finish()?; // writes EOF empty block in the middle
+        }
+        let mid_cpos = raw_bgzf.len() as u64;
+        {
+            let mut w2 = bgzf::io::Writer::new(&mut raw_bgzf);
+            w2.write_all(&payload[half..])?;
+            let _ = w2.finish()?;
+        }
+
+        let dir = tempdir()?;
+        let bgzf_path = dir.path().join("test_fast.g.vcf.gz");
+        std::fs::write(&bgzf_path, &raw_bgzf)?;
+
+        // 1. Verify full decoded bytes + line virtual positions match noodles::bgzf::io::Reader
+        //    under BOTH tiny 25-byte straddling chunks AND large buffered PreadFileReader + RingPrefetcher.
+        let mut noodles_reader = bgzf::io::Reader::new(std::io::Cursor::new(&raw_bgzf));
+        let mut noodles_vpos = Vec::new();
+        let mut line = String::new();
+        loop {
+            noodles_vpos.push(noodles_reader.virtual_position());
+            line.clear();
+            if noodles_reader.read_line(&mut line)? == 0 {
+                break;
+            }
+        }
+
+        let mut straddle_reader = FastBgzfReader::new(SmallChunkSource {
+            data: raw_bgzf.clone(),
+            pos: 0,
+            max_chunk: 25,
+        });
+        let mut straddle_vpos = Vec::new();
+        let mut straddle_out = Vec::new();
+        loop {
+            straddle_vpos.push(straddle_reader.virtual_position());
+            line.clear();
+            if straddle_reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            straddle_out.extend_from_slice(line.as_bytes());
+        }
+        assert_eq!(straddle_out, payload);
+        assert_eq!(straddle_vpos, noodles_vpos);
+
+        // Large buffer fast-path via PreadFileReader
+        let sample = SampleDataset {
+            sample_id: 0,
+            sample_name: "S0".to_string(),
+            vcf_path: bgzf_path.clone(),
+            index: LoadedIndex::MetadataOnly {
+                all_contigs: Vec::new(),
+                active_contigs: Vec::new(),
+            },
+            file: Some(Arc::new(File::open(&bgzf_path)?)),
+        };
+        let mut pread_bgzf =
+            FastBgzfReader::new(PreadFileReader::from_sample_with_options(&sample, 256 * 1024, None)?);
+        let mut pread_out = Vec::new();
+        pread_bgzf.read_to_end(&mut pread_out)?;
+        assert_eq!(pread_out, payload);
+        assert_eq!(
+            pread_bgzf.virtual_position(),
+            bgzf::VirtualPosition::try_from((raw_bgzf.len() as u64, 0))?
+        );
+
+        // Seek tests: start, middle virtual position, exact mid empty block -> skips to half payload, and EOF
+        pread_bgzf.seek(noodles_vpos[0])?;
+        line.clear();
+        pread_bgzf.read_line(&mut line)?;
+        assert_eq!(line, lines[0]);
+
+        let mid_idx = lines.len() / 3;
+        pread_bgzf.seek(noodles_vpos[mid_idx])?;
+        line.clear();
+        pread_bgzf.read_line(&mut line)?;
+        assert_eq!(line, lines[mid_idx]);
+
+        pread_bgzf.seek(bgzf::VirtualPosition::try_from((mid_cpos, 0))?)?;
+        let mut tail = Vec::new();
+        pread_bgzf.read_to_end(&mut tail)?;
+        assert_eq!(tail, payload[half..]);
+
+        // RingPrefetcher + FastBgzfReader path
+        let ring = RingPrefetcher::new(std::slice::from_ref(&sample), 64 * 1024, 2, 1)?;
+        let mut ring_bgzf = FastBgzfReader::new(ring.open_sample(0));
+        let mut ring_out = Vec::new();
+        ring_bgzf.read_to_end(&mut ring_out)?;
+        assert_eq!(ring_out, payload);
+
+        // CRC32 corruption detection
+        let mut corrupt = raw_bgzf.clone();
+        corrupt[30] ^= 0xff;
+        let mut bad_reader = FastBgzfReader::new(SmallChunkSource {
+            data: corrupt,
+            pos: 0,
+            max_chunk: 1024 * 1024,
+        });
+        let mut sink = Vec::new();
+        let err = bad_reader.read_to_end(&mut sink).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         Ok(())
     }

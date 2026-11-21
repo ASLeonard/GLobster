@@ -116,13 +116,13 @@ struct Cli {
     #[arg(long = "macro-region-size", default_value_t = 30_000_000)]
     macro_region_size: u32,
 
-    /// Genomic Micro-Window size in base pairs (default: 100,000 bp).
-    #[arg(long = "window-size", default_value_t = 100_000)]
-    window_size: u32,
+    /// Genomic Micro-Window size in base pairs (default: auto, 100,000 bp for <500 samples, 50,000 bp for 500..1500, 25,000 bp for >=1500).
+    #[arg(long = "window-size", value_name = "BP")]
+    window_size: Option<u32>,
 
-    /// Maximum SurrealKV in-memory memtable size in MiB per Macro-Region (default: 256 MiB).
-    #[arg(long = "memtable-mb", default_value_t = 256)]
-    memtable_mb: usize,
+    /// Maximum SurrealKV in-memory memtable size in MiB per Macro-Region (default: auto, 256 MiB up to 500 samples, scaled up for >=1000 samples; 0 forces SurrealKV).
+    #[arg(long = "memtable-mb", value_name = "MIB")]
+    memtable_mb: Option<usize>,
 
     /// Print detailed per-batch progress (contig coordinates, active windows, phase timings, and running site totals) to stderr.
     #[arg(short = 'v', long = "verbose")]
@@ -159,6 +159,14 @@ struct Cli {
     /// Disable background writer thread offloading for Phase 3 output writing and indexing.
     #[arg(long = "no-async-writer")]
     no_async_writer: bool,
+
+    /// Disable synchronous `sync_file_range(SYNC_FILE_RANGE_WRITE)` calls on the output writer.
+    #[arg(long = "no-output-sync-file-range")]
+    no_output_sync_file_range: bool,
+
+    /// Advise `POSIX_FADV_RANDOM` on cached streaming input gVCF file descriptors to suppress kernel read-ahead.
+    #[arg(long = "input-fadvise-random")]
+    input_fadvise_random: bool,
 
     /// BGZF output compression level (0 = uncompressed, 1 = fastest, 4 = fast default, 6 = zlib default, up to 12).
     #[arg(
@@ -267,6 +275,12 @@ fn main() -> Result<()> {
     } else {
         OutputIndexFormat::Tbi
     };
+    let window_size = cli
+        .window_size
+        .unwrap_or_else(|| globster::auto_window_size_for_cohort(input_gvcfs.len()));
+    let max_memtable_mb = cli
+        .memtable_mb
+        .unwrap_or_else(|| globster::auto_memtable_mb_for_cohort(input_gvcfs.len(), window_size));
     let config = MergeConfig {
         input_gvcfs,
         output_vcf: cli.output.clone(),
@@ -276,8 +290,8 @@ fn main() -> Result<()> {
         ploidy_config,
         filter_config,
         macro_region_size: cli.macro_region_size,
-        window_size: cli.window_size,
-        max_memtable_mb: cli.memtable_mb,
+        window_size,
+        max_memtable_mb,
         verbose: cli.verbose,
         io_config: IoConfig {
             mode: cli.io_mode.into(),
@@ -289,6 +303,8 @@ fn main() -> Result<()> {
             prefetch_batches: cli.prefetch_batches,
             async_writer: !cli.no_async_writer,
             compression_level: cli.compression_level,
+            output_sync_file_range: !cli.no_output_sync_file_range,
+            input_fadvise_random: cli.input_fadvise_random,
         },
     };
 
@@ -516,13 +532,21 @@ mod tests {
         assert_eq!(cli_default.read_ahead_blocks, None);
         assert_eq!(cli_default.prefetch_batches, 1);
         assert!(!cli_default.no_async_writer);
+        assert!(!cli_default.no_output_sync_file_range);
+        assert!(!cli_default.input_fadvise_random);
         assert_eq!(cli_default.compression_level, 4);
+        assert_eq!(cli_default.window_size, None);
+        assert_eq!(cli_default.memtable_mb, None);
 
         let cli_custom = Cli::parse_from([
             "globster",
             "/tmp/a.g.vcf.gz",
             "-o",
             "out.bcf",
+            "--window-size",
+            "50000",
+            "--memtable-mb",
+            "0",
             "--io-mode",
             "indexed",
             "--read-buffer-kb",
@@ -538,6 +562,8 @@ mod tests {
             "--prefetch-batches",
             "2",
             "--no-async-writer",
+            "--no-output-sync-file-range",
+            "--input-fadvise-random",
             "--compression-level",
             "1",
         ]);
@@ -549,7 +575,11 @@ mod tests {
         assert_eq!(cli_custom.read_ahead_blocks, Some(8));
         assert_eq!(cli_custom.prefetch_batches, 2);
         assert!(cli_custom.no_async_writer);
+        assert!(cli_custom.no_output_sync_file_range);
+        assert!(cli_custom.input_fadvise_random);
         assert_eq!(cli_custom.compression_level, 1);
+        assert_eq!(cli_custom.window_size, Some(50_000));
+        assert_eq!(cli_custom.memtable_mb, Some(0));
 
         let cli_alias = Cli::parse_from([
             "globster",

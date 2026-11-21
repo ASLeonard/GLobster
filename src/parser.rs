@@ -46,6 +46,10 @@ pub fn parse_u8_clamped(bytes: &[u8]) -> Option<u8> {
     parse_u32_fast(bytes).map(|v| v.min(u8::MAX as u32) as u8)
 }
 
+static POW10_F64: [f64; 13] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
+];
+
 #[inline]
 pub fn parse_f32_fast(bytes: &[u8]) -> Option<f32> {
     if bytes.is_empty() || bytes == b"." {
@@ -53,7 +57,7 @@ pub fn parse_f32_fast(bytes: &[u8]) -> Option<f32> {
     }
     let mut int_part: u64 = 0;
     let mut frac_part: u64 = 0;
-    let mut frac_scale: f64 = 1.0;
+    let mut frac_digits: usize = 0;
     let mut in_frac = false;
     for &b in bytes {
         if b == b'.' {
@@ -69,12 +73,12 @@ pub fn parse_f32_fast(bytes: &[u8]) -> Option<f32> {
         }
         if !in_frac {
             int_part = int_part.saturating_mul(10).saturating_add(d as u64);
-        } else if frac_scale < 1e12 {
+        } else if frac_digits < 12 {
             frac_part = frac_part * 10 + d as u64;
-            frac_scale *= 10.0;
+            frac_digits += 1;
         }
     }
-    Some(((int_part as f64) + (frac_part as f64) / frac_scale) as f32)
+    Some(((int_part as f64) + (frac_part as f64) / POW10_F64[frac_digits]) as f32)
 }
 
 /// Parses a haploid (`0`, `1`, `.`) or diploid (`0/0`, `0/1`, `1|2`, `./.`) `GT` field.
@@ -276,16 +280,119 @@ fn parse_u32_tab_fast(rem: &mut &[u8]) -> Option<u32> {
     None
 }
 
-#[inline(always)]
-fn parse_u16_delim(rem: &mut &[u8], delim: u8) -> (bool, Option<u16>) {
+#[cold]
+#[inline(never)]
+fn parse_u16_delim_slow(rem: &mut &[u8], delim: u8) -> (bool, Option<u16>) {
     let (found, opt) = parse_u32_delim(rem, delim);
     (found, opt.map(|v| v.min(u16::MAX as u32) as u16))
 }
 
-#[inline(always)]
-fn parse_u8_delim(rem: &mut &[u8], delim: u8) -> (bool, Option<u8>) {
+#[cold]
+#[inline(never)]
+fn parse_u8_delim_slow(rem: &mut &[u8], delim: u8) -> (bool, Option<u8>) {
     let (found, opt) = parse_u32_delim(rem, delim);
     (found, opt.map(|v| v.min(u8::MAX as u32) as u8))
+}
+
+#[inline(always)]
+fn parse_u16_delim(rem: &mut &[u8], delim: u8) -> (bool, Option<u16>) {
+    let bytes = *rem;
+    let len = bytes.len();
+    if len >= 1 {
+        let d0 = bytes[0].wrapping_sub(b'0');
+        if d0 <= 9 {
+            if len == 1 {
+                *rem = &[];
+                return (true, Some(d0 as u16));
+            }
+            if bytes[1] == delim {
+                *rem = &bytes[2..];
+                return (true, Some(d0 as u16));
+            }
+            let d1 = bytes[1].wrapping_sub(b'0');
+            if d1 <= 9 {
+                let v2 = (d0 as u16) * 10 + (d1 as u16);
+                if len == 2 {
+                    *rem = &[];
+                    return (true, Some(v2));
+                }
+                if bytes[2] == delim {
+                    *rem = &bytes[3..];
+                    return (true, Some(v2));
+                }
+                let d2 = bytes[2].wrapping_sub(b'0');
+                if d2 <= 9 {
+                    let v3 = v2 * 10 + (d2 as u16);
+                    if len == 3 {
+                        *rem = &[];
+                        return (true, Some(v3));
+                    }
+                    if bytes[3] == delim {
+                        *rem = &bytes[4..];
+                        return (true, Some(v3));
+                    }
+                    let d3 = bytes[3].wrapping_sub(b'0');
+                    if d3 <= 9 {
+                        let v4 = v3 * 10 + (d3 as u16);
+                        if len == 4 {
+                            *rem = &[];
+                            return (true, Some(v4));
+                        }
+                        if bytes[4] == delim {
+                            *rem = &bytes[5..];
+                            return (true, Some(v4));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    parse_u16_delim_slow(rem, delim)
+}
+
+#[inline(always)]
+fn parse_u8_delim(rem: &mut &[u8], delim: u8) -> (bool, Option<u8>) {
+    let bytes = *rem;
+    let len = bytes.len();
+    if len >= 1 {
+        let d0 = bytes[0].wrapping_sub(b'0');
+        if d0 <= 9 {
+            if len == 1 {
+                *rem = &[];
+                return (true, Some(d0));
+            }
+            if bytes[1] == delim {
+                *rem = &bytes[2..];
+                return (true, Some(d0));
+            }
+            let d1 = bytes[1].wrapping_sub(b'0');
+            if d1 <= 9 {
+                let v2 = d0 * 10 + d1;
+                if len == 2 {
+                    *rem = &[];
+                    return (true, Some(v2));
+                }
+                if bytes[2] == delim {
+                    *rem = &bytes[3..];
+                    return (true, Some(v2));
+                }
+                let d2 = bytes[2].wrapping_sub(b'0');
+                if d2 <= 9 {
+                    let v3 = (v2 as u16) * 10 + (d2 as u16);
+                    let clamped = v3.min(u8::MAX as u16) as u8;
+                    if len == 3 {
+                        *rem = &[];
+                        return (true, Some(clamped));
+                    }
+                    if bytes[3] == delim {
+                        *rem = &bytes[4..];
+                        return (true, Some(clamped));
+                    }
+                }
+            }
+        }
+    }
+    parse_u8_delim_slow(rem, delim)
 }
 
 /// Extracts `END=<u32>` from a VCF `INFO` column.
@@ -344,15 +451,9 @@ fn eq_bytes_23(a: &[u8], pat: &[u8; 23]) -> bool {
 }
 
 /// Fast-parses a canonical DeepVariant `<*>` reference block (`ID=.`, 1-bp `REF`, `ALT=<*>`,
-/// `QUAL=0`, `FILTER=.`, `INFO=END=<u32>`, canonical `FORMAT`) directly into a 28-byte `RefBlock`
-/// without constructing the much larger `ParsedGvcfRecord` enum.
+/// `QUAL=0`, `FILTER=.`, `INFO=END=<u32>`, canonical `FORMAT`) when trailing `\r` has already been stripped.
 #[inline(always)]
-pub fn try_parse_canonical_ref_block_after_chrom(after_chrom: &[u8]) -> Option<RefBlock> {
-    let mut rem = if !after_chrom.is_empty() && after_chrom[after_chrom.len() - 1] == b'\r' {
-        &after_chrom[..after_chrom.len() - 1]
-    } else {
-        after_chrom
-    };
+pub fn try_parse_canonical_ref_block_after_chrom_no_cr(mut rem: &[u8]) -> Option<RefBlock> {
     let pos = parse_u32_tab_fast(&mut rem)?;
     // Canonical DeepVariant `<*>` reference blocks:
     // `.\t<1-base REF>\t<*>\t0\t.\tEND=<u32>\t<FORMAT>\t<SAMPLE>`
@@ -378,16 +479,26 @@ pub fn try_parse_canonical_ref_block_after_chrom(after_chrom: &[u8]) -> Option<R
     None
 }
 
-/// Parses a DeepVariant gVCF line when the `CHROM` column and its trailing `\t` have already
-/// been split off (avoiding redundant re-scanning of `CHROM` during indexed region reads).
-pub fn parse_gvcf_line_after_chrom<'a>(
+/// Fast-parses a canonical DeepVariant `<*>` reference block (`ID=.`, 1-bp `REF`, `ALT=<*>`,
+/// `QUAL=0`, `FILTER=.`, `INFO=END=<u32>`, canonical `FORMAT`) directly into a 28-byte `RefBlock`
+/// without constructing the much larger `ParsedGvcfRecord` enum.
+#[inline(always)]
+pub fn try_parse_canonical_ref_block_after_chrom(after_chrom: &[u8]) -> Option<RefBlock> {
+    let rem = if !after_chrom.is_empty() && after_chrom[after_chrom.len() - 1] == b'\r' {
+        &after_chrom[..after_chrom.len() - 1]
+    } else {
+        after_chrom
+    };
+    try_parse_canonical_ref_block_after_chrom_no_cr(rem)
+}
+
+/// Parses a DeepVariant gVCF line after `CHROM\t` skipping the canonical reference-block fast path
+/// (used by callers that already checked `try_parse_canonical_ref_block_after_chrom*`).
+#[inline]
+pub fn parse_gvcf_line_after_chrom_non_canonical<'a>(
     chrom: &'a [u8],
     after_chrom: &'a [u8],
 ) -> Result<Option<ParsedGvcfRecord<'a>>> {
-    if let Some(block) = try_parse_canonical_ref_block_after_chrom(after_chrom) {
-        return Ok(Some(ParsedGvcfRecord::RefBlock { chrom, block }));
-    }
-
     let mut rem = after_chrom.strip_suffix(b"\r").unwrap_or(after_chrom);
     let (_, pos_opt) = parse_u32_delim(&mut rem, b'\t');
     let pos = pos_opt.ok_or_else(|| anyhow::anyhow!("Invalid POS in gVCF line"))?;
@@ -412,6 +523,18 @@ pub fn parse_gvcf_line_after_chrom<'a>(
         pos, ref_allele, alt_col, qual_col, filter_col, format_col, sample_col,
     )?;
     Ok(Some(ParsedGvcfRecord::Variant { chrom, record }))
+}
+
+/// Parses a DeepVariant gVCF line when the `CHROM` column and its trailing `\t` have already
+/// been split off (avoiding redundant re-scanning of `CHROM` during indexed region reads).
+pub fn parse_gvcf_line_after_chrom<'a>(
+    chrom: &'a [u8],
+    after_chrom: &'a [u8],
+) -> Result<Option<ParsedGvcfRecord<'a>>> {
+    if let Some(block) = try_parse_canonical_ref_block_after_chrom(after_chrom) {
+        return Ok(Some(ParsedGvcfRecord::RefBlock { chrom, block }));
+    }
+    parse_gvcf_line_after_chrom_non_canonical(chrom, after_chrom)
 }
 
 #[inline]
@@ -506,8 +629,12 @@ fn parse_u16_pl_entry(rem: &mut &[u8]) -> (bool, bool, Option<u16>) {
     )
 }
 
-#[inline(always)]
-fn parse_two_u16_comma_end(bytes: &[u8]) -> Option<(u16, u16)> {
+#[cold]
+#[inline(never)]
+fn parse_two_u16_comma_end_slow(bytes: &[u8]) -> Option<(u16, u16)> {
+    if bytes.is_empty() {
+        return None;
+    }
     let d0 = bytes[0].wrapping_sub(b'0');
     if d0 > 9 {
         return None;
@@ -556,6 +683,82 @@ fn parse_two_u16_comma_end(bytes: &[u8]) -> Option<(u16, u16)> {
         v1.min(u16::MAX as u32) as u16,
         v2.min(u16::MAX as u32) as u16,
     ))
+}
+
+#[inline(always)]
+fn parse_two_u16_comma_end(bytes: &[u8]) -> Option<(u16, u16)> {
+    let len = bytes.len();
+    if len < 3 {
+        return None;
+    }
+    let d0 = bytes[0].wrapping_sub(b'0');
+    if d0 > 9 {
+        return None;
+    }
+    let (v1, off) = if bytes[1] == b',' {
+        (d0 as u16, 2usize)
+    } else {
+        let d1 = bytes[1].wrapping_sub(b'0');
+        if d1 > 9 {
+            return None;
+        }
+        let v1_2 = (d0 as u16) * 10 + (d1 as u16);
+        if bytes[2] == b',' {
+            (v1_2, 3usize)
+        } else if len >= 5 {
+            let d2 = bytes[2].wrapping_sub(b'0');
+            if d2 > 9 {
+                return None;
+            }
+            if bytes[3] == b',' {
+                (v1_2 * 10 + (d2 as u16), 4usize)
+            } else {
+                return parse_two_u16_comma_end_slow(bytes);
+            }
+        } else {
+            return parse_two_u16_comma_end_slow(bytes);
+        }
+    };
+
+    let rem = &bytes[off..];
+    let v2 = match rem.len() {
+        1 => {
+            let a = rem[0].wrapping_sub(b'0');
+            if a > 9 {
+                return None;
+            }
+            a as u16
+        }
+        2 => {
+            let a = rem[0].wrapping_sub(b'0');
+            let b = rem[1].wrapping_sub(b'0');
+            if a > 9 || b > 9 {
+                return None;
+            }
+            (a as u16) * 10 + (b as u16)
+        }
+        3 => {
+            let a = rem[0].wrapping_sub(b'0');
+            let b = rem[1].wrapping_sub(b'0');
+            let c = rem[2].wrapping_sub(b'0');
+            if a > 9 || b > 9 || c > 9 {
+                return None;
+            }
+            (a as u16) * 100 + (b as u16) * 10 + (c as u16)
+        }
+        4 => {
+            let a = rem[0].wrapping_sub(b'0');
+            let b = rem[1].wrapping_sub(b'0');
+            let c = rem[2].wrapping_sub(b'0');
+            let d = rem[3].wrapping_sub(b'0');
+            if a > 9 || b > 9 || c > 9 || d > 9 {
+                return None;
+            }
+            (a as u16) * 1000 + (b as u16) * 100 + (c as u16) * 10 + (d as u16)
+        }
+        _ => return parse_two_u16_comma_end_slow(bytes),
+    };
+    Some((v1, v2))
 }
 
 #[cold]
@@ -758,11 +961,86 @@ pub(crate) fn parse_ad_slice(mut v: &[u8], ad: &mut SmallVec<[u16; 3]>) {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn parse_f32_delim_slow<'a>(
+    rem: &mut &'a [u8],
+    bytes: &'a [u8],
+    delim: u8,
+) -> (bool, Option<f32>) {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == delim {
+            let item = &bytes[..i];
+            *rem = &bytes[i + 1..];
+            return (true, parse_f32_fast(item));
+        }
+        i += 1;
+    }
+    *rem = &[];
+    (true, parse_f32_fast(bytes))
+}
+
+#[inline(always)]
+fn parse_f32_delim(rem: &mut &[u8], delim: u8) -> (bool, Option<f32>) {
+    let bytes = *rem;
+    let len = bytes.len();
+    if len == 0 {
+        return (false, None);
+    }
+    let mut int_part: u64 = 0;
+    let mut frac_part: u64 = 0;
+    let mut frac_digits: usize = 0;
+    let mut in_frac = false;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == delim {
+            *rem = &bytes[i + 1..];
+            if i == 0 || (in_frac && i == 1 && bytes[0] == b'.') {
+                return (true, None);
+            }
+            return (
+                true,
+                Some(((int_part as f64) + (frac_part as f64) / POW10_F64[frac_digits]) as f32),
+            );
+        }
+        if b == b'.' {
+            if in_frac {
+                return parse_f32_delim_slow(rem, bytes, delim);
+            }
+            in_frac = true;
+            i += 1;
+            continue;
+        }
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return parse_f32_delim_slow(rem, bytes, delim);
+        }
+        if !in_frac {
+            int_part = int_part.saturating_mul(10).saturating_add(d as u64);
+        } else if frac_digits < 12 {
+            frac_part = frac_part * 10 + d as u64;
+            frac_digits += 1;
+        }
+        i += 1;
+    }
+    *rem = &[];
+    if i == 0 || (in_frac && i == 1 && bytes[0] == b'.') {
+        return (true, None);
+    }
+    (
+        true,
+        Some(((int_part as f64) + (frac_part as f64) / POW10_F64[frac_digits]) as f32),
+    )
+}
+
 #[inline]
 pub(crate) fn parse_vaf_slice(mut v: &[u8], vaf: &mut SmallVec<[f32; 2]>) {
     if v != b"." && !v.is_empty() {
-        while let Some(item) = next_delim_field(&mut v, b',') {
-            vaf.push(parse_f32_fast(item).unwrap_or(0.0));
+        while !v.is_empty() {
+            let (_, val) = parse_f32_delim(&mut v, b',');
+            vaf.push(val.unwrap_or(0.0));
         }
     }
 }
@@ -812,7 +1090,23 @@ fn parse_variant_record(
     let mut vaf: SmallVec<[f32; 2]> = SmallVec::new();
     let mut pl: SmallVec<[u16; 6]> = SmallVec::new();
 
-    if format_col == b"GT:GQ:DP:AD:VAF:PS:PL" {
+    if format_col == b"GT:GQ:DP:AD:VAF:PL" {
+        let mut rem = sample_col;
+        if let Some(gt_b) = next_delim_field(&mut rem, b':') {
+            (gt, phased, _) = parse_gt(gt_b);
+        }
+        gq = parse_u8_delim(&mut rem, b':').1.unwrap_or(0);
+        dp_opt = parse_u16_delim(&mut rem, b':').1;
+        if let Some(ad_b) = next_delim_field(&mut rem, b':') {
+            parse_ad_slice(ad_b, &mut ad);
+        }
+        if let Some(vaf_b) = next_delim_field(&mut rem, b':') {
+            parse_vaf_slice(vaf_b, &mut vaf);
+        }
+        if let Some(pl_b) = next_delim_field(&mut rem, b':') {
+            parse_pl_slice(pl_b, &mut pl);
+        }
+    } else if format_col == b"GT:GQ:DP:AD:VAF:PS:PL" {
         let mut rem = sample_col;
         if let Some(gt_b) = next_delim_field(&mut rem, b':') {
             (gt, phased, _) = parse_gt(gt_b);
@@ -826,22 +1120,6 @@ fn parse_variant_record(
             parse_vaf_slice(vaf_b, &mut vaf);
         }
         ps = parse_u32_delim(&mut rem, b':').1;
-        if let Some(pl_b) = next_delim_field(&mut rem, b':') {
-            parse_pl_slice(pl_b, &mut pl);
-        }
-    } else if format_col == b"GT:GQ:DP:AD:VAF:PL" {
-        let mut rem = sample_col;
-        if let Some(gt_b) = next_delim_field(&mut rem, b':') {
-            (gt, phased, _) = parse_gt(gt_b);
-        }
-        gq = parse_u8_delim(&mut rem, b':').1.unwrap_or(0);
-        dp_opt = parse_u16_delim(&mut rem, b':').1;
-        if let Some(ad_b) = next_delim_field(&mut rem, b':') {
-            parse_ad_slice(ad_b, &mut ad);
-        }
-        if let Some(vaf_b) = next_delim_field(&mut rem, b':') {
-            parse_vaf_slice(vaf_b, &mut vaf);
-        }
         if let Some(pl_b) = next_delim_field(&mut rem, b':') {
             parse_pl_slice(pl_b, &mut pl);
         }
@@ -909,15 +1187,28 @@ pub struct RegionWindowPacker {
 
 #[inline(always)]
 fn push_or_coalesce_ref_block(blocks: &mut Vec<RefBlock>, sub_block: RefBlock, cap_hint: usize) {
-    if let Some(last) = blocks.last_mut()
-        && last.end.saturating_add(1) == sub_block.start
-        && bytemuck::bytes_of(last)[8..25] == bytemuck::bytes_of(&sub_block)[8..25]
-    {
-        last.end = sub_block.end;
-        return;
-    }
-    if blocks.is_empty() && cap_hint > 0 {
-        blocks.reserve(cap_hint);
+    match blocks.last_mut() {
+        Some(last) => {
+            if last.end.saturating_add(1) == sub_block.start
+                && last.gq == sub_block.gq
+                && last.min_dp == sub_block.min_dp
+                && last.dp == sub_block.dp
+                && last.pl_01 == sub_block.pl_01
+                && last.pl_11 == sub_block.pl_11
+                && last.pl_00 == sub_block.pl_00
+                && last.flags == sub_block.flags
+                && last.filter == sub_block.filter
+                && last.ps == sub_block.ps
+            {
+                last.end = sub_block.end;
+                return;
+            }
+        }
+        None => {
+            if cap_hint > 0 {
+                blocks.reserve(cap_hint);
+            }
+        }
     }
     blocks.push(sub_block);
 }
@@ -961,7 +1252,7 @@ impl RegionWindowPacker {
     }
 
     /// Inserts a `RefBlock`, clamping and duplicating it into every Micro-Window it overlaps.
-    #[inline]
+    #[inline(always)]
     pub fn push_ref_block(&mut self, block: RefBlock) {
         if block.start >= self.cur_win_start
             && block.end <= self.cur_win_end
@@ -974,6 +1265,12 @@ impl RegionWindowPacker {
             );
             return;
         }
+        self.push_ref_block_slow(block);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_ref_block_slow(&mut self, block: RefBlock) {
         if block.end < block.start || block.end < self.region_start || block.start > self.region_end {
             return;
         }
@@ -1044,12 +1341,10 @@ impl RegionWindowPacker {
                 if buf.is_empty() {
                     None
                 } else {
-                    if buf.ref_blocks.capacity()
-                        > buf.ref_blocks.len() + buf.ref_blocks.len() / 2 + 64
-                    {
+                    if buf.ref_blocks.capacity() > buf.ref_blocks.len().saturating_mul(4) + 256 {
                         buf.ref_blocks.shrink_to_fit();
                     }
-                    if buf.variants.capacity() > buf.variants.len() + buf.variants.len() / 2 + 16 {
+                    if buf.variants.capacity() > buf.variants.len().saturating_mul(4) + 64 {
                         buf.variants.shrink_to_fit();
                     }
                     Some((base_window_id + w_idx as u32, buf))
@@ -1239,6 +1534,71 @@ mod tests {
 
         let mut r = b"".as_slice();
         assert_eq!(parse_u32_delim(&mut r, b':'), (false, None));
+
+        // Verify `parse_u8_delim` and `parse_u16_delim` 1-4 digit fast paths + slow fallbacks
+        for (input, delim, exp_u8, exp_u16, rem_exp) in [
+            (b"".as_slice(), b':', (false, None), (false, None), b"".as_slice()),
+            (b".:123".as_slice(), b':', (true, None), (true, None), b"123".as_slice()),
+            (b":123".as_slice(), b':', (true, None), (true, None), b"123".as_slice()),
+            (b"0".as_slice(), b':', (true, Some(0)), (true, Some(0)), b"".as_slice()),
+            (b"0:x".as_slice(), b':', (true, Some(0)), (true, Some(0)), b"x".as_slice()),
+            (b"99".as_slice(), b':', (true, Some(99)), (true, Some(99)), b"".as_slice()),
+            (b"99:y".as_slice(), b':', (true, Some(99)), (true, Some(99)), b"y".as_slice()),
+            (b"255:z".as_slice(), b':', (true, Some(255)), (true, Some(255)), b"z".as_slice()),
+            (b"256".as_slice(), b':', (true, Some(255)), (true, Some(256)), b"".as_slice()),
+            (b"999:w".as_slice(), b':', (true, Some(255)), (true, Some(999)), b"w".as_slice()),
+            (b"1800".as_slice(), b':', (true, Some(255)), (true, Some(1800)), b"".as_slice()),
+            (b"1800:q".as_slice(), b':', (true, Some(255)), (true, Some(1800)), b"q".as_slice()),
+            (b"9999:r".as_slice(), b':', (true, Some(255)), (true, Some(9999)), b"r".as_slice()),
+            (b"12a:4".as_slice(), b':', (true, None), (true, None), b"4".as_slice()),
+            (b"70000:5".as_slice(), b':', (true, Some(255)), (true, Some(65535)), b"5".as_slice()),
+        ] {
+            let mut r8 = input;
+            assert_eq!(parse_u8_delim(&mut r8, delim), exp_u8);
+            assert_eq!(r8, rem_exp);
+            let mut r16 = input;
+            assert_eq!(parse_u16_delim(&mut r16, delim), exp_u16);
+            assert_eq!(r16, rem_exp);
+        }
+
+        // Verify `parse_two_u16_comma_end` across 1-5+ digits and invalid inputs
+        for (input, exp) in [
+            (b"".as_slice(), None),
+            (b"1,".as_slice(), None),
+            (b"0,0".as_slice(), Some((0, 0))),
+            (b"60,599".as_slice(), Some((60, 599))),
+            (b"300,2999".as_slice(), Some((300, 2999))),
+            (b"1200,80000".as_slice(), Some((1200, 65535))),
+            (b"999,9999999999".as_slice(), None),
+            (b"12,34a".as_slice(), None),
+        ] {
+            assert_eq!(parse_two_u16_comma_end(input), exp);
+        }
+
+        // Verify `parse_pl_slice` and `parse_vaf_slice` edge cases
+        let mut pl = SmallVec::new();
+        parse_pl_slice(b"0,45,1800,", &mut pl);
+        assert_eq!(pl.as_slice(), &[0, 45, 1800, 0]);
+
+        for vaf_in in [
+            b".".as_slice(),
+            b"0.5".as_slice(),
+            b"0.60303,0".as_slice(),
+            b"0.5,".as_slice(),
+            b",0.5".as_slice(),
+            b".5,1e-4,.,1.2.3,0.12345678901234".as_slice(),
+        ] {
+            let mut fast_vaf: SmallVec<[f32; 2]> = SmallVec::new();
+            parse_vaf_slice(vaf_in, &mut fast_vaf);
+            let mut slow_vaf: SmallVec<[f32; 2]> = SmallVec::new();
+            if vaf_in != b"." && !vaf_in.is_empty() {
+                let mut rem = vaf_in;
+                while let Some(item) = next_delim_field(&mut rem, b',') {
+                    slow_vaf.push(parse_f32_fast(item).unwrap_or(0.0));
+                }
+            }
+            assert_eq!(fast_vaf, slow_vaf, "VAF mismatch for {:?}", vaf_in);
+        }
     }
 
     #[test]

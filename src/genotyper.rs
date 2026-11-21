@@ -3,7 +3,7 @@ use crate::pl::{
     aggregate_ref_blocks, aggregate_ref_blocks_with_variants, allele_deletes_pos,
     allele_matches_padded, diploid_pl_count, diploid_pl_index, haploid_pl_count,
     project_ref_block_pl_with_ploidy, project_spanning_variant_pl_with_ploidy,
-    project_variant_record_pl_with_ploidy,
+    project_variant_record_pl_with_mapping,
 };
 use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, EffectivePloidy, PloidyConfig};
 use crate::schema::{FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock, VariantRecord};
@@ -167,7 +167,7 @@ pub const SOA_FT_MISSING: u8 = u8::MAX;
 /// Storing sample `FORMAT` fields in contiguous columnar buffers matches BCF v2.2's on-disk
 /// columnar layout directly, eliminates per-sample heap indirections, and enables SIMD
 /// auto-vectorization for width detection, narrowing, and serialization.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SampleColumns {
     pub num_samples: usize,
     pub ad_stride: usize,
@@ -217,12 +217,12 @@ impl SampleColumns {
             pl_stride,
             gt0: Vec::with_capacity(num_samples),
             gt1: Vec::with_capacity(num_samples),
-            phased: Vec::with_capacity(num_samples),
+            phased: Vec::new(),
             ft: Vec::with_capacity(num_samples),
             gq: Vec::with_capacity(num_samples),
             dp: Vec::with_capacity(num_samples),
             min_dp: Vec::with_capacity(num_samples),
-            ps: Vec::with_capacity(num_samples),
+            ps: Vec::new(),
             ad_data: Vec::with_capacity(num_samples * ad_stride),
             ad_len: Vec::with_capacity(num_samples),
             vaf_data: Vec::with_capacity(num_samples * vaf_stride),
@@ -282,7 +282,7 @@ impl SampleColumns {
         if self.gt1.capacity() - self.gt1.len() < additional {
             self.gt1.reserve(additional);
         }
-        if self.phased.capacity() - self.phased.len() < additional {
+        if self.any_phased && self.phased.capacity() - self.phased.len() < additional {
             self.phased.reserve(additional);
         }
         if self.ft.capacity() - self.ft.len() < additional {
@@ -297,7 +297,7 @@ impl SampleColumns {
         if self.min_dp.capacity() - self.min_dp.len() < additional {
             self.min_dp.reserve(additional);
         }
-        if self.ps.capacity() - self.ps.len() < additional {
+        if self.has_ps && self.ps.capacity() - self.ps.len() < additional {
             self.ps.reserve(additional);
         }
         let need_ad = additional * self.ad_stride;
@@ -403,6 +403,90 @@ impl SampleColumns {
         *data = widened;
     }
 
+    #[cold]
+    fn widen_u16_stride_presized<L: Copy + Into<usize>>(
+        data: &mut Vec<u16>,
+        written_lengths: &[L],
+        total_samples: usize,
+        old_stride: usize,
+        new_stride: usize,
+    ) {
+        let mut widened = Vec::with_capacity(total_samples * new_stride);
+        for (i, &len_raw) in written_lengths.iter().enumerate() {
+            let len: usize = len_raw.into();
+            if old_stride > 0 {
+                let row = &data[i * old_stride..(i + 1) * old_stride];
+                widened.extend_from_slice(row);
+            } else if len == 0 {
+                widened.push(BCF_U16_MISSING);
+            }
+            let start_fill = old_stride.max(usize::from(len == 0));
+            for _ in start_fill..new_stride {
+                widened.push(BCF_U16_EOV);
+            }
+        }
+        widened.resize(total_samples * new_stride, BCF_U16_EOV);
+        *data = widened;
+    }
+
+    #[cold]
+    fn widen_f32_stride_presized(
+        data: &mut Vec<f32>,
+        written_samples: usize,
+        total_samples: usize,
+        old_stride: usize,
+        new_stride: usize,
+    ) {
+        let mut widened = Vec::with_capacity(total_samples * new_stride);
+        for i in 0..written_samples {
+            if old_stride > 0 {
+                widened.extend_from_slice(&data[i * old_stride..(i + 1) * old_stride]);
+            }
+            widened.resize(widened.len() + (new_stride - old_stride), 0.0);
+        }
+        widened.resize(total_samples * new_stride, 0.0);
+        *data = widened;
+    }
+
+    pub(crate) fn prepare_for_site(&mut self, num_samples: usize, num_alts: usize) {
+        let total_alleles = 1 + num_alts;
+        self.num_samples = num_samples;
+        self.ad_stride = total_alleles;
+        self.vaf_stride = num_alts;
+        self.pl_stride = diploid_pl_count(total_alleles);
+        self.has_ps = false;
+        self.max_ploidy = 1;
+        self.max_ad_len = 1;
+        self.max_vaf_len = 1;
+        self.max_pl_len = 1;
+        self.max_ft_len = 1;
+        self.max_gq = 0;
+        self.max_dp = 0;
+        self.max_min_dp = 0;
+        self.max_ps = 0;
+        self.max_ad = 0;
+        self.max_pl = 0;
+        self.any_haploid = false;
+        self.any_phased = false;
+        self.any_vaf = false;
+        self.phased.clear();
+        self.ps.clear();
+        self.gt0.resize(num_samples, GenotypeAllele::MISSING);
+        self.gt1.resize(num_samples, GenotypeAllele::MISSING);
+        self.ft.resize(num_samples, SOA_FT_MISSING);
+        self.gq.resize(num_samples, i16::MIN);
+        self.dp.resize(num_samples, i32::MIN);
+        self.min_dp.resize(num_samples, i32::MIN);
+        self.ad_len.resize(num_samples, 0);
+        self.vaf_len.resize(num_samples, 0);
+        self.pl_len.resize(num_samples, 0);
+        self.ad_data
+            .resize(num_samples * self.ad_stride, BCF_U16_EOV);
+        self.vaf_data.resize(num_samples * self.vaf_stride, 0.0);
+        self.pl_data
+            .resize(num_samples * self.pl_stride, BCF_U16_EOV);
+    }
+
     pub fn push(&mut self, call: SampleGenotypeCall) {
         self.push_ref(&call);
     }
@@ -428,9 +512,14 @@ impl SampleColumns {
 
         self.gt0.push(call.gt[0]);
         self.gt1.push(call.gt[1]);
-        self.phased.push(u8::from(call.phased));
         if call.phased {
-            self.any_phased = true;
+            if !self.any_phased {
+                self.any_phased = true;
+                self.phased.resize(self.num_samples, 0);
+            }
+            self.phased.push(1);
+        } else if self.any_phased {
+            self.phased.push(0);
         }
         if call.gt[1].is_none() {
             self.any_haploid = true;
@@ -468,11 +557,14 @@ impl SampleColumns {
             self.min_dp.push(i32::MIN);
         }
         if let Some(ps) = call.ps {
-            self.has_ps = true;
+            if !self.has_ps {
+                self.has_ps = true;
+                self.ps.resize(self.num_samples, i32::MIN);
+            }
             let ps_i = ps.min(i32::MAX as u32) as i32;
             self.ps.push(ps_i);
             self.max_ps = self.max_ps.max(ps_i);
-        } else {
+        } else if self.has_ps {
             self.ps.push(i32::MIN);
         }
 
@@ -534,12 +626,157 @@ impl SampleColumns {
         self.num_samples += 1;
     }
 
-    /// Direct-to-SoA fast path for autosomal unphased diploid `0/0` reference blocks with `PL(0/0) == 0`,
-    /// writing column values directly without constructing an intermediate `SampleGenotypeCall`.
+    pub(crate) fn write_ref_at(&mut self, s_idx: usize, call: &SampleGenotypeCall) {
+        let ad_len = call.ad.len();
+        if ad_len > self.ad_stride {
+            Self::widen_u16_stride_presized(
+                &mut self.ad_data,
+                &self.ad_len[..s_idx],
+                self.num_samples,
+                self.ad_stride,
+                ad_len,
+            );
+            self.ad_stride = ad_len;
+        }
+        let vaf_len = call.vaf.len();
+        if vaf_len > self.vaf_stride {
+            Self::widen_f32_stride_presized(
+                &mut self.vaf_data,
+                s_idx,
+                self.num_samples,
+                self.vaf_stride,
+                vaf_len,
+            );
+            self.vaf_stride = vaf_len;
+        }
+        let pl_len = call.pl.len();
+        if pl_len > self.pl_stride {
+            Self::widen_u16_stride_presized(
+                &mut self.pl_data,
+                &self.pl_len[..s_idx],
+                self.num_samples,
+                self.pl_stride,
+                pl_len,
+            );
+            self.pl_stride = pl_len;
+        }
+
+        self.gt0[s_idx] = call.gt[0];
+        self.gt1[s_idx] = call.gt[1];
+        if call.phased {
+            if !self.any_phased {
+                self.any_phased = true;
+                self.phased.resize(self.num_samples, 0);
+            }
+            self.phased[s_idx] = 1;
+        }
+        if call.gt[1].is_none() {
+            self.any_haploid = true;
+        } else {
+            self.max_ploidy = 2;
+        }
+
+        match call.ft {
+            Some(ft) => {
+                self.ft[s_idx] = ft as u8;
+                self.max_ft_len = self.max_ft_len.max(ft.as_bytes().len());
+            }
+            None => self.ft[s_idx] = SOA_FT_MISSING,
+        }
+
+        if let Some(gq) = call.gq {
+            let gq_i = i16::from(gq);
+            self.gq[s_idx] = gq_i;
+            self.max_gq = self.max_gq.max(gq_i);
+        } else {
+            self.gq[s_idx] = i16::MIN;
+        }
+        if let Some(dp) = call.dp {
+            let dp_i = i32::from(dp);
+            self.dp[s_idx] = dp_i;
+            self.max_dp = self.max_dp.max(dp_i);
+        } else {
+            self.dp[s_idx] = i32::MIN;
+        }
+        if let Some(min_dp) = call.min_dp {
+            let mdp_i = i32::from(min_dp);
+            self.min_dp[s_idx] = mdp_i;
+            self.max_min_dp = self.max_min_dp.max(mdp_i);
+        } else {
+            self.min_dp[s_idx] = i32::MIN;
+        }
+        if let Some(ps) = call.ps {
+            if !self.has_ps {
+                self.has_ps = true;
+                self.ps.resize(self.num_samples, i32::MIN);
+            }
+            let ps_i = ps.min(i32::MAX as u32) as i32;
+            self.ps[s_idx] = ps_i;
+            self.max_ps = self.max_ps.max(ps_i);
+        }
+
+        // AD
+        self.ad_len[s_idx] = u8::try_from(ad_len).unwrap_or(u8::MAX);
+        self.max_ad_len = self.max_ad_len.max(ad_len);
+        if self.ad_stride > 0 {
+            let base = s_idx * self.ad_stride;
+            if ad_len == 0 {
+                self.ad_data[base] = BCF_U16_MISSING;
+                for dst in &mut self.ad_data[base + 1..base + self.ad_stride] {
+                    *dst = BCF_U16_EOV;
+                }
+            } else {
+                for (j, &v) in call.ad.iter().enumerate() {
+                    let clamped = v.min(i16::MAX as u16);
+                    self.max_ad = self.max_ad.max(clamped as i16);
+                    self.ad_data[base + j] = clamped;
+                }
+                for dst in &mut self.ad_data[base + ad_len..base + self.ad_stride] {
+                    *dst = BCF_U16_EOV;
+                }
+            }
+        }
+
+        // VAF (skip touching `vaf_data` when `vaf_len == 0`)
+        self.vaf_len[s_idx] = u8::try_from(vaf_len).unwrap_or(u8::MAX);
+        self.max_vaf_len = self.max_vaf_len.max(vaf_len);
+        if vaf_len > 0 {
+            self.any_vaf = true;
+            let base = s_idx * self.vaf_stride;
+            self.vaf_data[base..base + vaf_len].copy_from_slice(&call.vaf);
+            if vaf_len < self.vaf_stride {
+                self.vaf_data[base + vaf_len..base + self.vaf_stride].fill(0.0);
+            }
+        }
+
+        // PL
+        self.pl_len[s_idx] = u16::try_from(pl_len).unwrap_or(u16::MAX);
+        self.max_pl_len = self.max_pl_len.max(pl_len);
+        if self.pl_stride > 0 {
+            let base = s_idx * self.pl_stride;
+            if pl_len == 0 {
+                self.pl_data[base] = BCF_U16_MISSING;
+                for dst in &mut self.pl_data[base + 1..base + self.pl_stride] {
+                    *dst = BCF_U16_EOV;
+                }
+            } else {
+                for (j, &v) in call.pl.iter().enumerate() {
+                    let clamped = v.min(i16::MAX as u16);
+                    self.max_pl = self.max_pl.max(clamped as i16);
+                    self.pl_data[base + j] = clamped;
+                }
+                for dst in &mut self.pl_data[base + pl_len..base + self.pl_stride] {
+                    *dst = BCF_U16_EOV;
+                }
+            }
+        }
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn push_autosomal_ref_block_fast(
+    pub(crate) fn write_autosomal_ref_block_fast_at(
         &mut self,
+        s_idx: usize,
         gq: u8,
         dp: u16,
         min_dp: u16,
@@ -550,72 +787,82 @@ impl SampleColumns {
     ) {
         let pl_len = diploid_pl_count(1 + num_alts);
         if pl_len > self.pl_stride {
-            let lengths: Vec<usize> = self.pl_len.iter().map(|&l| l as usize).collect();
-            Self::widen_u16_stride(&mut self.pl_data, &lengths, self.pl_stride, pl_len);
+            Self::widen_u16_stride_presized(
+                &mut self.pl_data,
+                &self.pl_len[..s_idx],
+                self.num_samples,
+                self.pl_stride,
+                pl_len,
+            );
             self.pl_stride = pl_len;
         }
 
-        self.gt0.push(GenotypeAllele::REF);
-        self.gt1.push(GenotypeAllele::REF);
-        self.phased.push(0);
+        self.gt0[s_idx] = GenotypeAllele::REF;
+        self.gt1[s_idx] = GenotypeAllele::REF;
         self.max_ploidy = 2;
 
-        self.ft.push(agg_filter as u8);
+        self.ft[s_idx] = agg_filter as u8;
         self.max_ft_len = self.max_ft_len.max(agg_filter.as_bytes().len());
 
         let gq_i = i16::from(gq);
-        self.gq.push(gq_i);
+        self.gq[s_idx] = gq_i;
         self.max_gq = self.max_gq.max(gq_i);
 
         let dp_i = i32::from(dp);
-        self.dp.push(dp_i);
+        self.dp[s_idx] = dp_i;
         self.max_dp = self.max_dp.max(dp_i);
 
         let min_dp_i = i32::from(min_dp);
-        self.min_dp.push(min_dp_i);
+        self.min_dp[s_idx] = min_dp_i;
         self.max_min_dp = self.max_min_dp.max(min_dp_i);
 
-        self.ps.push(i32::MIN);
-
-        self.ad_len.push(0);
+        self.ad_len[s_idx] = 0;
         if self.ad_stride > 0 {
-            self.ad_data.push(BCF_U16_MISSING);
-            for _ in 1..self.ad_stride {
-                self.ad_data.push(BCF_U16_EOV);
+            let base = s_idx * self.ad_stride;
+            if self.ad_stride == 2 {
+                self.ad_data[base] = BCF_U16_MISSING;
+                self.ad_data[base + 1] = BCF_U16_EOV;
+            } else {
+                self.ad_data[base] = BCF_U16_MISSING;
+                for dst in &mut self.ad_data[base + 1..base + self.ad_stride] {
+                    *dst = BCF_U16_EOV;
+                }
             }
         }
 
-        self.vaf_len.push(0);
-        if self.vaf_stride > 0 {
-            self.vaf_data
-                .resize(self.vaf_data.len() + self.vaf_stride, 0.0);
-        }
+        self.vaf_len[s_idx] = 0;
 
         let p01 = pl_01.min(i16::MAX as u16);
         let p11 = pl_11.min(i16::MAX as u16);
         self.max_pl = self.max_pl.max(p01 as i16).max(p11 as i16);
-        self.pl_len.push(u16::try_from(pl_len).unwrap_or(u16::MAX));
+        self.pl_len[s_idx] = u16::try_from(pl_len).unwrap_or(u16::MAX);
         self.max_pl_len = self.max_pl_len.max(pl_len);
 
         if self.pl_stride > 0 {
+            let base = s_idx * self.pl_stride;
             if num_alts == 1 && self.pl_stride == 3 {
-                self.pl_data.extend_from_slice(&[0, p01, p11]);
+                let dst = &mut self.pl_data[base..base + 3];
+                dst[0] = 0;
+                dst[1] = p01;
+                dst[2] = p11;
             } else {
                 let total_alleles = 1 + num_alts;
-                self.pl_data.push(0);
+                let mut offset = base;
+                self.pl_data[offset] = 0;
+                offset += 1;
                 for k in 1..total_alleles {
-                    self.pl_data.push(p01);
+                    self.pl_data[offset] = p01;
+                    offset += 1;
                     for _ in 1..=k {
-                        self.pl_data.push(p11);
+                        self.pl_data[offset] = p11;
+                        offset += 1;
                     }
                 }
-                for _ in pl_len..self.pl_stride {
-                    self.pl_data.push(BCF_U16_EOV);
+                for dst in &mut self.pl_data[base + pl_len..base + self.pl_stride] {
+                    *dst = BCF_U16_EOV;
                 }
             }
         }
-
-        self.num_samples += 1;
     }
 
     #[inline]
@@ -660,14 +907,14 @@ impl SampleColumns {
         } else {
             Some(self.min_dp[idx] as u16)
         };
-        let ps = if self.ps[idx] == i32::MIN {
+        let ps = if !self.has_ps || self.ps[idx] == i32::MIN {
             None
         } else {
             Some(self.ps[idx] as u32)
         };
         SampleGenotypeCall {
             gt: [self.gt0[idx], self.gt1[idx]],
-            phased: self.phased[idx] != 0,
+            phased: self.any_phased && self.phased[idx] != 0,
             ft,
             gq,
             dp,
@@ -681,6 +928,13 @@ impl SampleColumns {
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = SampleGenotypeCall> + '_ {
         (0..self.num_samples).map(|i| self.get(i))
+    }
+}
+
+impl PartialEq for SampleColumns {
+    fn eq(&self, other: &Self) -> bool {
+        self.num_samples == other.num_samples
+            && (0..self.num_samples).all(|i| self.get(i) == other.get(i))
     }
 }
 
@@ -904,46 +1158,91 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             return;
         }
 
-        call.gt = project_variant_record_pl_with_ploidy(
+        if ploidy == EffectivePloidy::Diploid
+            && !var.is_haploid()
+            && site.alt_alleles.len() == 1
+            && var.alt_alleles.len() == 1
+            && var.pl.len() >= 6
+            && var.ref_allele.as_slice() == site.ref_allele.as_slice()
+            && var.alt_alleles[0].as_slice() == site.alt_alleles[0].as_slice()
+        {
+            let remap_biallelic = |g: GenotypeAllele| -> GenotypeAllele {
+                match g.index() {
+                    None => GenotypeAllele::MISSING,
+                    Some(0) => GenotypeAllele::REF,
+                    Some(1) => GenotypeAllele::allele(1),
+                    Some(_) => GenotypeAllele::MISSING,
+                }
+            };
+            call.gt = [remap_biallelic(var.gt[0]), remap_biallelic(var.gt[1])];
+            call.pl.clear();
+            call.pl.extend_from_slice(&var.pl[0..3]);
+            call.phased = var.phased;
+            call.ps = var.ps;
+            canonicalize_gt_and_ps(&mut call.gt, &mut call.phased, &mut call.ps, ploidy);
+
+            call.ad.clear();
+            if !var.ad.is_empty() {
+                call.ad.push(var.ad[0]);
+                call.ad.push(var.ad.get(1).copied().unwrap_or(0));
+            }
+            call.vaf.clear();
+            if !var.vaf.is_empty() {
+                call.vaf.push(var.vaf[0]);
+            }
+
+            let is_called =
+                !call.gt[0].is_missing() && (call.gt[1].is_none() || !call.gt[1].is_missing());
+            call.ft = if is_called || var.filter != FilterStatus::Pass {
+                Some(var.filter)
+            } else {
+                None
+            };
+            call.gq = Some(var.gq);
+            call.dp = Some(var.dp);
+            call.min_dp = var.min_dp;
+            return;
+        }
+
+        let mut cohort_to_sample: SmallVec<[usize; 8]> = SmallVec::new();
+        call.gt = project_variant_record_pl_with_mapping(
             var,
             &site.ref_allele,
             &site.alt_alleles,
             ploidy.as_u8(),
             &mut call.pl,
+            &mut cohort_to_sample,
         );
         call.phased = var.phased;
         call.ps = var.ps;
         canonicalize_gt_and_ps(&mut call.gt, &mut call.phased, &mut call.ps, ploidy);
 
         let k_cohort = site.alt_alleles.len();
+        let m_s = var.alt_alleles.len();
         call.ad.clear();
         call.vaf.clear();
 
         if !var.ad.is_empty() {
             call.ad.reserve(1 + k_cohort);
             call.ad.push(var.ad[0]);
-            for c_alt in &site.alt_alleles {
-                let mut matched_ad = 0u16;
-                for (s_idx, s_alt) in var.alt_alleles.iter().enumerate() {
-                    if allele_matches_padded(&var.ref_allele, s_alt, &site.ref_allele, c_alt) {
-                        matched_ad = var.ad.get(s_idx + 1).copied().unwrap_or(0);
-                        break;
-                    }
-                }
+            for &local_idx in &cohort_to_sample[1..] {
+                let matched_ad = if local_idx <= m_s {
+                    var.ad.get(local_idx).copied().unwrap_or(0)
+                } else {
+                    0
+                };
                 call.ad.push(matched_ad);
             }
         }
 
         if !var.vaf.is_empty() {
             call.vaf.reserve(k_cohort);
-            for c_alt in &site.alt_alleles {
-                let mut matched_vaf = 0.0f32;
-                for (s_idx, s_alt) in var.alt_alleles.iter().enumerate() {
-                    if allele_matches_padded(&var.ref_allele, s_alt, &site.ref_allele, c_alt) {
-                        matched_vaf = var.vaf.get(s_idx).copied().unwrap_or(0.0);
-                        break;
-                    }
-                }
+            for &local_idx in &cohort_to_sample[1..] {
+                let matched_vaf = if local_idx >= 1 && local_idx <= m_s {
+                    var.vaf.get(local_idx - 1).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
                 call.vaf.push(matched_vaf);
             }
         }
@@ -1309,6 +1608,13 @@ fn update_sample_allele_aq(call: &SampleGenotypeCall, num_cohort_alts: usize, in
         return;
     }
 
+    if num_cohort_alts == 1 && !call.is_haploid() && call.pl.len() == 3 {
+        let min_with_a = call.pl[1].min(call.pl[2]);
+        let s_aq = call.pl[0].saturating_sub(min_with_a) as u32;
+        info_aq[0] = info_aq[0].max(s_aq);
+        return;
+    }
+
     let total_alleles = 1 + num_cohort_alts;
     if call.is_haploid() {
         if call.pl.len() == haploid_pl_count(total_alleles) && call.pl.iter().any(|&p| p > 0) {
@@ -1406,7 +1712,7 @@ impl TileSlot {
         self.merged.info_af.resize(k, 0.0);
         self.merged.info_aq.clear();
         self.merged.info_aq.resize(k, 0);
-        self.merged.samples.clear_for_alleles(num_samples, k);
+        self.merged.samples.prepare_for_site(num_samples, k);
         self.evidence = (false, false, 0);
     }
 }
@@ -1451,6 +1757,7 @@ fn ref_block_qualifies_fast(
 #[inline]
 fn push_sample_call_into_slot(
     slot: &mut TileSlot,
+    s_idx: usize,
     call: &SampleGenotypeCall,
     ploidy: EffectivePloidy,
     k: usize,
@@ -1475,7 +1782,7 @@ fn push_sample_call_into_slot(
         slot.merged.info_ns += 1;
     }
     update_sample_allele_aq(call, k, &mut slot.merged.info_aq);
-    slot.merged.samples.push_ref(call);
+    slot.merged.samples.write_ref_at(s_idx, call);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1516,8 +1823,8 @@ fn genotype_single_sample_at_site<A: FormatAggregator>(
             slot.merged.info_dp = slot.merged.info_dp.saturating_add(b.dp as u32);
             slot.merged.info_an += 2;
             slot.merged.info_ns += 1;
-            slot.merged.samples.push_autosomal_ref_block_fast(
-                gq, b.dp, b.min_dp, b.pl_01, b.pl_11, agg_filter, k,
+            slot.merged.samples.write_autosomal_ref_block_fast_at(
+                s_idx, gq, b.dp, b.min_dp, b.pl_01, b.pl_11, agg_filter, k,
             );
             return;
         }
@@ -1605,7 +1912,7 @@ fn genotype_single_sample_at_site<A: FormatAggregator>(
         ploidy
     };
 
-    push_sample_call_into_slot(slot, call, ploidy, k);
+    push_sample_call_into_slot(slot, s_idx, call, ploidy, k);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1799,7 +2106,8 @@ where
                                     slot.merged.info_dp.saturating_add(dp as u32);
                                 slot.merged.info_an += 2;
                                 slot.merged.info_ns += 1;
-                                slot.merged.samples.push_autosomal_ref_block_fast(
+                                slot.merged.samples.write_autosomal_ref_block_fast_at(
+                                    s_idx,
                                     gq,
                                     dp,
                                     min_dp,
@@ -1837,11 +2145,12 @@ where
                             );
                             EffectivePloidy::Diploid
                         };
-                        push_sample_call_into_slot(slot, call_buf, ploidy, tile_k[t]);
+                        push_sample_call_into_slot(slot, s_idx, call_buf, ploidy, tile_k[t]);
                         t += 1;
                     }
                 } else {
-                    for t in 0..t_len {
+                    let mut t = 0usize;
+                    while t < t_len {
                         let site_pos = tile_pos[t];
                         let site_end = tile_end[t];
                         let span_end = tile_clamped_end[t];
@@ -1854,7 +2163,67 @@ where
                             site_pos,
                         );
 
-                        let active_span_del = if tile_has_span_del[t] {
+                        let no_overlap_vars = cur.var_overlap_cursor == cur.var_cursor;
+                        if allow_fast_ref && no_overlap_vars {
+                            let next_var_pos = variants.get(cur.var_cursor).map_or(u32::MAX, |v| v.pos);
+                            if span_end < next_var_pos
+                                && let Some(b) = ref_blocks.get(cur.ref_cursor)
+                                && ref_block_qualifies_fast(
+                                    b,
+                                    ref_blocks.get(cur.ref_cursor + 1),
+                                    site_pos,
+                                    span_end,
+                                )
+                            {
+                                let block_end = b.end;
+                                let next_start = ref_blocks
+                                    .get(cur.ref_cursor + 1)
+                                    .map_or(u32::MAX, |n| n.start);
+                                let gq = if b.has_gq() { b.gq } else { 0 };
+                                let agg_filter = match b.filter_status() {
+                                    FilterStatus::LowQual | FilterStatus::Other => {
+                                        FilterStatus::LowQual
+                                    }
+                                    f => f,
+                                };
+                                let dp = b.dp;
+                                let min_dp = b.min_dp;
+                                let pl_01 = b.pl_01;
+                                let pl_11 = b.pl_11;
+
+                                while t < t_len {
+                                    let s_pos = tile_pos[t];
+                                    let s_end = tile_clamped_end[t];
+                                    if s_pos > s_end
+                                        || s_end >= next_var_pos
+                                        || s_end > block_end
+                                        || next_start <= s_end
+                                    {
+                                        break;
+                                    }
+                                    let slot = &mut tile_slots[t];
+                                    slot.evidence.2 += 1;
+                                    slot.merged.info_dp =
+                                        slot.merged.info_dp.saturating_add(dp as u32);
+                                    slot.merged.info_an += 2;
+                                    slot.merged.info_ns += 1;
+                                    slot.merged.samples.write_autosomal_ref_block_fast_at(
+                                        s_idx,
+                                        gq,
+                                        dp,
+                                        min_dp,
+                                        pl_01,
+                                        pl_11,
+                                        agg_filter,
+                                        tile_k[t],
+                                    );
+                                    t += 1;
+                                }
+                                continue;
+                            }
+                        }
+
+                        let active_span_del = if tile_has_span_del[t] && !no_overlap_vars {
                             if let Some(uw) = unified_window {
                                 let global_idx = slice_start + tile_offset + t;
                                 let span_s = uw.span_del_offsets[global_idx] as usize;
@@ -1913,6 +2282,7 @@ where
                             allow_fast_ref,
                             aggregator,
                         );
+                        t += 1;
                     }
                 }
             }

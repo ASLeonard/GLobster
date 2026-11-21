@@ -588,6 +588,7 @@ dependencies = [
  "clap",
  "itoa",
  "libc",
+ "libdeflater",
  "memchr",
  "mimalloc",
  "noodles",
