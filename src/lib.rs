@@ -208,18 +208,21 @@ pub fn auto_window_size_for_cohort(num_samples: usize) -> u32 {
     }
 }
 
+const AUTO_MEMTABLE_TARGET_WINDOWS: usize = 12;
+const AUTO_MEMTABLE_SCALE_CAP_MB: usize = 1024;
+
 /// Pure helper computing auto `--memtable-mb` given `num_samples`, `window_size`, and an optional
-/// Linux cgroup memory limit in bytes.
+/// Linux cgroup/host memory limit in bytes.
 #[inline]
 pub fn auto_memtable_mb_with_limit(
     num_samples: usize,
     window_size: u32,
     cgroup_limit_bytes: Option<u64>,
 ) -> usize {
-    let two_win_bytes = num_samples
+    let per_win_bytes = num_samples
         .max(1)
-        .saturating_mul(est_bytes_per_sample_window(window_size))
-        .saturating_mul(2);
+        .saturating_mul(est_bytes_per_sample_window(window_size));
+    let two_win_bytes = per_win_bytes.saturating_mul(2);
     let mut mb = if two_win_bytes <= 256 * 1024 * 1024 {
         256
     } else {
@@ -227,18 +230,27 @@ pub fn auto_memtable_mb_with_limit(
         raw_mb.div_ceil(64).saturating_mul(64).clamp(256, 2048)
     };
     if let Some(limit_bytes) = cgroup_limit_bytes {
-        let cap_mb = ((limit_bytes / (1024 * 1024)) as usize / 8).max(64);
-        mb = mb.min(cap_mb);
+        let limit_mb = (limit_bytes / (1024 * 1024)) as usize;
+        let hard_cap_mb = (limit_mb / 8).max(64);
+        let scale_budget_mb = ((limit_mb / 64) / 64 * 64).min(AUTO_MEMTABLE_SCALE_CAP_MB);
+        let target_win_bytes = per_win_bytes.saturating_mul(AUTO_MEMTABLE_TARGET_WINDOWS);
+        let target_mb = target_win_bytes
+            .div_ceil(1024 * 1024)
+            .div_ceil(64)
+            .saturating_mul(64)
+            .min(scale_budget_mb);
+        mb = mb.max(target_mb).min(hard_cap_mb);
     }
     mb
 }
 
 /// Automatically chooses `--memtable-mb` so cohorts of `1,000+` samples stay in-memory instead
-/// of silently spilling to SurrealKV, while preserving `256 MiB` for cohorts `<= 500` samples.
+/// of silently spilling to SurrealKV, while scaling batch windows up to `1024 MiB` (<= `limit / 64`
+/// of cgroup/host RAM) to reduce per-batch overhead on high-memory nodes.
 #[inline]
 pub fn auto_memtable_mb_for_cohort(num_samples: usize, window_size: u32) -> usize {
     #[cfg(target_os = "linux")]
-    let limit = read_linux_cgroup_memory_limit_bytes();
+    let limit = read_linux_cgroup_memory_limit_bytes().or_else(read_linux_meminfo_total_bytes);
     #[cfg(not(target_os = "linux"))]
     let limit = None;
     auto_memtable_mb_with_limit(num_samples, window_size, limit)
@@ -317,53 +329,94 @@ fn read_linux_cgroup_memory() -> Option<(u64, Option<u64>)> {
     None
 }
 
+/// Parses total physical RAM in bytes from Linux `/proc/meminfo` (`MemTotal:` in KiB).
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn parse_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_meminfo_total_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_meminfo_total_bytes(&meminfo)
+}
+
+#[cfg(target_os = "linux")]
+fn scan_cgroup_ancestors(
+    root: &std::path::Path,
+    rel: &str,
+    limit_file: &str,
+    unlimited_sentinel: u64,
+) -> Option<u64> {
+    let rel = rel.trim().trim_start_matches('/');
+    let mut dir = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let mut min_limit: Option<u64> = None;
+    while dir.starts_with(root) {
+        if let Ok(s) = std::fs::read_to_string(dir.join(limit_file)) {
+            let trimmed = s.trim();
+            if trimmed != "max"
+                && let Ok(v) = trimmed.parse::<u64>()
+                && v < unlimited_sentinel
+            {
+                min_limit = Some(min_limit.map_or(v, |prev| prev.min(v)));
+            }
+        }
+        if dir == root {
+            break;
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    min_limit
+}
+
 #[cfg(target_os = "linux")]
 fn read_linux_cgroup_memory_limit_bytes() -> Option<u64> {
     const UNLIMITED_SENTINEL: u64 = 1u64 << 60;
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let mut min_limit: Option<u64> = None;
+    let mut update_min = |v: Option<u64>| {
+        if let Some(v) = v {
+            min_limit = Some(min_limit.map_or(v, |prev| prev.min(v)));
+        }
+    };
     for line in cgroup.lines() {
         if let Some(rel) = line.strip_prefix("0::") {
-            let rel = rel.trim();
-            let base = if rel.is_empty() || rel == "/" {
-                PathBuf::from("/sys/fs/cgroup")
-            } else {
-                PathBuf::from("/sys/fs/cgroup").join(rel.trim_start_matches('/'))
-            };
-            for dir in [&base, &PathBuf::from("/sys/fs/cgroup")] {
-                if let Ok(s) = std::fs::read_to_string(dir.join("memory.max")) {
-                    let trimmed = s.trim();
-                    if trimmed != "max"
-                        && let Ok(v) = trimmed.parse::<u64>()
-                        && v < UNLIMITED_SENTINEL
-                    {
-                        return Some(v);
-                    }
-                }
+            update_min(scan_cgroup_ancestors(
+                std::path::Path::new("/sys/fs/cgroup"),
+                rel,
+                "memory.max",
+                UNLIMITED_SENTINEL,
+            ));
+        } else {
+            let mut parts = line.splitn(3, ':');
+            let _id = parts.next();
+            let controllers = parts.next().unwrap_or("");
+            let rel = parts.next().unwrap_or("");
+            if controllers.split(',').any(|c| c == "memory") {
+                update_min(scan_cgroup_ancestors(
+                    std::path::Path::new("/sys/fs/cgroup/memory"),
+                    rel,
+                    "memory.limit_in_bytes",
+                    UNLIMITED_SENTINEL,
+                ));
             }
         }
     }
-    for line in cgroup.lines() {
-        let mut parts = line.splitn(3, ':');
-        let _id = parts.next();
-        let controllers = parts.next().unwrap_or("");
-        let rel = parts.next().unwrap_or("").trim();
-        if controllers.split(',').any(|c| c == "memory") {
-            let base = if rel.is_empty() || rel == "/" {
-                PathBuf::from("/sys/fs/cgroup/memory")
-            } else {
-                PathBuf::from("/sys/fs/cgroup/memory").join(rel.trim_start_matches('/'))
-            };
-            for dir in [&base, &PathBuf::from("/sys/fs/cgroup/memory")] {
-                if let Ok(s) = std::fs::read_to_string(dir.join("memory.limit_in_bytes"))
-                    && let Ok(v) = s.trim().parse::<u64>()
-                    && v < UNLIMITED_SENTINEL
-                {
-                    return Some(v);
-                }
-            }
-        }
-    }
-    None
+    min_limit
 }
 
 fn format_memory_usage() -> String {
@@ -4189,22 +4242,38 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
         assert_eq!(auto_window_size_for_cohort(1200), 50_000);
         assert_eq!(auto_window_size_for_cohort(1500), 25_000);
 
-        // <= 500 samples stays at 256 MiB default
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        // Without detected RAM limit, preserve baseline >=2-window sizing
         assert_eq!(auto_memtable_mb_with_limit(365, 100_000, None), 256);
-        // 1,200 samples @ 50kb -> 1200 * 128KiB * 2 = 300 MiB -> rounds to 320 MiB (> 1 win = 150 MiB)
         assert_eq!(auto_memtable_mb_with_limit(1200, 50_000, None), 320);
-        // 4,000 samples @ 25kb -> 4000 * 64KiB * 2 = 500 MiB -> rounds to 512 MiB
         assert_eq!(auto_memtable_mb_with_limit(4000, 25_000, None), 512);
-        // Cgroup cap at 2 GiB (limit_mb / 8 = 256) caps large cohort memtable
+
+        // High-RAM nodes scale batch memtable toward 12 windows (<= limit / 64, capped at 1024 MiB)
+        assert_eq!(auto_memtable_mb_with_limit(10, 100_000, Some(64 * GIB)), 256);
+        assert_eq!(auto_memtable_mb_with_limit(100, 100_000, Some(64 * GIB)), 320);
+        assert_eq!(auto_memtable_mb_with_limit(365, 100_000, Some(16 * GIB)), 256);
+        assert_eq!(auto_memtable_mb_with_limit(365, 100_000, Some(32 * GIB)), 512);
+        assert_eq!(auto_memtable_mb_with_limit(365, 100_000, Some(64 * GIB)), 1024);
+        assert_eq!(auto_memtable_mb_with_limit(1200, 50_000, Some(64 * GIB)), 1024);
+        assert_eq!(auto_memtable_mb_with_limit(4000, 25_000, Some(64 * GIB)), 1024);
+
+        // Low-RAM hard cap at 2 GiB (limit_mb / 8 = 256) caps large cohort memtable
+        assert_eq!(auto_memtable_mb_with_limit(4000, 25_000, Some(2 * GIB)), 256);
+    }
+
+    #[test]
+    fn test_parse_meminfo_total_bytes() {
+        let sample = "\
+MemTotal:       65768420 kB
+MemFree:        12345678 kB
+MemAvailable:   45678900 kB
+";
         assert_eq!(
-            auto_memtable_mb_with_limit(4000, 25_000, Some(2 * 1024 * 1024 * 1024)),
-            256
+            parse_meminfo_total_bytes(sample),
+            Some(65_768_420u64 * 1024)
         );
-        // Cgroup 64 GiB leaves 512 MiB uncapped
-        assert_eq!(
-            auto_memtable_mb_with_limit(4000, 25_000, Some(64 * 1024 * 1024 * 1024)),
-            512
-        );
+        assert_eq!(parse_meminfo_total_bytes("MemFree: 1000 kB\n"), None);
     }
 
     #[test]

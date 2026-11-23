@@ -120,7 +120,7 @@ struct Cli {
     #[arg(long = "window-size", value_name = "BP")]
     window_size: Option<u32>,
 
-    /// Maximum SurrealKV in-memory memtable size in MiB per Macro-Region (default: auto, 256 MiB up to 500 samples, scaled up for >=1000 samples; 0 forces SurrealKV).
+    /// Maximum SurrealKV in-memory memtable size in MiB per Macro-Region (default: auto, 256 MiB baseline scaled up with cohort size and available cgroup/host RAM up to 1024 MiB; 0 forces SurrealKV).
     #[arg(long = "memtable-mb", value_name = "MIB")]
     memtable_mb: Option<usize>,
 
