@@ -11,11 +11,11 @@ pub mod writer;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use mimalloc::MiMalloc;
 use rayon::prelude::*;
 
@@ -108,7 +108,7 @@ impl Default for IoConfig {
             prefetch_batches: 1,
             async_writer: true,
             compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
-            output_sync_file_range: true,
+            output_sync_file_range: false,
             input_fadvise_random: false,
         }
     }
@@ -806,6 +806,90 @@ struct WriteBatch {
 }
 
 const ASYNC_WRITER_QUEUE_DEPTH: usize = 8;
+const WAVEFRONT_BATCH_QUEUE_DEPTH: usize = 2;
+
+struct WindowSemState {
+    in_flight: usize,
+    max_in_flight: usize,
+    aborted: bool,
+}
+
+struct WindowSemaphore {
+    state: Mutex<WindowSemState>,
+    cv: Condvar,
+}
+
+struct WindowPermit {
+    sem: Arc<WindowSemaphore>,
+}
+
+impl WindowSemaphore {
+    fn new(max_in_flight: usize) -> Self {
+        Self {
+            state: Mutex::new(WindowSemState {
+                in_flight: 0,
+                max_in_flight: max_in_flight.max(1),
+                aborted: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire_or_abort(sem: &Arc<Self>) -> Option<WindowPermit> {
+        let mut st = sem.state.lock().unwrap();
+        while st.in_flight >= st.max_in_flight && !st.aborted {
+            st = sem.cv.wait(st).unwrap();
+        }
+        if st.aborted {
+            return None;
+        }
+        st.in_flight += 1;
+        Some(WindowPermit {
+            sem: Arc::clone(sem),
+        })
+    }
+
+    fn abort(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.aborted = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_idle(&self) {
+        let mut st = self.state.lock().unwrap();
+        while st.in_flight > 0 {
+            st = self.cv.wait(st).unwrap();
+        }
+    }
+}
+
+impl Drop for WindowPermit {
+    fn drop(&mut self) {
+        let mut st = self.sem.state.lock().unwrap();
+        st.in_flight = st.in_flight.saturating_sub(1);
+        self.sem.cv.notify_all();
+    }
+}
+
+struct CompletedWindowSlot {
+    slot_idx: usize,
+    site_count: usize,
+    chunks: Vec<(usize, EncodedWindowChunk)>,
+    unify_us: u64,
+}
+
+struct InflightBatch {
+    batch_idx: usize,
+    batch_desc: String,
+    num_tasks: usize,
+    num_slots: usize,
+    active_windows: usize,
+    contig_names: Vec<String>,
+    stats: BatchIngestStats,
+    ingest_wait_secs: f64,
+    dispatch_start: Instant,
+    done_rx: std::sync::mpsc::Receiver<Result<CompletedWindowSlot>>,
+}
 
 #[derive(Default)]
 struct WriterTimingAtomics {
@@ -1588,8 +1672,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             String::new()
         };
         let mut extra_flags = String::new();
-        if !config.io_config.output_sync_file_range {
-            extra_flags.push_str(", out_sfr=off");
+        if config.io_config.output_sync_file_range {
+            extra_flags.push_str(", out_sfr=on");
         }
         if config.io_config.input_fadvise_random {
             extra_flags.push_str(", in_fadv=random");
@@ -1938,36 +2022,390 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 .context("failed spawning background ingest thread")?;
 
             let mut loop_res: Result<()> = Ok(());
-            loop {
-                let t_wait = Instant::now();
-                let Ok(ingested) = rx_ingest.recv() else {
-                    break;
-                };
-                let ingest_wait_secs = t_wait.elapsed().as_secs_f64();
-                match process_in_memory_batch(
-                    ingested,
-                    ingest_wait_secs,
-                    &mut batch_writer,
-                    &mut acc,
-                    &mut mem_log,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => {
-                        loop_res = Err(e);
+            if num_threads >= 2 {
+                let wavefront_live_windows =
+                    (max_batch_windows + (max_batch_windows / 2).max(1)).max(2);
+                let window_sem = Arc::new(WindowSemaphore::new(wavefront_live_windows));
+                let abort_flag = Arc::new(AtomicBool::new(false));
+                let (collector_tx, collector_rx) =
+                    std::sync::mpsc::sync_channel::<InflightBatch>(WAVEFRONT_BATCH_QUEUE_DEPTH);
+
+                let window_sem_p2 = Arc::clone(&window_sem);
+                let abort_flag_p2 = Arc::clone(&abort_flag);
+                let compute_pool_ref = compute_pool.as_ref();
+                let filter_config_val = config.filter_config;
+                let compression_level_val = config.io_config.compression_level;
+
+                let p2_handle = std::thread::Builder::new()
+                    .name(String::from("globster-p2"))
+                    .spawn_scoped(scope, move || -> Result<()> {
+                        loop {
+                            let t_wait = Instant::now();
+                            let Ok(ingested) = rx_ingest.recv() else {
+                                break;
+                            };
+                            if abort_flag_p2.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let ingest_wait_secs = t_wait.elapsed().as_secs_f64();
+                            let IngestedBatch {
+                                batch_idx,
+                                batch_desc,
+                                num_tasks,
+                                slots,
+                                ploidy_contexts,
+                                slot_has_variants,
+                                table,
+                                stats,
+                            } = ingested;
+
+                            let num_slots = slots.len();
+                            let active_windows = (0..num_slots)
+                                .filter(|&i| slot_has_variants[i] && slots[i].overlaps_targets)
+                                .count();
+                            let contig_names: Vec<String> =
+                                slots.iter().map(|s| s.contig_name.clone()).collect();
+                            let ploidy_arc = Arc::new(ploidy_contexts);
+                            let (done_tx, done_rx) =
+                                std::sync::mpsc::channel::<Result<CompletedWindowSlot>>();
+
+                            let dispatch_start = Instant::now();
+                            if collector_tx
+                                .send(InflightBatch {
+                                    batch_idx,
+                                    batch_desc,
+                                    num_tasks,
+                                    num_slots,
+                                    active_windows,
+                                    contig_names,
+                                    stats,
+                                    ingest_wait_secs,
+                                    dispatch_start,
+                                    done_rx,
+                                })
+                                .is_err()
+                            {
+                                window_sem_p2.abort();
+                                break;
+                            }
+
+                            let mut aborted_mid_batch = false;
+                            for (slot_idx, (slot, sample_windows)) in
+                                slots.into_iter().zip(table).enumerate()
+                            {
+                                if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
+                                    drop(sample_windows);
+                                    let _ = done_tx.send(Ok(CompletedWindowSlot {
+                                        slot_idx,
+                                        site_count: 0,
+                                        chunks: Vec::new(),
+                                        unify_us: 0,
+                                    }));
+                                    continue;
+                                }
+                                if abort_flag_p2.load(Ordering::Relaxed) {
+                                    aborted_mid_batch = true;
+                                    break;
+                                }
+                                let Some(permit) = WindowSemaphore::acquire_or_abort(&window_sem_p2)
+                                else {
+                                    aborted_mid_batch = true;
+                                    break;
+                                };
+
+                                let slot_tx = done_tx.clone();
+                                let ploidy_slot = Arc::clone(&ploidy_arc);
+                                let abort_slot = Arc::clone(&abort_flag_p2);
+                                let work = move || {
+                                    let _permit = permit;
+                                    if abort_slot.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    let res = (|| -> Result<CompletedWindowSlot> {
+                                        let t_unify = Instant::now();
+                                        let unified = unify_window_sites_with_carriers(
+                                            &sample_windows,
+                                            slot.win_start,
+                                            slot.win_end,
+                                            slot.win_targets.as_deref(),
+                                            Some(&ploidy_slot[slot.batch_contig_idx]),
+                                            filter_config_val.spanning_deletions,
+                                        );
+                                        let unify_us = t_unify.elapsed().as_micros() as u64;
+                                        let total_sites = unified.sites.len();
+                                        if total_sites == 0 {
+                                            drop(sample_windows);
+                                            drop(unified);
+                                            return Ok(CompletedWindowSlot {
+                                                slot_idx,
+                                                site_count: 0,
+                                                chunks: Vec::new(),
+                                                unify_us,
+                                            });
+                                        }
+                                        let chunk_size =
+                                            adaptive_site_par_chunk_size(sample_windows.len());
+                                        let num_chunks = total_sites.div_ceil(chunk_size);
+                                        let raw_slices: Vec<(usize, EncodedWindowChunk)> =
+                                            if num_chunks == 1 {
+                                                vec![encode_site_slice_indexed_for_format(
+                                                    slot.contig_id,
+                                                    &slot.contig_name,
+                                                    &sample_windows,
+                                                    &unified,
+                                                    0,
+                                                    total_sites,
+                                                    slot.win_end,
+                                                    Some(&ploidy_slot[slot.batch_contig_idx]),
+                                                    &filter_config_val,
+                                                    &aggregator,
+                                                    output_format,
+                                                    compression_level_val,
+                                                )?]
+                                            } else {
+                                                (0..num_chunks)
+                                                    .into_par_iter()
+                                                    .with_max_len(1)
+                                                    .map(|chunk_idx| {
+                                                        let start = chunk_idx * chunk_size;
+                                                        let end =
+                                                            (start + chunk_size).min(total_sites);
+                                                        encode_site_slice_indexed_for_format(
+                                                            slot.contig_id,
+                                                            &slot.contig_name,
+                                                            &sample_windows,
+                                                            &unified,
+                                                            start,
+                                                            end,
+                                                            slot.win_end,
+                                                            Some(
+                                                                &ploidy_slot[slot.batch_contig_idx],
+                                                            ),
+                                                            &filter_config_val,
+                                                            &aggregator,
+                                                            output_format,
+                                                            compression_level_val,
+                                                        )
+                                                    })
+                                                    .collect::<Result<Vec<_>>>()?
+                                            };
+                                        drop(sample_windows);
+                                        drop(unified);
+                                        let mut site_count = 0usize;
+                                        let mut chunks = Vec::with_capacity(raw_slices.len());
+                                        for (sc, chunk) in raw_slices {
+                                            site_count += sc;
+                                            if !chunk.bytes.is_empty() {
+                                                chunks.push((slot_idx, chunk));
+                                            }
+                                        }
+                                        Ok(CompletedWindowSlot {
+                                            slot_idx,
+                                            site_count,
+                                            chunks,
+                                            unify_us,
+                                        })
+                                    })();
+                                    let _ = slot_tx.send(res);
+                                };
+
+                                match compute_pool_ref {
+                                    Some(pool) => pool.spawn(work),
+                                    None => rayon::spawn(work),
+                                }
+                            }
+                            drop(done_tx);
+                            if aborted_mid_batch {
+                                break;
+                            }
+                        }
+                        drop(rx_ingest);
+                        window_sem_p2.wait_idle();
+                        Ok(())
+                    })
+                    .context("failed spawning Phase 2 wavefront dispatcher thread")?;
+
+                while let Ok(batch) = collector_rx.recv() {
+                    let InflightBatch {
+                        batch_idx,
+                        batch_desc,
+                        num_tasks,
+                        num_slots,
+                        active_windows,
+                        contig_names,
+                        stats: ingest_stats,
+                        ingest_wait_secs,
+                        dispatch_start,
+                        done_rx,
+                    } = batch;
+
+                    acc.ingest_parse_secs += ingest_stats.ingest_wall_secs;
+                    acc.total_counters.add_assign(ingest_stats.counters);
+                    let pct_before = if total_planned_windows > 0 {
+                        (acc.completed_windows as f64) * 100.0 / (total_planned_windows as f64)
+                    } else {
+                        0.0
+                    };
+
+                    if config.verbose {
+                        let wait_note = format!(", wait={:.2}s", ingest_wait_secs);
+                        eprintln!(
+                            "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Ingested {} ({} tasks) in {:.2}s{} ({}/{} active) | {}{}; genotyping & encoding...",
+                            batch_idx + 1,
+                            total_batches,
+                            pct_before,
+                            pipeline_start.elapsed().as_secs_f64(),
+                            batch_desc,
+                            num_tasks,
+                            ingest_stats.ingest_wall_secs,
+                            wait_note,
+                            active_windows,
+                            num_slots,
+                            format_ingest_diagnostics(&ingest_stats),
+                            mem_log.get(false),
+                        );
+                    }
+
+                    let mut per_slot: Vec<Option<Vec<(usize, EncodedWindowChunk)>>> =
+                        vec![None; num_slots];
+                    let mut unify_max_us = 0u64;
+                    let mut total_slices = 0usize;
+                    let mut batch_sites = 0usize;
+                    let mut received = 0usize;
+                    while received < num_slots {
+                        match done_rx.recv() {
+                            Ok(Ok(done)) => {
+                                unify_max_us = unify_max_us.max(done.unify_us);
+                                total_slices += done.chunks.len();
+                                batch_sites += done.site_count;
+                                per_slot[done.slot_idx] = Some(done.chunks);
+                                received += 1;
+                            }
+                            Ok(Err(e)) => {
+                                loop_res = Err(e);
+                                break;
+                            }
+                            Err(_) => {
+                                loop_res = Err(anyhow!(
+                                    "Phase 2 worker exited before completing batch {}",
+                                    batch_idx + 1
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    if loop_res.is_err() {
+                        abort_flag.store(true, Ordering::Relaxed);
+                        window_sem.abort();
                         break;
                     }
+
+                    let batch_geno_secs = dispatch_start.elapsed().as_secs_f64();
+                    let unify_max_ms = unify_max_us as f64 / 1000.0;
+                    acc.genotype_encode_secs += batch_geno_secs;
+                    acc.total_variant_sites += batch_sites;
+
+                    let mut chunks = Vec::with_capacity(total_slices);
+                    for slot_chunks in per_slot.into_iter().flatten() {
+                        chunks.extend(slot_chunks);
+                    }
+
+                    match batch_writer.send_or_write(WriteBatch {
+                        contig_names,
+                        chunks,
+                    }) {
+                        Ok((true, write_wait_secs, writer_q, last_writer_timing)) => {
+                            acc.completed_windows += num_slots;
+
+                            if config.verbose {
+                                let pct_after = if total_planned_windows > 0 {
+                                    (acc.completed_windows as f64) * 100.0
+                                        / (total_planned_windows as f64)
+                                } else {
+                                    100.0
+                                };
+                                eprintln!(
+                                    "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Completed {}: geno={:.2}s (unify_max={:.0}ms, slices={}), write_wait={:.2}s (q={}/{}, prev_writer={:.1}ms (idx={:.1} write={:.1} reclaim={:.1})) | +{} sites (total: {} sites){}",
+                                    batch_idx + 1,
+                                    total_batches,
+                                    pct_after,
+                                    pipeline_start.elapsed().as_secs_f64(),
+                                    batch_desc,
+                                    batch_geno_secs,
+                                    unify_max_ms,
+                                    total_slices,
+                                    write_wait_secs,
+                                    writer_q,
+                                    ASYNC_WRITER_QUEUE_DEPTH,
+                                    last_writer_timing.total_us() as f64 / 1000.0,
+                                    last_writer_timing.idx_us as f64 / 1000.0,
+                                    last_writer_timing.write_us as f64 / 1000.0,
+                                    last_writer_timing.reclaim_us as f64 / 1000.0,
+                                    batch_sites,
+                                    acc.total_variant_sites,
+                                    mem_log.get(batch_idx + 1 == total_batches),
+                                );
+                            }
+                        }
+                        Ok((false, _, _, _)) => {
+                            abort_flag.store(true, Ordering::Relaxed);
+                            window_sem.abort();
+                            break;
+                        }
+                        Err(e) => {
+                            loop_res = Err(e);
+                            abort_flag.store(true, Ordering::Relaxed);
+                            window_sem.abort();
+                            break;
+                        }
+                    }
                 }
+
+                drop(collector_rx);
+                let p2_res = p2_handle
+                    .join()
+                    .expect("Phase 2 wavefront dispatcher thread panicked");
+                let writer_res = batch_writer.finish();
+                let ingest_res = ingest_handle
+                    .join()
+                    .expect("background ingest thread panicked");
+                let writer_secs = writer_res?;
+                loop_res?;
+                p2_res?;
+                ingest_res?;
+                Ok(writer_secs)
+            } else {
+                loop {
+                    let t_wait = Instant::now();
+                    let Ok(ingested) = rx_ingest.recv() else {
+                        break;
+                    };
+                    let ingest_wait_secs = t_wait.elapsed().as_secs_f64();
+                    match process_in_memory_batch(
+                        ingested,
+                        ingest_wait_secs,
+                        &mut batch_writer,
+                        &mut acc,
+                        &mut mem_log,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => {
+                            loop_res = Err(e);
+                            break;
+                        }
+                    }
+                }
+                drop(rx_ingest);
+                let writer_res = batch_writer.finish();
+                let ingest_res = ingest_handle
+                    .join()
+                    .expect("background ingest thread panicked");
+                let writer_secs = writer_res?;
+                loop_res?;
+                ingest_res?;
+                Ok(writer_secs)
             }
-            drop(rx_ingest);
-            let writer_res = batch_writer.finish();
-            let ingest_res = ingest_handle
-                .join()
-                .expect("background ingest thread panicked");
-            let writer_secs = writer_res?;
-            loop_res?;
-            ingest_res?;
-            Ok(writer_secs)
         } else {
             let mut sample_ewma_ns = vec![0u64; cohort.samples.len()];
             let mut streams = if use_stream {
@@ -4205,5 +4643,96 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
             auto_memtable_mb_with_limit(4000, 25_000, Some(64 * 1024 * 1024 * 1024)),
             512
         );
+    }
+
+    #[test]
+    fn test_wavefront_matches_sync_across_many_batches_and_windows() -> Result<()> {
+        let dir = tempdir()?;
+        let s1_path = dir.path().join("S1.g.vcf.gz");
+        let s2_path = dir.path().join("S2.g.vcf.gz");
+
+        let mut s1 = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=200000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+        );
+        let mut s2 = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=200000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2\n",
+        );
+
+        let mut cur = 1u32;
+        for w in 0..16u32 {
+            let var_pos = cur + 200 + (w * 37);
+            if w % 3 != 1 {
+                if var_pos > cur {
+                    s1.push_str(&format!(
+                        "chr1\t{}\t.\tA\t<*>\t0\t.\tEND={}\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:45:24:26:0,50,500\n",
+                        cur, var_pos - 1
+                    ));
+                }
+                s1.push_str(&format!(
+                    "chr1\t{}\t.\tC\tT,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:500,0,480,550,530,990\n",
+                    var_pos
+                ));
+                cur = var_pos + 1;
+            }
+            let block_end = (w + 1) * 10_000;
+            if cur <= block_end {
+                s1.push_str(&format!(
+                    "chr1\t{}\t.\tG\t<*>\t0\t.\tEND={}\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:45:24:26:0,50,500\n",
+                    cur, block_end
+                ));
+                cur = block_end + 1;
+            }
+        }
+        s2.push_str(
+            "chr1\t1\t.\tA\t<*>\t0\t.\tEND=160000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:42:22:24:0,48,480\n",
+        );
+
+        write_indexed_gvcf_from_str(&s1_path, &s1)?;
+        write_indexed_gvcf_from_str(&s2_path, &s2)?;
+
+        let run_bcf = |name: &str, io_config: IoConfig| -> Result<(Vec<u8>, MergeStats)> {
+            let out_path = dir.path().join(name);
+            let cfg = MergeConfig {
+                input_gvcfs: vec![s1_path.clone(), s2_path.clone()],
+                output_vcf: out_path.clone(),
+                base_pvcf: None,
+                index_format: OutputIndexFormat::Csi,
+                target_regions: None,
+                ploidy_config: PloidyConfig::new(),
+                filter_config: FilterConfig::default(),
+                macro_region_size: 40_000,
+                window_size: 10_000,
+                max_memtable_mb: 32,
+                verbose: false,
+                io_config,
+            };
+            let stats = run_merge_pipeline(&cfg)?;
+            let mut reader = bgzf::io::Reader::new(File::open(&out_path)?);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            Ok((bytes, stats))
+        };
+
+        let sync_cfg = IoConfig {
+            prefetch_batches: 0,
+            async_writer: false,
+            ..IoConfig::default()
+        };
+        let wavefront_shared_cfg = IoConfig {
+            prefetch_batches: 1,
+            async_writer: true,
+            io_threads: None,
+            compute_threads: None,
+            ..IoConfig::default()
+        };
+
+        let (sync_bytes, sync_stats) = run_bcf("sync.bcf", sync_cfg)?;
+        let (wf_bytes, wf_stats) = run_bcf("wavefront.bcf", wavefront_shared_cfg)?;
+        assert_eq!(sync_bytes, wf_bytes);
+        assert_eq!(sync_stats.total_variant_sites, wf_stats.total_variant_sites);
+        assert!(sync_stats.total_variant_sites > 0);
+        assert!(!IoConfig::default().output_sync_file_range);
+
+        Ok(())
     }
 }

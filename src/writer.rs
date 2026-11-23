@@ -1410,7 +1410,7 @@ pub(crate) const SITE_PAR_CHUNK_SIZE: usize = 256;
 
 #[inline]
 pub(crate) fn adaptive_site_par_chunk_size(num_samples: usize) -> usize {
-    let raw = 1_048_576usize / (num_samples.max(1).saturating_mul(20));
+    let raw = 2_097_152usize / (num_samples.max(1).saturating_mul(20));
     let aligned = (raw / 32).max(1) * 32;
     aligned.clamp(32, SITE_PAR_CHUNK_SIZE)
 }
@@ -1931,13 +1931,13 @@ impl CohortVcfWriter {
             last_sync_offset: 0,
             last_evict_offset: 0,
             last_sweep_offset: 0,
-            output_sync_file_range: true,
+            output_sync_file_range: false,
             indexer,
         })
     }
 
     /// Configures whether output page cache reclamation initiates `sync_file_range(SYNC_FILE_RANGE_WRITE)`
-    /// every 32 MiB on Linux (default `true`).
+    /// every 32 MiB on Linux (default `false`).
     #[inline]
     pub fn set_output_sync_file_range(&mut self, enabled: bool) {
         self.output_sync_file_range = enabled;
@@ -2723,8 +2723,10 @@ mod tests {
         assert_eq!(adaptive_site_par_chunk_size(1), 256);
         assert_eq!(adaptive_site_par_chunk_size(10), 256);
         assert_eq!(adaptive_site_par_chunk_size(100), 256);
-        assert_eq!(adaptive_site_par_chunk_size(365), 128);
-        assert_eq!(adaptive_site_par_chunk_size(1000), 32);
+        assert_eq!(adaptive_site_par_chunk_size(365), 256);
+        assert_eq!(adaptive_site_par_chunk_size(500), 192);
+        assert_eq!(adaptive_site_par_chunk_size(1000), 96);
+        assert_eq!(adaptive_site_par_chunk_size(2000), 32);
         assert_eq!(adaptive_site_par_chunk_size(5000), 32);
     }
 
@@ -2747,7 +2749,7 @@ mod tests {
         let samples: Vec<String> = (0..num_samples).map(|i| format!("S{i:04}")).collect();
         let make_rec = |pos: u32, gq_base: u8| -> MergedSiteRecord {
             let mut cols = SampleColumns::with_capacity(num_samples, 1);
-            cols.prepare_for_site(num_samples, 1);
+            cols.prepare_for_site(num_samples, 1, false);
             for i in 0..num_samples {
                 if i == 0 {
                     cols.gt0[i] = GenotypeAllele::REF;

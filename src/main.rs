@@ -160,7 +160,11 @@ struct Cli {
     #[arg(long = "no-async-writer")]
     no_async_writer: bool,
 
-    /// Disable synchronous `sync_file_range(SYNC_FILE_RANGE_WRITE)` calls on the output writer.
+    /// Enable synchronous `sync_file_range(SYNC_FILE_RANGE_WRITE)` calls every 32 MiB on Linux.
+    #[arg(long = "output-sync-file-range", conflicts_with = "no_output_sync_file_range")]
+    output_sync_file_range: bool,
+
+    /// Legacy compatibility flag: synchronous `sync_file_range` is already disabled by default.
     #[arg(long = "no-output-sync-file-range")]
     no_output_sync_file_range: bool,
 
@@ -303,7 +307,7 @@ fn main() -> Result<()> {
             prefetch_batches: cli.prefetch_batches,
             async_writer: !cli.no_async_writer,
             compression_level: cli.compression_level,
-            output_sync_file_range: !cli.no_output_sync_file_range,
+            output_sync_file_range: cli.output_sync_file_range && !cli.no_output_sync_file_range,
             input_fadvise_random: cli.input_fadvise_random,
         },
     };
@@ -532,6 +536,7 @@ mod tests {
         assert_eq!(cli_default.read_ahead_blocks, None);
         assert_eq!(cli_default.prefetch_batches, 1);
         assert!(!cli_default.no_async_writer);
+        assert!(!cli_default.output_sync_file_range);
         assert!(!cli_default.no_output_sync_file_range);
         assert!(!cli_default.input_fadvise_random);
         assert_eq!(cli_default.compression_level, 4);
@@ -590,6 +595,26 @@ mod tests {
             "6",
         ]);
         assert_eq!(cli_alias.compression_level, 6);
+
+        let cli_sfr = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.bcf",
+            "--output-sync-file-range",
+        ]);
+        assert!(cli_sfr.output_sync_file_range);
+        assert!(!cli_sfr.no_output_sync_file_range);
+
+        assert!(Cli::try_parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.bcf",
+            "--output-sync-file-range",
+            "--no-output-sync-file-range",
+        ])
+        .is_err());
 
         assert!(Cli::try_parse_from([
             "globster",

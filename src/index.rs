@@ -22,7 +22,7 @@ use rayon::prelude::*;
 use crate::parser::{
     ParsedGvcfRecord, RegionWindowPacker, find_byte, parse_gvcf_line_after_chrom,
     parse_gvcf_line_after_chrom_non_canonical, try_parse_canonical_ref_block_after_chrom,
-    try_parse_canonical_ref_block_after_chrom_no_cr,
+    try_parse_canonical_ref_block_after_chrom_no_cr, try_parse_canonical_ref_block_from_stream,
 };
 use crate::schema::{PackedWindowBuffer, RefBlock, VariantRecord};
 
@@ -2283,6 +2283,8 @@ fn strip_contig_tab_fast<'a>(line: &'a [u8], contig_with_tab: &[u8]) -> Option<&
         4 => line[0..4] == contig_with_tab[0..4],
         5 => line[0..4] == contig_with_tab[0..4] && line[4] == contig_with_tab[4],
         6 => line[0..4] == contig_with_tab[0..4] && line[4..6] == contig_with_tab[4..6],
+        7..=8 => line[0..4] == contig_with_tab[0..4] && line[n - 4..n] == contig_with_tab[n - 4..n],
+        9..=16 => line[0..8] == contig_with_tab[0..8] && line[n - 8..n] == contig_with_tab[n - 8..n],
         _ => &line[..n] == contig_with_tab,
     };
     if matched { Some(&line[n..]) } else { None }
@@ -2699,7 +2701,33 @@ impl<'a> SampleStreamState<'a> {
             }
 
             let mut stopped = false;
-            while let Some(rel_nl) = memchr::memchr(b'\n', &avail[pos..]) {
+            while pos < avail.len() {
+                if let Some(after_chrom) =
+                    strip_contig_tab_fast(&avail[pos..], contig_with_tab)
+                    && let Some((rb, consumed)) =
+                        try_parse_canonical_ref_block_from_stream(after_chrom)
+                {
+                    pos += contig_with_tab.len() + consumed;
+                    if rb.start > sub_end {
+                        self.pending = Some(PendingRecord::RefBlock {
+                            chrom: contig_name.to_string(),
+                            block: rb,
+                        });
+                        stopped = true;
+                        break;
+                    }
+                    if rb.end > sub_end {
+                        self.carryover_ref_blocks.push((contig_name.to_string(), rb));
+                    }
+                    if rb.end >= sub_start {
+                        packer.push_ref_block(rb);
+                    }
+                    continue;
+                }
+
+                let Some(rel_nl) = memchr::memchr(b'\n', &avail[pos..]) else {
+                    break;
+                };
                 let nl_idx = pos + rel_nl;
                 let raw = &avail[pos..nl_idx];
                 pos = nl_idx + 1;
@@ -3298,5 +3326,37 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_strip_contig_tab_fast_all_lengths() {
+        for len in 1..=20 {
+            let name: String = (0..len).map(|i| (b'a' + (i as u8 % 26)) as char).collect();
+            let contig_with_tab = format!("{name}\t");
+            let mut matching = contig_with_tab.clone();
+            matching.push_str("100\t.");
+            assert_eq!(
+                strip_contig_tab_fast(matching.as_bytes(), contig_with_tab.as_bytes()),
+                Some(b"100\t.".as_slice()),
+                "expected match for len={len}"
+            );
+
+            // Mutate every single byte position in prefix (including the trailing tab) to ensure exact mismatch
+            for bad_pos in 0..contig_with_tab.len() {
+                let mut mismatch = matching.as_bytes().to_vec();
+                mismatch[bad_pos] ^= 0x01;
+                assert_eq!(
+                    strip_contig_tab_fast(&mismatch, contig_with_tab.as_bytes()),
+                    None,
+                    "expected mismatch at pos={bad_pos} for len={len}"
+                );
+            }
+
+            // Shorter line than prefix
+            assert_eq!(
+                strip_contig_tab_fast(&matching.as_bytes()[..contig_with_tab.len() - 1], contig_with_tab.as_bytes()),
+                None
+            );
+        }
     }
 }

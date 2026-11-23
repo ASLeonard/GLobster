@@ -249,6 +249,19 @@ fn parse_u32_delim(rem: &mut &[u8], delim: u8) -> (bool, Option<u32>) {
     parse_u32_delim_slow(rem, delim)
 }
 
+/// Parses 8 consecutive ASCII digits `'0'..='9'` packed in little-endian `chunk_le` into `0..=99_999_999`.
+#[inline(always)]
+fn parse_8_digits_swar(chunk_le: u64) -> Option<u64> {
+    let lo = chunk_le.wrapping_sub(0x3030_3030_3030_3030);
+    let hi = chunk_le.wrapping_add(0x4646_4646_4646_4646);
+    if ((lo | hi) & 0x8080_8080_8080_8080) != 0 {
+        return None;
+    }
+    let v = (lo.wrapping_mul(10).wrapping_add(lo >> 8)) & 0x00FF_00FF_00FF_00FF;
+    let v = (v.wrapping_mul(100).wrapping_add(v >> 16)) & 0x0000_FFFF_0000_FFFF;
+    Some((v.wrapping_mul(10_000).wrapping_add(v >> 32)) & 0x0000_0000_FFFF_FFFF)
+}
+
 /// Fast-path parser for a tab-terminated unsigned integer (`POS` / `END`) up to 17 digits.
 /// Returns `None` on any non-canonical syntax so callers fall back to `parse_gvcf_line_after_chrom`.
 #[inline(always)]
@@ -256,6 +269,19 @@ fn parse_u32_tab_fast(rem: &mut &[u8]) -> Option<u32> {
     let bytes = *rem;
     if bytes.is_empty() {
         return None;
+    }
+    if bytes.len() >= 10
+        && let Some(v8) = parse_8_digits_swar(u64::from_le_bytes(bytes[0..8].try_into().unwrap()))
+    {
+        if bytes[8] == b'\t' {
+            *rem = &bytes[9..];
+            return Some(v8 as u32);
+        }
+        let d8 = bytes[8].wrapping_sub(b'0');
+        if d8 <= 9 && bytes[9] == b'\t' {
+            *rem = &bytes[10..];
+            return Some((v8 * 10 + d8 as u64) as u32);
+        }
     }
     let first_d = bytes[0].wrapping_sub(b'0');
     if first_d > 9 {
@@ -474,6 +500,106 @@ pub fn try_parse_canonical_ref_block_after_chrom_no_cr(mut rem: &[u8]) -> Option
         }
         if eq_bytes_19(r, b"GT:DP:GQ:MIN_DP:PL\t") {
             return Some(parse_ref_block_dp(pos, end, FilterStatus::Pass, &r[19..]));
+        }
+    }
+    None
+}
+
+/// Fast-parses a canonical DeepVariant `<*>` reference block (`ID=.`, 1-bp `REF`, `ALT=<*>`,
+/// `QUAL=0`, `FILTER=.`, `INFO=END=<u32>`, canonical `FORMAT`) directly from an un-split stream buffer
+/// (positioned immediately after `CHROM\t`), returning `(RefBlock, bytes_consumed_including_eol)` or
+/// `None` if non-canonical, incomplete, or containing rare fields (calling back to `memchr` + general path).
+#[inline(always)]
+pub fn try_parse_canonical_ref_block_from_stream(buf: &[u8]) -> Option<(RefBlock, usize)> {
+    let mut r = buf;
+    let pos = parse_u32_tab_fast(&mut r)?;
+    if r.len() >= 16
+        && r[0] == b'.'
+        && r[1] == b'\t'
+        && r[2] != b'\n'
+        && r[2] != b'\r'
+        && r[3] == b'\t'
+        && r[4..8] == *b"<*>\t"
+        && r[8..16] == *b"0\t.\tEND="
+    {
+        r = &r[16..];
+        let end = parse_u32_tab_fast(&mut r)?;
+        if eq_bytes_23(r, b"GT:GQ:MIN_DP:MED_DP:PL\t") {
+            r = &r[23..];
+            let mut flags = consume_ref_block_gt_stream(&mut r)?;
+            let gq = parse_u8_colon_stream(&mut r)?;
+            flags |= REF_FLAG_HAS_GQ;
+            let min_dp = parse_u16_colon_stream(&mut r)?;
+            let dp = parse_u16_colon_stream(&mut r)?;
+            let (pl_00, pl_01, pl_11, pl_consumed) = parse_ref_block_pl_eol(r)?;
+            let consumed = (buf.len() - r.len()) + pl_consumed;
+            return Some((
+                RefBlock::new_with_pl00(
+                    pos,
+                    end,
+                    dp,
+                    min_dp,
+                    pl_00,
+                    pl_01,
+                    pl_11,
+                    gq,
+                    flags,
+                    FilterStatus::Pass,
+                    None,
+                ),
+                consumed,
+            ));
+        }
+        if eq_bytes_16(r, b"GT:GQ:MIN_DP:PL\t") {
+            r = &r[16..];
+            let mut flags = consume_ref_block_gt_stream(&mut r)?;
+            let gq = parse_u8_colon_stream(&mut r)?;
+            flags |= REF_FLAG_HAS_GQ;
+            let min_dp = parse_u16_colon_stream(&mut r)?;
+            let (pl_00, pl_01, pl_11, pl_consumed) = parse_ref_block_pl_eol(r)?;
+            let consumed = (buf.len() - r.len()) + pl_consumed;
+            return Some((
+                RefBlock::new_with_pl00(
+                    pos,
+                    end,
+                    min_dp,
+                    min_dp,
+                    pl_00,
+                    pl_01,
+                    pl_11,
+                    gq,
+                    flags,
+                    FilterStatus::Pass,
+                    None,
+                ),
+                consumed,
+            ));
+        }
+        if eq_bytes_19(r, b"GT:DP:GQ:MIN_DP:PL\t") {
+            r = &r[19..];
+            let mut flags = consume_ref_block_gt_stream(&mut r)?;
+            let dp = parse_u16_colon_stream(&mut r)?;
+            let gq = parse_u8_colon_stream(&mut r)?;
+            flags |= REF_FLAG_HAS_GQ;
+            let min_dp = parse_u16_colon_stream(&mut r)?;
+            let (pl_00, pl_01, pl_11, pl_consumed) = parse_ref_block_pl_eol(r)?;
+            let consumed = (buf.len() - r.len()) + pl_consumed;
+            return Some((
+                RefBlock::new_with_pl00(
+                    pos,
+                    end,
+                    dp,
+                    min_dp,
+                    pl_00,
+                    pl_01,
+                    pl_11,
+                    gq,
+                    flags,
+                    FilterStatus::Pass,
+                    None,
+                ),
+                consumed,
+            ));
         }
     }
     None
@@ -781,6 +907,205 @@ fn parse_ref_block_pl_slow(mut pl_b: &[u8], is_haploid: bool) -> (u16, u16, u16)
         None => 0,
     };
     (pl_00, pl_01, pl_11)
+}
+
+#[inline(always)]
+fn parse_u8_colon_stream(rem: &mut &[u8]) -> Option<u8> {
+    let b = *rem;
+    let len = b.len();
+    if len >= 2 {
+        let d0 = b[0].wrapping_sub(b'0');
+        if d0 <= 9 {
+            if b[1] == b':' {
+                *rem = &b[2..];
+                return Some(d0);
+            }
+            if len >= 3 {
+                let d1 = b[1].wrapping_sub(b'0');
+                if d1 <= 9 {
+                    let v2 = d0 * 10 + d1;
+                    if b[2] == b':' {
+                        *rem = &b[3..];
+                        return Some(v2);
+                    }
+                    if len >= 4 && b[3] == b':' {
+                        let d2 = b[2].wrapping_sub(b'0');
+                        if d2 <= 9 {
+                            let v3 = (v2 as u16) * 10 + (d2 as u16);
+                            *rem = &b[4..];
+                            return Some(v3.min(u8::MAX as u16) as u8);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn parse_u16_colon_stream(rem: &mut &[u8]) -> Option<u16> {
+    let b = *rem;
+    let len = b.len();
+    if len >= 2 {
+        let d0 = b[0].wrapping_sub(b'0');
+        if d0 <= 9 {
+            if b[1] == b':' {
+                *rem = &b[2..];
+                return Some(d0 as u16);
+            }
+            if len >= 3 {
+                let d1 = b[1].wrapping_sub(b'0');
+                if d1 <= 9 {
+                    let v2 = (d0 as u16) * 10 + (d1 as u16);
+                    if b[2] == b':' {
+                        *rem = &b[3..];
+                        return Some(v2);
+                    }
+                    if len >= 4 {
+                        let d2 = b[2].wrapping_sub(b'0');
+                        if d2 <= 9 {
+                            let v3 = v2 * 10 + (d2 as u16);
+                            if b[3] == b':' {
+                                *rem = &b[4..];
+                                return Some(v3);
+                            }
+                            if len >= 5 && b[4] == b':' {
+                                let d3 = b[3].wrapping_sub(b'0');
+                                if d3 <= 9 {
+                                    *rem = &b[5..];
+                                    return Some(v3 * 10 + (d3 as u16));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn parse_two_u16_comma_eol(bytes: &[u8]) -> Option<(u16, u16, usize)> {
+    let len = bytes.len();
+    if len < 4 {
+        return None;
+    }
+    let d0 = bytes[0].wrapping_sub(b'0');
+    if d0 > 9 {
+        return None;
+    }
+    let (v1, off) = if bytes[1] == b',' {
+        (d0 as u16, 2usize)
+    } else {
+        let d1 = bytes[1].wrapping_sub(b'0');
+        if d1 > 9 {
+            return None;
+        }
+        let v2 = (d0 as u16) * 10 + (d1 as u16);
+        if bytes[2] == b',' {
+            (v2, 3usize)
+        } else {
+            let d2 = bytes[2].wrapping_sub(b'0');
+            if d2 > 9 {
+                return None;
+            }
+            let v3 = v2 * 10 + (d2 as u16);
+            if bytes[3] == b',' {
+                (v3, 4usize)
+            } else if len >= 6 {
+                let d3 = bytes[3].wrapping_sub(b'0');
+                if d3 > 9 || bytes[4] != b',' {
+                    return None;
+                }
+                (v3 * 10 + (d3 as u16), 5usize)
+            } else {
+                return None;
+            }
+        }
+    };
+
+    let rem = &bytes[off..];
+    if rem.len() < 2 {
+        return None;
+    }
+    let a0 = rem[0].wrapping_sub(b'0');
+    if a0 > 9 {
+        return None;
+    }
+    let (v2, end_off) = if rem[1] == b'\n' {
+        (a0 as u16, 2usize)
+    } else if rem[1] == b'\r' && rem.len() >= 3 && rem[2] == b'\n' {
+        (a0 as u16, 3usize)
+    } else {
+        let a1 = rem[1].wrapping_sub(b'0');
+        if a1 > 9 {
+            return None;
+        }
+        let w2 = (a0 as u16) * 10 + (a1 as u16);
+        if rem.len() < 3 {
+            return None;
+        }
+        if rem[2] == b'\n' {
+            (w2, 3usize)
+        } else if rem[2] == b'\r' && rem.len() >= 4 && rem[3] == b'\n' {
+            (w2, 4usize)
+        } else {
+            let a2 = rem[2].wrapping_sub(b'0');
+            if a2 > 9 {
+                return None;
+            }
+            let w3 = w2 * 10 + (a2 as u16);
+            if rem.len() < 4 {
+                return None;
+            }
+            if rem[3] == b'\n' {
+                (w3, 4usize)
+            } else if rem[3] == b'\r' && rem.len() >= 5 && rem[4] == b'\n' {
+                (w3, 5usize)
+            } else {
+                let a3 = rem[3].wrapping_sub(b'0');
+                if a3 > 9 || rem.len() < 5 {
+                    return None;
+                }
+                let w4 = w3 * 10 + (a3 as u16);
+                if rem[4] == b'\n' {
+                    (w4, 5usize)
+                } else if rem[4] == b'\r' && rem.len() >= 6 && rem[5] == b'\n' {
+                    (w4, 6usize)
+                } else {
+                    return None;
+                }
+            }
+        }
+    };
+    Some((v1, v2, off + end_off))
+}
+
+#[inline(always)]
+fn parse_ref_block_pl_eol(bytes: &[u8]) -> Option<(u16, u16, u16, usize)> {
+    if bytes.len() >= 6 && bytes[0] == b'0' && bytes[1] == b',' {
+        let (pl_01, pl_11, c) = parse_two_u16_comma_eol(&bytes[2..])?;
+        return Some((0, pl_01, pl_11, 2 + c));
+    }
+    None
+}
+
+#[inline(always)]
+fn consume_ref_block_gt_stream(rem: &mut &[u8]) -> Option<u8> {
+    let b = *rem;
+    if b.len() >= 4 && b[3] == b':' {
+        if &b[..3] == b"0/0" {
+            *rem = &b[4..];
+            return Some(0);
+        }
+        if &b[..3] == b"./." {
+            *rem = &b[4..];
+            return Some(REF_FLAG_MISSING_GT);
+        }
+    }
+    None
 }
 
 #[inline(always)]
@@ -1185,20 +1510,24 @@ pub struct RegionWindowPacker {
     variant_cap_hint: usize,
 }
 
+/// Compares all non-coordinate `RefBlock` attributes via fixed-width integer loads
+/// while ignoring the trailing 3 `reserved` padding bytes (avoiding `libc::memcmp`).
+#[inline(always)]
+fn ref_block_attrs_equal(a: &RefBlock, b: &RefBlock) -> bool {
+    let ab = bytemuck::bytes_of(a);
+    let bb = bytemuck::bytes_of(b);
+    u64::from_ne_bytes(ab[8..16].try_into().unwrap())
+        == u64::from_ne_bytes(bb[8..16].try_into().unwrap())
+        && u64::from_ne_bytes(ab[16..24].try_into().unwrap())
+            == u64::from_ne_bytes(bb[16..24].try_into().unwrap())
+        && a.filter == b.filter
+}
+
 #[inline(always)]
 fn push_or_coalesce_ref_block(blocks: &mut Vec<RefBlock>, sub_block: RefBlock, cap_hint: usize) {
     match blocks.last_mut() {
         Some(last) => {
-            if last.end.saturating_add(1) == sub_block.start
-                && last.gq == sub_block.gq
-                && last.min_dp == sub_block.min_dp
-                && last.dp == sub_block.dp
-                && last.pl_01 == sub_block.pl_01
-                && last.pl_11 == sub_block.pl_11
-                && last.pl_00 == sub_block.pl_00
-                && last.flags == sub_block.flags
-                && last.filter == sub_block.filter
-                && last.ps == sub_block.ps
+            if last.end.saturating_add(1) == sub_block.start && ref_block_attrs_equal(last, &sub_block)
             {
                 last.end = sub_block.end;
                 return;
@@ -1620,5 +1949,98 @@ mod tests {
         assert_eq!(windows[1].1.ref_blocks.len(), 1);
         assert_eq!(windows[1].1.ref_blocks[0].start, 100_001);
         assert_eq!(windows[1].1.ref_blocks[0].end, 101_000);
+    }
+
+    #[test]
+    fn test_swar_parse_u32_tab_fast_and_stream_canonical_ref_block() {
+        // Test SWAR 8-digit helper across all 256 byte values at every lane position
+        assert_eq!(parse_8_digits_swar(u64::from_le_bytes(*b"00000000")), Some(0));
+        assert_eq!(
+            parse_8_digits_swar(u64::from_le_bytes(*b"99999999")),
+            Some(99_999_999)
+        );
+        assert_eq!(
+            parse_8_digits_swar(u64::from_le_bytes(*b"12345678")),
+            Some(12_345_678)
+        );
+        for lane in 0..8 {
+            for b in 0u8..=255 {
+                let mut bytes = *b"12345678";
+                bytes[lane] = b;
+                let res = parse_8_digits_swar(u64::from_le_bytes(bytes));
+                if b.is_ascii_digit() {
+                    assert!(res.is_some(), "expected Some for lane={lane}, byte={b:#x}");
+                } else {
+                    assert_eq!(res, None, "expected None for lane={lane}, byte={b:#x}");
+                }
+            }
+        }
+
+        // Test `parse_u32_tab_fast` across 1..=12 digits (below, at, and above SWAR threshold)
+        for &(val_str, expected) in &[
+            ("1\trest", Some((1u32, "rest"))),
+            ("9999999\trest", Some((9_999_999, "rest"))),
+            ("10000000\trest", Some((10_000_000, "rest"))),
+            ("99999999\trest", Some((99_999_999, "rest"))),
+            ("123456789\trest", Some((123_456_789, "rest"))),
+            ("158534110\trest", Some((158_534_110, "rest"))),
+            ("4294967295\trest", Some((u32::MAX, "rest"))),
+            ("99999999999\trest", Some((u32::MAX, "rest"))),
+            ("1234567890", None),
+            ("1234a678\trest", None),
+        ] {
+            let mut rem = val_str.as_bytes();
+            let got = parse_u32_tab_fast(&mut rem);
+            match expected {
+                Some((v, r)) => {
+                    assert_eq!(got, Some(v), "for input {val_str:?}");
+                    assert_eq!(rem, r.as_bytes());
+                }
+                None => assert_eq!(got, None, "for input {val_str:?}"),
+            }
+        }
+
+        // Test single-pass stream canonical parser across all 3 canonical FORMATs, \n & \r\n, multi-line
+        let lines = concat!(
+            "10000001\t.\tT\t<*>\t0\t.\tEND=10000495\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:28:30:0,60,599\n",
+            "10000496\t.\tA\t<*>\t0\t.\tEND=123456789\tGT:GQ:MIN_DP:PL\t./.:0:448:0,0,0\r\n",
+            "5\t.\tC\t<*>\t0\t.\tEND=9\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:28:0,60,599\n",
+        );
+        let mut cursor = lines.as_bytes();
+        while !cursor.is_empty() {
+            let nl = cursor.iter().position(|&b| b == b'\n').unwrap();
+            let line_no_nl = &cursor[..nl];
+            let expected = try_parse_canonical_ref_block_after_chrom(line_no_nl).unwrap();
+            let (got, consumed) =
+                try_parse_canonical_ref_block_from_stream(cursor).expect("stream fast path");
+            assert_eq!(got, expected);
+            assert_eq!(consumed, nl + 1);
+            cursor = &cursor[consumed..];
+        }
+
+        // Non-canonical / edge cases MUST return None without reading past line end
+        for bad in [
+            // Truncated before newline (including trailing \r without \n)
+            &b"10001\t.\tT\t<*>\t0\t.\tEND=10495\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:28:30:0,60,599"[..],
+            b"10001\t.\tT\t<*>\t0\t.\tEND=10495\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:28:30:0,60,599\r",
+            // Missing field (.) in numeric slot on line 1 must NOT scan across newline to next line's ':'!
+            b"10001\t.\tC\t<*>\t0\t.\tEND=10495\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:.:.:20:0,60,600\n0:0:0\n",
+            // Phased / haploid / non-0 PL[0] / extra PS field / variant
+            b"10001\t.\tC\t<*>\t0\t.\tEND=10495\tGT:GQ:MIN_DP:MED_DP:PL\t0|0:50:28:30:0,60,599\n",
+            b"10001\t.\tC\t<*>\t0\t.\tEND=10495\tGT:GQ:MIN_DP:MED_DP:PL\t0:45:18:19:0,990,990\n",
+            b"10001\t.\tG\t<*>\t0\t.\tEND=10495\tGT:GQ:MIN_DP:MED_DP:PL\t./.:0:448:448:29,0,2369\n",
+            b"10001\t.\tT\t<*>\t0\t.\tEND=10495\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:28:0,60,599:100\n",
+            b"10001\t.\tA\tG,<*>\t30\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:20:10,10,0:0.5,0:300,0,300,300,300,300\n",
+        ] {
+            assert_eq!(try_parse_canonical_ref_block_from_stream(bad), None, "expected None for {:?}", String::from_utf8_lossy(bad));
+        }
+
+        // Verify ref_block_attrs_equal ignores reserved bytes
+        let a = RefBlock::new(1, 50, 25, 45, 450, 45, 0);
+        let mut b = a;
+        b.reserved = [0xAA, 0xBB, 0xCC];
+        assert!(ref_block_attrs_equal(&a, &b));
+        b.filter = FilterStatus::LowQual as u8;
+        assert!(!ref_block_attrs_equal(&a, &b));
     }
 }
