@@ -1335,12 +1335,13 @@ pub fn read_sample_sub_region(
         target_intervals,
         PREAD_BUF_CAP,
         None,
+        BgzfDecoder::default(),
     )?;
     Ok(windows)
 }
 
 /// Variant of [`read_sample_sub_region`] with configurable read-ahead buffer size,
-/// optional concurrency limiter, and returned [`IoCounters`].
+/// optional concurrency limiter, BGZF inflation backend, and returned [`IoCounters`].
 #[allow(clippy::too_many_arguments)]
 pub fn read_sample_sub_region_with_options(
     sample: &SampleDataset,
@@ -1351,6 +1352,7 @@ pub fn read_sample_sub_region_with_options(
     target_intervals: Option<&[TargetInterval]>,
     buf_cap: usize,
     limiter: Option<&ReadLimiter>,
+    bgzf_decoder: BgzfDecoder,
 ) -> Result<(Vec<(u32, PackedWindowBuffer)>, IoCounters)> {
     let target_intervals = target_intervals.map(|intervals| {
         let mut sorted = intervals.to_vec();
@@ -1389,7 +1391,7 @@ pub fn read_sample_sub_region_with_options(
     }
 
     let pread_reader = PreadFileReader::from_sample_with_options(sample, buf_cap, limiter)?;
-    let mut reader = FastBgzfReader::new(pread_reader);
+    let mut reader = FastBgzfReader::new_with_decoder(pread_reader, bgzf_decoder);
     let mut packer = RegionWindowPacker::new(sub_start, sub_end, window_size);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
     let contig_bytes = contig_name.as_bytes();
@@ -1980,9 +1982,31 @@ trait BufferedByteSource: Read + Seek {
     fn consume_compressed(&mut self, amt: usize);
 }
 
+/// Backend implementation used to inflate raw DEFLATE payloads inside BGZF frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BgzfDecoder {
+    Libdeflate,
+    #[default]
+    Sirocco,
+}
+
+impl BgzfDecoder {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Libdeflate => "libdeflate",
+            Self::Sirocco => "sirocco",
+        }
+    }
+}
+
 thread_local! {
     static BGZF_DECOMPRESSOR: RefCell<libdeflater::Decompressor> =
         RefCell::new(libdeflater::Decompressor::new());
+    static SIROCCO_DECOMPRESSOR: RefCell<Box<sirocco::inflate::Decoder>> =
+        RefCell::new(Box::new(sirocco::inflate::Decoder::new(
+            sirocco::Format::Deflate,
+        )));
 }
 
 const FAST_BGZF_HEADER_SIZE: usize = 18;
@@ -2023,7 +2047,11 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool
 }
 
 #[inline]
-fn decode_bgzf_frame_slice(frame: &[u8], dst_full: &mut [u8; FAST_BGZF_MAX_ISIZE]) -> io::Result<usize> {
+fn decode_bgzf_frame_slice(
+    frame: &[u8],
+    dst_full: &mut [u8; FAST_BGZF_MAX_ISIZE],
+    decoder: BgzfDecoder,
+) -> io::Result<usize> {
     if frame.len() < FAST_BGZF_MIN_FRAME_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2041,12 +2069,29 @@ fn decode_bgzf_frame_slice(frame: &[u8], dst_full: &mut [u8; FAST_BGZF_MAX_ISIZE
         ));
     }
     let dst = &mut dst_full[..isize];
-    let decoded = BGZF_DECOMPRESSOR
-        .with(|cell| {
-            cell.borrow_mut()
-                .deflate_decompress(cdata, dst)
-        })
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let decoded = match decoder {
+        BgzfDecoder::Libdeflate => BGZF_DECOMPRESSOR
+            .with(|cell| cell.borrow_mut().deflate_decompress(cdata, dst))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        BgzfDecoder::Sirocco => SIROCCO_DECOMPRESSOR.with(|cell| -> io::Result<usize> {
+            let mut dec = cell.borrow_mut();
+            let progress = match dec.decompress(cdata, dst, true) {
+                Ok(p) => p,
+                Err(e) => {
+                    dec.reset();
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+                }
+            };
+            if !progress.done || progress.consumed != cdata.len() {
+                dec.reset();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete or trailing data in BGZF DEFLATE stream",
+                ));
+            }
+            Ok(progress.output.len())
+        })?,
+    };
     if decoded != isize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2063,9 +2108,10 @@ fn decode_bgzf_frame_slice(frame: &[u8], dst_full: &mut [u8; FAST_BGZF_MAX_ISIZE
 }
 
 /// High-throughput BGZF reader using a zero-copy compressed buffer fast path when a full frame
-/// fits inside the source buffer and reusing a single thread-local `libdeflater::Decompressor`.
+/// fits inside the source buffer and reusing a single thread-local decompressor (`libdeflater` or `sirocco`).
 struct FastBgzfReader<R> {
     inner: R,
+    decoder: BgzfDecoder,
     frame_buf: Vec<u8>,
     uncompressed: Box<[u8; FAST_BGZF_MAX_ISIZE]>,
     uncompressed_pos: usize,
@@ -2075,9 +2121,15 @@ struct FastBgzfReader<R> {
 }
 
 impl<R: BufferedByteSource> FastBgzfReader<R> {
+    #[allow(dead_code)]
     fn new(inner: R) -> Self {
+        Self::new_with_decoder(inner, BgzfDecoder::default())
+    }
+
+    fn new_with_decoder(inner: R, decoder: BgzfDecoder) -> Self {
         Self {
             inner,
+            decoder,
             frame_buf: Vec::with_capacity(65_536),
             uncompressed: Box::new([0u8; FAST_BGZF_MAX_ISIZE]),
             uncompressed_pos: 0,
@@ -2137,6 +2189,7 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
                         let isize = decode_bgzf_frame_slice(
                             &avail[..block_size],
                             &mut self.uncompressed,
+                            self.decoder,
                         )?;
                         Some((block_size, isize))
                     } else {
@@ -2175,7 +2228,11 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
                 }
                 self.frame_buf.resize(bs, 0);
                 self.inner.read_exact(&mut self.frame_buf[FAST_BGZF_HEADER_SIZE..bs])?;
-                let isz = decode_bgzf_frame_slice(&self.frame_buf[..bs], &mut self.uncompressed)?;
+                let isz = decode_bgzf_frame_slice(
+                    &self.frame_buf[..bs],
+                    &mut self.uncompressed,
+                    self.decoder,
+                )?;
                 (bs, isz)
             };
 
@@ -2495,6 +2552,7 @@ pub struct SampleStreamState<'a> {
     buf_cap: usize,
     limiter: Option<&'a ReadLimiter>,
     ring: Option<&'a RingPrefetcher>,
+    bgzf_decoder: BgzfDecoder,
     reader: StreamReader<'a>,
     pending: Option<PendingRecord>,
     carryover_ref_blocks: Vec<(String, RefBlock)>,
@@ -2527,6 +2585,7 @@ impl<'a> SampleStreamState<'a> {
             buf_cap,
             limiter,
             ring,
+            bgzf_decoder: BgzfDecoder::default(),
             reader: StreamReader::Unopened { next_vpos: None },
             pending: None,
             carryover_ref_blocks: Vec::new(),
@@ -2536,6 +2595,11 @@ impl<'a> SampleStreamState<'a> {
             ref_block_cap_hint: 0,
             variant_cap_hint: 0,
         }
+    }
+
+    pub fn with_bgzf_decoder(mut self, decoder: BgzfDecoder) -> Self {
+        self.bgzf_decoder = decoder;
+        self
     }
 
     /// Returns the compressed bytes currently buffered in memory without requiring an OS read.
@@ -2674,7 +2738,7 @@ impl<'a> SampleStreamState<'a> {
                     }
                     StreamByteReader::Sync(pread)
                 };
-                let mut reader = FastBgzfReader::new(byte_reader);
+                let mut reader = FastBgzfReader::new_with_decoder(byte_reader, self.bgzf_decoder);
                 if let Some(pos) = vpos {
                     reader.seek(pos)?;
                 }
@@ -3301,80 +3365,103 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
             }
         }
 
-        let mut straddle_reader = FastBgzfReader::new(SmallChunkSource {
-            data: raw_bgzf.clone(),
-            pos: 0,
-            max_chunk: 25,
-        });
-        let mut straddle_vpos = Vec::new();
-        let mut straddle_out = Vec::new();
-        loop {
-            straddle_vpos.push(straddle_reader.virtual_position());
-            line.clear();
-            if straddle_reader.read_line(&mut line)? == 0 {
-                break;
+        for decoder in [BgzfDecoder::Libdeflate, BgzfDecoder::Sirocco] {
+            let mut straddle_reader = FastBgzfReader::new_with_decoder(
+                SmallChunkSource {
+                    data: raw_bgzf.clone(),
+                    pos: 0,
+                    max_chunk: 25,
+                },
+                decoder,
+            );
+            let mut straddle_vpos = Vec::new();
+            let mut straddle_out = Vec::new();
+            loop {
+                straddle_vpos.push(straddle_reader.virtual_position());
+                line.clear();
+                if straddle_reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+                straddle_out.extend_from_slice(line.as_bytes());
             }
-            straddle_out.extend_from_slice(line.as_bytes());
+            assert_eq!(straddle_out, payload);
+            assert_eq!(straddle_vpos, noodles_vpos);
+
+            // Large buffer fast-path via PreadFileReader
+            let sample = SampleDataset {
+                sample_id: 0,
+                sample_name: "S0".to_string(),
+                vcf_path: bgzf_path.clone(),
+                index: LoadedIndex::MetadataOnly {
+                    all_contigs: Vec::new(),
+                    active_contigs: Vec::new(),
+                },
+                file: Some(Arc::new(File::open(&bgzf_path)?)),
+            };
+            let mut pread_bgzf = FastBgzfReader::new_with_decoder(
+                PreadFileReader::from_sample_with_options(&sample, 256 * 1024, None)?,
+                decoder,
+            );
+            let mut pread_out = Vec::new();
+            pread_bgzf.read_to_end(&mut pread_out)?;
+            assert_eq!(pread_out, payload);
+            assert_eq!(
+                pread_bgzf.virtual_position(),
+                bgzf::VirtualPosition::try_from((raw_bgzf.len() as u64, 0))?
+            );
+
+            // Seek tests: start, middle virtual position, exact mid empty block -> skips to half payload
+            pread_bgzf.seek(noodles_vpos[0])?;
+            line.clear();
+            pread_bgzf.read_line(&mut line)?;
+            assert_eq!(line, lines[0]);
+
+            let mid_idx = lines.len() / 3;
+            pread_bgzf.seek(noodles_vpos[mid_idx])?;
+            line.clear();
+            pread_bgzf.read_line(&mut line)?;
+            assert_eq!(line, lines[mid_idx]);
+
+            pread_bgzf.seek(bgzf::VirtualPosition::try_from((mid_cpos, 0))?)?;
+            let mut tail = Vec::new();
+            pread_bgzf.read_to_end(&mut tail)?;
+            assert_eq!(tail, payload[half..]);
+
+            // RingPrefetcher + FastBgzfReader path
+            let ring = RingPrefetcher::new(std::slice::from_ref(&sample), 64 * 1024, 2, 1)?;
+            let mut ring_bgzf = FastBgzfReader::new_with_decoder(ring.open_sample(0), decoder);
+            let mut ring_out = Vec::new();
+            ring_bgzf.read_to_end(&mut ring_out)?;
+            assert_eq!(ring_out, payload);
+
+            // CRC32 corruption detection + reusable thread-local recovery
+            let mut corrupt = raw_bgzf.clone();
+            corrupt[30] ^= 0xff;
+            let mut bad_reader = FastBgzfReader::new_with_decoder(
+                SmallChunkSource {
+                    data: corrupt,
+                    pos: 0,
+                    max_chunk: 1024 * 1024,
+                },
+                decoder,
+            );
+            let mut sink = Vec::new();
+            let err = bad_reader.read_to_end(&mut sink).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+            // Verify valid decode immediately after an error still succeeds on same thread
+            let mut ok_after_err = FastBgzfReader::new_with_decoder(
+                SmallChunkSource {
+                    data: raw_bgzf.clone(),
+                    pos: 0,
+                    max_chunk: 1024 * 1024,
+                },
+                decoder,
+            );
+            let mut recovered = Vec::new();
+            ok_after_err.read_to_end(&mut recovered)?;
+            assert_eq!(recovered, payload);
         }
-        assert_eq!(straddle_out, payload);
-        assert_eq!(straddle_vpos, noodles_vpos);
-
-        // Large buffer fast-path via PreadFileReader
-        let sample = SampleDataset {
-            sample_id: 0,
-            sample_name: "S0".to_string(),
-            vcf_path: bgzf_path.clone(),
-            index: LoadedIndex::MetadataOnly {
-                all_contigs: Vec::new(),
-                active_contigs: Vec::new(),
-            },
-            file: Some(Arc::new(File::open(&bgzf_path)?)),
-        };
-        let mut pread_bgzf =
-            FastBgzfReader::new(PreadFileReader::from_sample_with_options(&sample, 256 * 1024, None)?);
-        let mut pread_out = Vec::new();
-        pread_bgzf.read_to_end(&mut pread_out)?;
-        assert_eq!(pread_out, payload);
-        assert_eq!(
-            pread_bgzf.virtual_position(),
-            bgzf::VirtualPosition::try_from((raw_bgzf.len() as u64, 0))?
-        );
-
-        // Seek tests: start, middle virtual position, exact mid empty block -> skips to half payload, and EOF
-        pread_bgzf.seek(noodles_vpos[0])?;
-        line.clear();
-        pread_bgzf.read_line(&mut line)?;
-        assert_eq!(line, lines[0]);
-
-        let mid_idx = lines.len() / 3;
-        pread_bgzf.seek(noodles_vpos[mid_idx])?;
-        line.clear();
-        pread_bgzf.read_line(&mut line)?;
-        assert_eq!(line, lines[mid_idx]);
-
-        pread_bgzf.seek(bgzf::VirtualPosition::try_from((mid_cpos, 0))?)?;
-        let mut tail = Vec::new();
-        pread_bgzf.read_to_end(&mut tail)?;
-        assert_eq!(tail, payload[half..]);
-
-        // RingPrefetcher + FastBgzfReader path
-        let ring = RingPrefetcher::new(std::slice::from_ref(&sample), 64 * 1024, 2, 1)?;
-        let mut ring_bgzf = FastBgzfReader::new(ring.open_sample(0));
-        let mut ring_out = Vec::new();
-        ring_bgzf.read_to_end(&mut ring_out)?;
-        assert_eq!(ring_out, payload);
-
-        // CRC32 corruption detection
-        let mut corrupt = raw_bgzf.clone();
-        corrupt[30] ^= 0xff;
-        let mut bad_reader = FastBgzfReader::new(SmallChunkSource {
-            data: corrupt,
-            pos: 0,
-            max_chunk: 1024 * 1024,
-        });
-        let mut sink = Vec::new();
-        let err = bad_reader.read_to_end(&mut sink).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         Ok(())
     }
