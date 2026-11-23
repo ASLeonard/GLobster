@@ -20,9 +20,9 @@ use noodles::tabix;
 use rayon::prelude::*;
 
 use crate::parser::{
-    ParsedGvcfRecord, RegionWindowPacker, find_byte, parse_gvcf_line_after_chrom,
-    parse_gvcf_line_after_chrom_non_canonical, try_parse_canonical_ref_block_after_chrom,
-    try_parse_canonical_ref_block_after_chrom_no_cr, try_parse_canonical_ref_block_from_stream,
+    FastStreamParse, ParsedGvcfRecord, RefFormatSchema, RegionWindowPacker, SampleParserState,
+    StreamRecord, find_byte, parse_fast_after_chrom_eol, parse_gvcf_line_after_chrom,
+    parse_record_after_chrom_eol, parse_slow_after_pos_eol,
 };
 use crate::schema::{PackedWindowBuffer, RefBlock, VariantRecord};
 
@@ -1290,17 +1290,7 @@ fn process_gvcf_line_bytes(
     }
     *saw_target_contig = true;
     let after_chrom = &line_slice[tab_idx + 1..];
-    if let Some(rb) = try_parse_canonical_ref_block_after_chrom(after_chrom) {
-        if rb.start > effective_end {
-            // Coordinate-sorted within contig: can stop reading this chunk
-            return Ok(true);
-        }
-        if filter_intervals.is_none_or(|ivs| overlaps_sorted_intervals(ivs, rb.start, rb.end)) {
-            packer.push_ref_block(rb);
-        }
-        return Ok(false);
-    }
-    match parse_gvcf_line_after_chrom_non_canonical(chrom, after_chrom)? {
+    match parse_gvcf_line_after_chrom(chrom, after_chrom)? {
         Some(ParsedGvcfRecord::RefBlock { block: rb, .. }) => {
             if rb.start > effective_end {
                 // Coordinate-sorted within contig: can stop reading this chunk
@@ -2293,53 +2283,130 @@ fn strip_contig_tab_fast<'a>(line: &'a [u8], contig_with_tab: &[u8]) -> Option<&
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn process_non_canonical_same_contig_line(
+fn push_stream_ref_block_boundary(
+    rb: RefBlock,
     contig_name: &str,
-    contig_bytes: &[u8],
+    sub_start: u32,
+    sub_end: u32,
+    packer: &mut RegionWindowPacker,
+    carryover_ref_blocks: &mut Vec<(String, RefBlock)>,
+    pending: &mut Option<PendingRecord>,
+) -> bool {
+    if rb.start > sub_end {
+        *pending = Some(PendingRecord::RefBlock {
+            chrom: contig_name.to_string(),
+            block: rb,
+        });
+        return true;
+    }
+    if rb.end > sub_end {
+        carryover_ref_blocks.push((contig_name.to_string(), rb));
+    }
+    if rb.end >= sub_start {
+        packer.push_ref_block(rb);
+    }
+    false
+}
+
+#[inline(always)]
+fn push_stream_ref_block(
+    rb: RefBlock,
+    contig_name: &str,
+    sub_start: u32,
+    sub_end: u32,
+    packer: &mut RegionWindowPacker,
+    carryover_ref_blocks: &mut Vec<(String, RefBlock)>,
+    pending: &mut Option<PendingRecord>,
+) -> bool {
+    if rb.start <= sub_end && rb.end <= sub_end {
+        if rb.end >= sub_start {
+            packer.push_ref_block(rb);
+        }
+        return false;
+    }
+    push_stream_ref_block_boundary(
+        rb,
+        contig_name,
+        sub_start,
+        sub_end,
+        packer,
+        carryover_ref_blocks,
+        pending,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn push_stream_variant(
+    var: VariantRecord,
+    contig_name: &str,
+    sub_start: u32,
+    sub_end: u32,
+    packer: &mut RegionWindowPacker,
+    carryover_variants: &mut Vec<(String, VariantRecord)>,
+    pending: &mut Option<PendingRecord>,
+) -> bool {
+    if var.pos > sub_end {
+        *pending = Some(PendingRecord::Variant {
+            chrom: contig_name.to_string(),
+            record: var,
+        });
+        return true;
+    }
+    let var_end = var.end_pos();
+    if var_end > sub_end {
+        carryover_variants.push((contig_name.to_string(), var.clone()));
+    }
+    if var_end >= sub_start {
+        packer.push_variant(var);
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn handle_slow_same_contig_eol(
     after_chrom: &[u8],
+    pos: u32,
+    after_pos_offset: usize,
+    canonical_sample: Option<(u32, RefFormatSchema, usize)>,
+    parser_state: &mut SampleParserState,
+    contig_name: &str,
     sub_start: u32,
     sub_end: u32,
     packer: &mut RegionWindowPacker,
     carryover_ref_blocks: &mut Vec<(String, RefBlock)>,
     carryover_variants: &mut Vec<(String, VariantRecord)>,
     pending: &mut Option<PendingRecord>,
-) -> Result<bool> {
-    if let Some(rec) = parse_gvcf_line_after_chrom_non_canonical(contig_bytes, after_chrom)? {
-        match rec {
-            ParsedGvcfRecord::RefBlock { block: rb, .. } => {
-                if rb.start > sub_end {
-                    *pending = Some(PendingRecord::RefBlock {
-                        chrom: contig_name.to_string(),
-                        block: rb,
-                    });
-                    return Ok(true);
-                }
-                if rb.end > sub_end {
-                    carryover_ref_blocks.push((contig_name.to_string(), rb));
-                }
-                if rb.end >= sub_start {
-                    packer.push_ref_block(rb);
-                }
-            }
-            ParsedGvcfRecord::Variant { record: var, .. } => {
-                if var.pos > sub_end {
-                    *pending = Some(PendingRecord::Variant {
-                        chrom: contig_name.to_string(),
-                        record: var,
-                    });
-                    return Ok(true);
-                }
-                let var_end = var.end_pos();
-                if var_end > sub_end {
-                    carryover_variants.push((contig_name.to_string(), var.clone()));
-                }
-                if var_end >= sub_start {
-                    packer.push_variant(var);
-                }
-            }
-        }
+) -> Result<(bool, usize)> {
+    match parse_slow_after_pos_eol(after_chrom, pos, after_pos_offset, canonical_sample, parser_state)?
+    {
+        StreamRecord::RefBlock(rb, consumed) => Ok((
+            push_stream_ref_block(
+                rb,
+                contig_name,
+                sub_start,
+                sub_end,
+                packer,
+                carryover_ref_blocks,
+                pending,
+            ),
+            consumed,
+        )),
+        StreamRecord::Variant(var, consumed) => Ok((
+            push_stream_variant(
+                var,
+                contig_name,
+                sub_start,
+                sub_end,
+                packer,
+                carryover_variants,
+                pending,
+            ),
+            consumed,
+        )),
     }
-    Ok(false)
 }
 
 #[cold]
@@ -2376,11 +2443,14 @@ fn process_other_contig_stream_line(
     Ok(false)
 }
 
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn process_stream_line(
-    line_slice: &[u8],
+fn dispatch_line_with_eol(
+    line_with_nl: &[u8],
+    parser_state: &mut SampleParserState,
     contig_name: &str,
-    contig_bytes: &[u8],
+    contig_with_tab: &[u8],
     target_rank: usize,
     contig_ranks: &HashMap<&[u8], usize>,
     sub_start: u32,
@@ -2390,43 +2460,30 @@ fn process_stream_line(
     carryover_variants: &mut Vec<(String, VariantRecord)>,
     pending: &mut Option<PendingRecord>,
 ) -> Result<bool> {
-    if line_slice.is_empty() || line_slice[0] == b'#' {
-        return Ok(false);
+    if let Some(after_chrom) = strip_contig_tab_fast(line_with_nl, contig_with_tab) {
+        return match parse_record_after_chrom_eol(after_chrom, parser_state)? {
+            StreamRecord::RefBlock(rb, _) => Ok(push_stream_ref_block(
+                rb,
+                contig_name,
+                sub_start,
+                sub_end,
+                packer,
+                carryover_ref_blocks,
+                pending,
+            )),
+            StreamRecord::Variant(var, _) => Ok(push_stream_variant(
+                var,
+                contig_name,
+                sub_start,
+                sub_end,
+                packer,
+                carryover_variants,
+                pending,
+            )),
+        };
     }
-    let Some(tab_idx) = find_byte(line_slice, b'\t') else {
-        return Ok(false);
-    };
-    let chrom = &line_slice[..tab_idx];
-    if chrom == contig_bytes {
-        let after_chrom = &line_slice[tab_idx + 1..];
-        if let Some(rb) = try_parse_canonical_ref_block_after_chrom_no_cr(after_chrom) {
-            if rb.start > sub_end {
-                *pending = Some(PendingRecord::RefBlock {
-                    chrom: contig_name.to_string(),
-                    block: rb,
-                });
-                return Ok(true);
-            }
-            if rb.end > sub_end {
-                carryover_ref_blocks.push((contig_name.to_string(), rb));
-            }
-            if rb.end >= sub_start {
-                packer.push_ref_block(rb);
-            }
-            return Ok(false);
-        }
-        return process_non_canonical_same_contig_line(
-            contig_name,
-            contig_bytes,
-            after_chrom,
-            sub_start,
-            sub_end,
-            packer,
-            carryover_ref_blocks,
-            carryover_variants,
-            pending,
-        );
-    }
+    let raw = &line_with_nl[..line_with_nl.len() - 1];
+    let line_slice = raw.strip_suffix(b"\r").unwrap_or(raw);
     process_other_contig_stream_line(line_slice, target_rank, contig_ranks, pending)
 }
 
@@ -2443,6 +2500,7 @@ pub struct SampleStreamState<'a> {
     carryover_ref_blocks: Vec<(String, RefBlock)>,
     carryover_variants: Vec<(String, VariantRecord)>,
     line_buf: Vec<u8>,
+    parser_state: SampleParserState,
     ref_block_cap_hint: usize,
     variant_cap_hint: usize,
 }
@@ -2474,6 +2532,7 @@ impl<'a> SampleStreamState<'a> {
             carryover_ref_blocks: Vec::new(),
             carryover_variants: Vec::new(),
             line_buf: Vec::with_capacity(512),
+            parser_state: SampleParserState::default(),
             ref_block_cap_hint: 0,
             variant_cap_hint: 0,
         }
@@ -2648,11 +2707,12 @@ impl<'a> SampleStreamState<'a> {
             let avail = reader.fill_buf()?;
             if avail.is_empty() {
                 if !self.line_buf.is_empty() {
-                    let line_slice = self.line_buf.strip_suffix(b"\r").unwrap_or(&self.line_buf);
-                    let _ = process_stream_line(
-                        line_slice,
+                    self.line_buf.push(b'\n');
+                    let _ = dispatch_line_with_eol(
+                        &self.line_buf,
+                        &mut self.parser_state,
                         contig_name,
-                        contig_bytes,
+                        contig_with_tab,
                         target_rank,
                         contig_ranks,
                         sub_start,
@@ -2671,13 +2731,13 @@ impl<'a> SampleStreamState<'a> {
             let mut pos = 0usize;
             if !self.line_buf.is_empty() {
                 if let Some(nl_idx) = memchr::memchr(b'\n', avail) {
-                    self.line_buf.extend_from_slice(&avail[..nl_idx]);
+                    self.line_buf.extend_from_slice(&avail[..=nl_idx]);
                     pos = nl_idx + 1;
-                    let line_slice = self.line_buf.strip_suffix(b"\r").unwrap_or(&self.line_buf);
-                    let stop = process_stream_line(
-                        line_slice,
+                    let stop = dispatch_line_with_eol(
+                        &self.line_buf,
+                        &mut self.parser_state,
                         contig_name,
-                        contig_bytes,
+                        contig_with_tab,
                         target_rank,
                         contig_ranks,
                         sub_start,
@@ -2701,82 +2761,73 @@ impl<'a> SampleStreamState<'a> {
             }
 
             let mut stopped = false;
-            while pos < avail.len() {
-                if let Some(after_chrom) =
-                    strip_contig_tab_fast(&avail[pos..], contig_with_tab)
-                    && let Some((rb, consumed)) =
-                        try_parse_canonical_ref_block_from_stream(after_chrom)
-                {
-                    pos += contig_with_tab.len() + consumed;
-                    if rb.start > sub_end {
-                        self.pending = Some(PendingRecord::RefBlock {
-                            chrom: contig_name.to_string(),
-                            block: rb,
-                        });
-                        stopped = true;
-                        break;
-                    }
-                    if rb.end > sub_end {
-                        self.carryover_ref_blocks.push((contig_name.to_string(), rb));
-                    }
-                    if rb.end >= sub_start {
-                        packer.push_ref_block(rb);
-                    }
-                    continue;
-                }
-
-                let Some(rel_nl) = memchr::memchr(b'\n', &avail[pos..]) else {
-                    break;
-                };
-                let nl_idx = pos + rel_nl;
-                let raw = &avail[pos..nl_idx];
-                pos = nl_idx + 1;
-                let line_slice = if !raw.is_empty() && raw[raw.len() - 1] == b'\r' {
-                    &raw[..raw.len() - 1]
-                } else {
-                    raw
-                };
-                if let Some(after_chrom) = strip_contig_tab_fast(line_slice, contig_with_tab) {
-                    if let Some(rb) = try_parse_canonical_ref_block_after_chrom_no_cr(after_chrom) {
-                        if rb.start > sub_end {
-                            self.pending = Some(PendingRecord::RefBlock {
-                                chrom: contig_name.to_string(),
-                                block: rb,
-                            });
+            if let Some(rel_last_nl) = memchr::memrchr(b'\n', &avail[pos..]) {
+                let block_end = pos + rel_last_nl + 1;
+                let block = &avail[..block_end];
+                let mut cur = pos;
+                while cur < block_end {
+                    if let Some(after_chrom) = strip_contig_tab_fast(&block[cur..], contig_with_tab)
+                    {
+                        let (stop, consumed) =
+                            match parse_fast_after_chrom_eol(after_chrom, &self.parser_state)? {
+                                FastStreamParse::RefBlock { block: rb, consumed } => (
+                                    push_stream_ref_block(
+                                        rb,
+                                        contig_name,
+                                        sub_start,
+                                        sub_end,
+                                        &mut packer,
+                                        &mut self.carryover_ref_blocks,
+                                        &mut self.pending,
+                                    ),
+                                    consumed,
+                                ),
+                                FastStreamParse::NeedSlowPath {
+                                    pos,
+                                    after_pos_offset,
+                                    canonical_sample,
+                                } => handle_slow_same_contig_eol(
+                                    after_chrom,
+                                    pos,
+                                    after_pos_offset,
+                                    canonical_sample,
+                                    &mut self.parser_state,
+                                    contig_name,
+                                    sub_start,
+                                    sub_end,
+                                    &mut packer,
+                                    &mut self.carryover_ref_blocks,
+                                    &mut self.carryover_variants,
+                                    &mut self.pending,
+                                )?,
+                            };
+                        cur += contig_with_tab.len() + consumed;
+                        if stop {
                             stopped = true;
                             break;
                         }
-                        if rb.end > sub_end {
-                            self.carryover_ref_blocks.push((contig_name.to_string(), rb));
-                        }
-                        if rb.end >= sub_start {
-                            packer.push_ref_block(rb);
-                        }
                         continue;
                     }
-                    if process_non_canonical_same_contig_line(
-                        contig_name,
-                        contig_bytes,
-                        after_chrom,
-                        sub_start,
-                        sub_end,
-                        &mut packer,
-                        &mut self.carryover_ref_blocks,
-                        &mut self.carryover_variants,
+
+                    let rel_nl = memchr::memchr(b'\n', &block[cur..]).unwrap();
+                    let raw_line = &block[cur..cur + rel_nl];
+                    cur += rel_nl + 1;
+                    let line_slice = if !raw_line.is_empty() && raw_line[raw_line.len() - 1] == b'\r' {
+                        &raw_line[..raw_line.len() - 1]
+                    } else {
+                        raw_line
+                    };
+                    if process_other_contig_stream_line(
+                        line_slice,
+                        target_rank,
+                        contig_ranks,
                         &mut self.pending,
                     )? {
                         stopped = true;
                         break;
                     }
-                } else if process_other_contig_stream_line(
-                    line_slice,
-                    target_rank,
-                    contig_ranks,
-                    &mut self.pending,
-                )? {
-                    stopped = true;
-                    break;
                 }
+                pos = cur;
             }
 
             if stopped {
