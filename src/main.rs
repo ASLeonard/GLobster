@@ -255,8 +255,125 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
     })
 }
 
+#[cfg(target_os = "linux")]
+const NO_MEMFD_EXEC_ENV: &str = "GLOBSTER_NO_MEMFD_EXEC";
+#[cfg(target_os = "linux")]
+const MEMFD_REEXECED_ENV: &str = "GLOBSTER_MEMFD_REEXECED";
+
+#[cfg(any(target_os = "linux", test))]
+fn is_network_or_parallel_fs_magic(f_type: u64) -> bool {
+    matches!(
+        f_type,
+        0x0bd0_0bd0 // Lustre (LL_SUPER_MAGIC)
+            | 0x6969 // NFS (NFS_SUPER_MAGIC)
+            | 0x4750_4653 // GPFS / Spectrum Scale
+            | 0x1983_0326 // BeeGFS
+            | 0x00c3_6400 // CephFS
+            | 0xaad7_aaea // PanFS
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_reexec_via_memfd() {
+    use std::ffi::CString;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let disabled = std::env::var(NO_MEMFD_EXEC_ENV)
+        .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false);
+    if disabled || std::env::var_os(MEMFD_REEXECED_ENV).is_some() {
+        return;
+    }
+
+    let mut exe_file = match fs::File::open("/proc/self/exe") {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatfs(exe_file.as_raw_fd(), &mut st) };
+    if rc != 0 || !is_network_or_parallel_fs_magic(st.f_type as u64) {
+        return;
+    }
+
+    let raw_rw = unsafe { libc::memfd_create(c"globster".as_ptr(), libc::MFD_CLOEXEC) };
+    if raw_rw < 0 {
+        return;
+    }
+    let mut rw_file = unsafe { fs::File::from_raw_fd(raw_rw) };
+    if io::copy(&mut exe_file, &mut rw_file).is_err() {
+        return;
+    }
+    drop(exe_file);
+
+    // Reopen read-only via /proc/self/fd before closing rw_file so execveat never sees ETXTBSY.
+    let ro_file = match fs::File::open(format!("/proc/self/fd/{}", rw_file.as_raw_fd())) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    drop(rw_file);
+
+    let mut argv: Vec<CString> = Vec::new();
+    for arg in std::env::args_os() {
+        match CString::new(arg.as_bytes()) {
+            Ok(s) => argv.push(s),
+            Err(_) => return,
+        }
+    }
+    if argv.is_empty() {
+        return;
+    }
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|s| s.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+
+    let mut envp: Vec<CString> = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        if k == MEMFD_REEXECED_ENV {
+            continue;
+        }
+        let mut kv = Vec::with_capacity(k.as_bytes().len() + 1 + v.as_bytes().len());
+        kv.extend_from_slice(k.as_bytes());
+        kv.push(b'=');
+        kv.extend_from_slice(v.as_bytes());
+        match CString::new(kv) {
+            Ok(s) => envp.push(s),
+            Err(_) => return,
+        }
+    }
+    let marker = format!("{MEMFD_REEXECED_ENV}=1");
+    let Ok(marker_c) = CString::new(marker) else {
+        return;
+    };
+    envp.push(marker_c);
+    let mut envp_ptrs: Vec<*const libc::c_char> = envp.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+
+    unsafe {
+        libc::syscall(
+            libc::SYS_execveat,
+            ro_file.as_raw_fd(),
+            c"".as_ptr(),
+            argv_ptrs.as_ptr(),
+            envp_ptrs.as_ptr(),
+            libc::AT_EMPTY_PATH,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn maybe_reexec_via_memfd() {}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    maybe_reexec_via_memfd();
+    #[cfg(target_os = "linux")]
+    if cli.verbose && std::env::var_os(MEMFD_REEXECED_ENV).is_some() {
+        eprintln!(
+            "[globster] Executing binary from anonymous memfd (avoiding network FS code-page eviction)"
+        );
+    }
 
     if let Some(threads) = cli.threads {
         if threads > 0 {
@@ -625,5 +742,21 @@ mod tests {
             "13",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn test_is_network_or_parallel_fs_magic() {
+        assert!(is_network_or_parallel_fs_magic(0x0bd0_0bd0)); // Lustre
+        assert!(is_network_or_parallel_fs_magic(0x6969)); // NFS
+        assert!(is_network_or_parallel_fs_magic(0x4750_4653)); // GPFS
+        assert!(is_network_or_parallel_fs_magic(0x1983_0326)); // BeeGFS
+        assert!(is_network_or_parallel_fs_magic(0x00c3_6400)); // CephFS
+        assert!(is_network_or_parallel_fs_magic(0xaad7_aaea)); // PanFS
+
+        assert!(!is_network_or_parallel_fs_magic(0x0102_1994)); // tmpfs
+        assert!(!is_network_or_parallel_fs_magic(0xef53)); // ext4
+        assert!(!is_network_or_parallel_fs_magic(0x5846_5342)); // XFS
+        assert!(!is_network_or_parallel_fs_magic(0x9123_683e)); // btrfs
+        assert!(!is_network_or_parallel_fs_magic(0));
     }
 }
