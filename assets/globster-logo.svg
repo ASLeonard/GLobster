@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 210" width="760" height="210" role="img" aria-label="GLobster — DeepVariant gVCF to pVCF Cohort Merger">
+  <!-- Clean Swiss Light Banner Card -->
+  <rect x="4" y="4" width="752" height="202" rx="20" fill="#FAFBFD" stroke="#D4DAE2" stroke-width="1.5"/>
+
+  <!-- LEFT EMBLEM: Dual-Claw Lobster Crunching <*> + ETH-Colored Scattered Variants -->
+  <g transform="translate(18, 4.9) scale(0.91)">
+    <!-- Antennae -->
+    <g fill="none" stroke="#B7352D" stroke-width="1.7" stroke-linecap="round" stroke-opacity="0.72">
+      <path d="M 102 72 C 86 65, 52 66, 19 57"/>
+      <path d="M 118 72 C 134 65, 168 66, 201 57"/>
+    </g>
+
+    <!-- Walking Legs -->
+    <g fill="none" stroke="#B7352D" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 88 102 L 64 95 L 49 85"/>
+      <path d="M 87 111 L 61 111 L 45 103"/>
+      <path d="M 88 120 L 63 126 L 49 137"/>
+      <path d="M 92 128 L 71 140 L 60 152"/>
+      <path d="M 132 102 L 156 95 L 171 85"/>
+      <path d="M 133 111 L 159 111 L 175 103"/>
+      <path d="M 132 120 L 157 126 L 171 137"/>
+      <path d="M 128 128 L 149 140 L 160 152"/>
+    </g>
+
+    <!-- Wide-Set Symmetrical Claws Both Biting <*> -->
+    <g fill="#FAFBFD" stroke="#B7352D" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 88 96 C 72 93, 56 86, 50 77 C 48 72, 52 67, 58 70 C 66 74, 77 82, 88 89 Z"/>
+      <path d="M 47 75 C 40 68, 42 60, 49 58 C 55 57, 58 62, 55 68 Z"/>
+      <path d="M 44 62 C 20 53, 21 25, 45 20 C 55 18, 62 21, 65 26 C 56 26, 48 29, 44 37 C 43 40, 44 43, 47 44 C 53 43, 62 43, 68 45 C 66 53, 59 61, 49 62 C 47 62, 45 62, 44 62 Z"/>
+
+      <path d="M 132 96 C 148 93, 164 86, 170 77 C 172 72, 168 67, 162 70 C 154 74, 143 82, 132 89 Z"/>
+      <path d="M 173 75 C 180 68, 178 60, 171 58 C 165 57, 162 62, 165 68 Z"/>
+      <path d="M 176 62 C 200 53, 199 25, 175 20 C 165 18, 158 21, 155 26 C 164 26, 172 29, 176 37 C 177 40, 176 43, 173 44 C 167 43, 158 43, 152 45 C 154 53, 161 61, 171 62 C 173 62, 175 62, 176 62 Z"/>
+    </g>
+
+    <!-- Tail Fan -->
+    <g fill="#FAFBFD" stroke="#B7352D" stroke-width="2.2" stroke-linejoin="round">
+      <ellipse cx="89" cy="182" rx="7.2" ry="14" transform="rotate(36 89 182)"/>
+      <ellipse cx="131" cy="182" rx="7.2" ry="14" transform="rotate(-36 131 182)"/>
+      <ellipse cx="99.5" cy="187" rx="6.8" ry="15" transform="rotate(16 99.5 187)"/>
+      <ellipse cx="120.5" cy="187" rx="6.8" ry="15" transform="rotate(-16 120.5 187)"/>
+      <path d="M 103 171 L 117 171 L 115 194 Q 110 202 105 194 Z"/>
+    </g>
+
+    <!-- Segmented Abdomen -->
+    <g fill="#FAFBFD" stroke="#B7352D" stroke-width="2.3" stroke-linejoin="round">
+      <path d="M 91 131 Q 110 136 129 131 L 132 140 Q 110 144 88 140 Z"/>
+      <path d="M 92 140 Q 110 145 128 140 L 130 149 Q 110 153 90 149 Z"/>
+      <path d="M 93 149 Q 110 154 127 149 L 128 158 Q 110 162 92 158 Z"/>
+      <path d="M 95 158 Q 110 163 125 158 L 125 167 Q 110 170 95 167 Z"/>
+      <path d="M 98 167 Q 110 171 122 167 L 120 174 Q 110 176 100 174 Z"/>
+    </g>
+
+    <!-- Carapace -->
+    <path d="M 110 65 L 118 74 C 130 80, 134 94, 133 112 C 132 122, 129 129, 126 132 Q 110 136 94 132 C 91 129, 88 122, 87 112 C 86 94, 90 80, 102 74 Z" fill="#FAFBFD" stroke="#B7352D" stroke-width="2.5" stroke-linejoin="round"/>
+    <path d="M 95 98 Q 110 105 125 98" fill="none" stroke="#B7352D" stroke-opacity="0.34" stroke-width="1.5" stroke-linecap="round"/>
+    <line x1="110" y1="103" x2="110" y2="128" stroke="#B7352D" stroke-opacity="0.22" stroke-width="1.4" stroke-linecap="round"/>
+    <circle cx="99" cy="77" r="2.1" fill="#1B2432"/>
+    <circle cx="121" cy="77" r="2.1" fill="#1B2432"/>
+
+    <!-- Left Claw Crunched <*> -->
+    <g transform="translate(58.5, 35.5) rotate(-10) scale(0.84)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M -6.5 -4.2 L -10.5 0 L -6.5 4.2" stroke="#6F6F6F" stroke-width="2.1"/>
+      <path d="M 6.5 -4.2 L 10.5 0 L 6.5 4.2" stroke="#6F6F6F" stroke-width="2.1"/>
+      <line x1="0" y1="-4.6" x2="0" y2="4.6" stroke="#215CAF" stroke-width="2.1"/>
+      <line x1="-4.0" y1="-2.3" x2="4.0" y2="2.3" stroke="#215CAF" stroke-width="2.1"/>
+      <line x1="-4.0" y1="2.3" x2="4.0" y2="-2.3" stroke="#215CAF" stroke-width="2.1"/>
+    </g>
+
+    <!-- Right Claw Crunched <*> -->
+    <g transform="translate(161.5, 35.5) rotate(10) scale(0.84)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M -6.5 -4.2 L -10.5 0 L -6.5 4.2" stroke="#6F6F6F" stroke-width="2.1"/>
+      <path d="M 6.5 -4.2 L 10.5 0 L 6.5 4.2" stroke="#6F6F6F" stroke-width="2.1"/>
+      <line x1="0" y1="-4.6" x2="0" y2="4.6" stroke="#007894" stroke-width="2.1"/>
+      <line x1="-4.0" y1="-2.3" x2="4.0" y2="2.3" stroke="#007894" stroke-width="2.1"/>
+      <line x1="-4.0" y1="2.3" x2="4.0" y2="-2.3" stroke="#007894" stroke-width="2.1"/>
+    </g>
+
+    <!-- Crunch Impact Sparks -->
+    <g fill="none" stroke-linecap="round" stroke-width="1.5">
+      <line x1="68" y1="23.5" x2="71.5" y2="19.5" stroke="#B7352D"/>
+      <line x1="70.5" y1="33" x2="74.5" y2="32" stroke="#215CAF"/>
+      <line x1="70.5" y1="43" x2="74" y2="45.5" stroke="#8E6713"/>
+      <line x1="152" y1="23.5" x2="148.5" y2="19.5" stroke="#B7352D"/>
+      <line x1="149.5" y1="33" x2="145.5" y2="32" stroke="#007894"/>
+      <line x1="149.5" y1="43" x2="146" y2="45.5" stroke="#A7117A"/>
+    </g>
+
+    <!-- Scattered ETH-Colored Genotypes & REF>ALT Calls -->
+    <g font-family="'SF Mono', 'DejaVu Sans Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-weight="700" font-size="8.2" text-anchor="middle">
+      <text x="88" y="21" transform="rotate(-12 88 18)" fill="#8E6713">T&gt;C</text>
+      <text x="110" y="18" transform="rotate(-2 110 15)" fill="#007894">A&gt;G</text>
+      <text x="132" y="21" transform="rotate(12 132 18)" fill="#215CAF">0|1</text>
+      <text x="94" y="34" transform="rotate(-7 94 31)" fill="#215CAF">0/1</text>
+      <text x="125" y="34" transform="rotate(7 125 31)" fill="#627313">CT&gt;C</text>
+      <text x="110" y="45" transform="rotate(3 110 42)" fill="#A7117A">1/2</text>
+      <text x="93" y="56" transform="rotate(-8 93 53)" fill="#B7352D">1/1</text>
+      <text x="127" y="56" transform="rotate(8 127 53)" fill="#6F6F6F">0/0</text>
+    </g>
+  </g>
+
+  <!-- Minimalist Vertical Hairline -->
+  <line x1="238" y1="28" x2="238" y2="182" stroke="#E2E7EE" stroke-width="1.2"/>
+
+  <!-- RIGHT SIDE: WORDMARK + TAGLINE + gVCF SQUARING-OFF DIAGRAM (ETH Colors) -->
+  <text x="266" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.2">
+    <tspan fill="#B7352D">GL</tspan><tspan fill="#1B2432">obster</tspan>
+  </text>
+
+  <!-- ETH Blue Version Pill -->
+  <rect x="528" y="45" width="56" height="25" rx="12.5" fill="#EEF3FA" stroke="#215CAF" stroke-width="1.3"/>
+  <text x="556" y="62" text-anchor="middle" font-family="'SF Mono', 'DejaVu Sans Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#215CAF">v0.7</text>
+
+  <!-- Subtitle -->
+  <text x="268" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#6F6F6F">
+    DeepVariant gVCF → pVCF Cohort Merger
+  </text>
+
+  <!-- Subtle Hairline Rule -->
+  <line x1="266" y1="118" x2="718" y2="118" stroke="#E2E7EE" stroke-width="1.2"/>
+
+  <!-- Minimalist gVCF (<*>) -> Squared-Off pVCF Matrix -->
+  <text x="266" y="135" font-family="'SF Mono', 'DejaVu Sans Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1B2432">gVCFs  <tspan fill="#6F6F6F">&lt;*&gt;</tspan></text>
+  <text x="562" y="135" font-family="'SF Mono', 'DejaVu Sans Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#215CAF">pVCF</text>
+
+  <!-- Subtle Locus Alignment Guides Behind gVCF Tracks -->
+  <g stroke="#E4E9F0" stroke-width="1" stroke-dasharray="2 3">
+    <line x1="304" y1="141" x2="304" y2="187"/>
+    <line x1="356" y1="141" x2="356" y2="187"/>
+    <line x1="408" y1="141" x2="408" y2="187"/>
+    <line x1="460" y1="141" x2="460" y2="187"/>
+  </g>
+
+  <!-- Left: 3 Sample gVCFs (<*> Ref Blocks + ETH Blue 0/1 & ETH Red 1/1 ticks) -->
+  <g>
+    <rect x="266" y="145" width="32" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+    <rect x="300.75" y="143" width="6.5" height="10" rx="1.2" fill="#FAFBFD" stroke="#215CAF" stroke-width="1.3"/>
+    <rect x="300.75" y="143" width="3.3" height="10" rx="0.8" fill="#215CAF"/>
+    <rect x="310" y="145" width="37" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+    <rect x="350" y="145" width="52.5" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+    <rect x="405" y="143" width="6" height="10" rx="1.2" fill="#B7352D"/>
+    <rect x="413.5" y="145" width="82.5" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+  </g>
+
+  <g>
+    <rect x="266" y="161" width="51" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+    <rect x="320" y="161" width="30.5" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+    <rect x="353" y="159" width="6" height="10" rx="1.2" fill="#B7352D"/>
+    <rect x="361.5" y="161" width="92.5" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+    <rect x="456.75" y="159" width="6.5" height="10" rx="1.2" fill="#FAFBFD" stroke="#215CAF" stroke-width="1.3"/>
+    <rect x="456.75" y="159" width="3.3" height="10" rx="0.8" fill="#215CAF"/>
+    <rect x="466" y="161" width="30" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+  </g>
+
+  <g>
+    <rect x="266" y="177" width="32" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+    <rect x="300.75" y="175" width="6.5" height="10" rx="1.2" fill="#FAFBFD" stroke="#215CAF" stroke-width="1.3"/>
+    <rect x="300.75" y="175" width="3.3" height="10" rx="0.8" fill="#215CAF"/>
+    <rect x="310" y="177" width="40" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+    <rect x="352.75" y="175" width="6.5" height="10" rx="1.2" fill="#FAFBFD" stroke="#215CAF" stroke-width="1.3"/>
+    <rect x="352.75" y="175" width="3.3" height="10" rx="0.8" fill="#215CAF"/>
+    <rect x="362" y="177" width="33" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+    <rect x="398" y="177" width="56" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+    <rect x="457" y="175" width="6" height="10" rx="1.2" fill="#B7352D"/>
+    <rect x="466" y="177" width="30" height="6" rx="2" fill="#E8EDF3" stroke="#C5CED8" stroke-width="1"/>
+  </g>
+
+  <!-- Minimal Squaring-Off Arrow -->
+  <g fill="none" stroke="#6F6F6F" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <line x1="514" y1="164" x2="544" y2="164"/>
+    <path d="M 538 159 L 544 164 L 538 169"/>
+  </g>
+
+  <!-- Right: Squared-Off 3x4 pVCF Genotype Matrix (0/0 Grey, 0/1 ETH Blue, 1/1 ETH Red) -->
+  <g transform="translate(562, 142.5)">
+    <rect x="0" y="0" width="11" height="11" rx="2" fill="#FAFBFD" stroke="#215CAF" stroke-width="1.4"/>
+    <rect x="0" y="0" width="5.5" height="11" rx="1.5" fill="#215CAF"/>
+    <rect x="0" y="16" width="11" height="11" rx="2" fill="#FAFBFD" stroke="#6F6F6F" stroke-width="1.4"/>
+    <rect x="0" y="32" width="11" height="11" rx="2" fill="#FAFBFD" stroke="#215CAF" stroke-width="1.4"/>
+    <rect x="0" y="32" width="5.5" height="11" rx="1.5" fill="#215CAF"/>
+
+    <rect x="18" y="0" width="11" height="11" rx="2" fill="#FAFBFD" stroke="#6F6F6F" stroke-width="1.4"/>
+    <rect x="18" y="16" width="11" height="11" rx="2" fill="#B7352D"/>
+    <rect x="18" y="32" width="11" height="11" rx="2" fill="#FAFBFD" stroke="#215CAF" stroke-width="1.4"/>
+    <rect x="18" y="32" width="5.5" height="11" rx="1.5" fill="#215CAF"/>
+
+    <rect x="36" y="0" width="11" height="11" rx="2" fill="#B7352D"/>
+    <rect x="36" y="16" width="11" height="11" rx="2" fill="#FAFBFD" stroke="#6F6F6F" stroke-width="1.4"/>
+    <rect x="36" y="32" width="11" height="11" rx="2" fill="#FAFBFD" stroke="#6F6F6F" stroke-width="1.4"/>
+
+    <rect x="54" y="0" width="11" height="11" rx="2" fill="#FAFBFD" stroke="#6F6F6F" stroke-width="1.4"/>
+    <rect x="54" y="16" width="11" height="11" rx="2" fill="#FAFBFD" stroke="#215CAF" stroke-width="1.4"/>
+    <rect x="54" y="16" width="5.5" height="11" rx="1.5" fill="#215CAF"/>
+    <rect x="54" y="32" width="11" height="11" rx="2" fill="#B7352D"/>
+  </g>
+
+  <!-- Minimal Zygosity Legend -->
+  <g transform="translate(650, 144)">
+    <rect x="0" y="0" width="8" height="8" rx="1.5" fill="#FAFBFD" stroke="#6F6F6F" stroke-width="1.2"/>
+    <text x="14" y="7.5" font-family="'SF Mono', 'DejaVu Sans Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#6F6F6F">0/0</text>
+
+    <rect x="0" y="16" width="8" height="8" rx="1.5" fill="#FAFBFD" stroke="#215CAF" stroke-width="1.2"/>
+    <rect x="0" y="16" width="4" height="8" rx="1" fill="#215CAF"/>
+    <text x="14" y="23.5" font-family="'SF Mono', 'DejaVu Sans Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#215CAF">0/1</text>
+
+    <rect x="0" y="32" width="8" height="8" rx="1.5" fill="#B7352D"/>
+    <text x="14" y="39.5" font-family="'SF Mono', 'DejaVu Sans Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#B7352D">1/1</text>
+  </g>
+</svg>

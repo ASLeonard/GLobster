@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/globster-logo.svg" alt="GLobster — DeepVariant gVCF to pVCF Cohort Merger" width="760">
+</p>
+
 # GLobster
 
 **GLobster** is a fast, memory-bounded Rust tool for merging indexed single-sample **DeepVariant gVCFs** (`.g.vcf.gz` with `<*>` reference-confidence blocks and `.tbi`/`.csi` indexes) into a squared-off population VCF/BCF (pVCF).
