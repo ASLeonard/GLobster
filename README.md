@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/globster-logo.svg" alt="GLobster — DeepVariant gVCF to pVCF Cohort Merger" width="760">
+  <img src="assets/globster-logo.svg" alt="GLobster" width="240">
 </p>
 
 # GLobster
