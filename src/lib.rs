@@ -28,10 +28,10 @@ use crate::genotyper::{
 pub use crate::index::BgzfDecoder;
 use crate::index::MacroRegion;
 use crate::index::{
-    ContigInfo, IoCounters, ReadLimiter, RingPrefetcher, SampleDataset, SampleStreamState,
-    TargetInterval, TargetRegions, load_cohort_metadata, load_cohort_metadata_with_options,
-    overlaps_sorted_intervals, plan_macro_regions_with_targets, read_sample_intervals,
-    read_sample_macro_region, read_sample_sub_region_with_options,
+    ContigInfo, IoCounters, ReadLimiter, RingPrefetcher, RingReaderStats, SampleDataset,
+    SampleStreamState, TargetInterval, TargetRegions, load_cohort_metadata,
+    load_cohort_metadata_with_options, overlaps_sorted_intervals, plan_macro_regions_with_targets,
+    read_sample_intervals, read_sample_macro_region, read_sample_sub_region_with_options,
 };
 use crate::ploidy::{ContigPloidyContext, PloidyConfig};
 use crate::pvcf::{
@@ -70,11 +70,11 @@ pub enum IoMode {
 pub struct IoConfig {
     /// Input reading strategy (`Auto`, `Stream`, or `Indexed`).
     pub mode: IoMode,
-    /// Per-sample sequential read buffer size in KiB (`None` = auto: up to 2048 KiB in stream mode,
-    /// scaled within a 1024 MiB cohort budget; 64 KiB in indexed mode).
+    /// Per-sample sequential read buffer size in KiB (`None` = auto: 2048 KiB in stream mode,
+    /// or stripe-aligned power-of-two in `64..=2048 KiB` when `memory_budget_bytes` is set; `64 KiB` in indexed mode).
     pub read_buffer_kb: Option<usize>,
-    /// Maximum concurrent in-flight OS read syscalls (`None` = auto: up to `32` in ring stream
-    /// mode, up to `16` in non-ring stream mode, unlimited in indexed mode; `Some(0)` = unlimited).
+    /// Maximum concurrent in-flight OS read syscalls (`None` = auto: starts at `min(threads, 32)` and adapts up
+    /// to `clamp(threads * 2, 32, 64)` in ring stream mode, up to `16` in non-ring stream mode, unlimited in indexed mode; `Some(0)` = unlimited).
     pub io_concurrency: Option<usize>,
     /// Number of Rayon worker threads reserved for Stage 1 I/O + BGZF decompression when
     /// split pools are active (`None` = share global pool with ring prefetch, or `3/4` of threads otherwise).
@@ -83,7 +83,7 @@ pub struct IoConfig {
     /// split pools are active (`None` = share global pool with ring prefetch, or `3/4` of threads otherwise).
     pub compute_threads: Option<usize>,
     /// Per-sample asynchronous read-ahead ring buffer depth in blocks of `read_buffer_kb`
-    /// (`None` = auto: up to `4` blocks within a 2048 MiB cohort budget in stream mode; `Some(0)` = disabled).
+    /// (`None` = auto: `2` blocks in stream mode, or scaled within `memory_budget_bytes` when set; `Some(0)` = disabled).
     pub read_ahead_blocks: Option<usize>,
     /// Number of batches to prefetch concurrently in Stage 1 (`0` = inline/synchronous, `1` = double-buffered).
     pub prefetch_batches: usize,
@@ -142,6 +142,8 @@ pub struct MergeConfig {
     pub window_size: u32,
     /// Maximum `SurrealKV` in-memory `vart` memtable size in MiB per Macro-Region (default: 256 MiB).
     pub max_memtable_mb: usize,
+    /// Optional total process memory budget in bytes (`None` = unthrottled throughput-first defaults).
+    pub memory_budget_bytes: Option<u64>,
     /// Emit detailed per-batch progress and phase timing updates to `stderr`.
     pub verbose: bool,
     /// I/O reading mode, read-buffer size, read concurrency cap, and pipeline overlap settings.
@@ -161,6 +163,7 @@ impl Default for MergeConfig {
             macro_region_size: 30_000_000,
             window_size: 100_000,
             max_memtable_mb: 256,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         }
@@ -199,65 +202,189 @@ pub fn est_bytes_per_sample_window(window_size: u32) -> usize {
     scaled.max(16 * 1024) as usize
 }
 
-/// Automatically chooses `--window-size` for large cohorts when the user does not override it:
-/// `100_000 bp` (`< 500` samples), `50_000 bp` (`500..1500` samples), `25_000 bp` (`>= 1500` samples).
+/// Chooses `--window-size` when the user does not override it.
+///
+/// By default (`memory_budget_bytes == None`), returns `100_000 bp` across all cohort sizes
+/// for maximum genotyping/encoding throughput. When `--memory-budget` is set, steps down
+/// along power-of-two window sizes (`100_000` -> `50_000` -> `25_000` -> `12_500` -> `6_250`)
+/// so `4` buffered windows fit within `(budget / 20).max(64 MiB)`.
+#[inline]
+pub fn auto_window_size_with_budget(
+    num_samples: usize,
+    memory_budget_bytes: Option<u64>,
+) -> u32 {
+    let Some(budget) = memory_budget_bytes else {
+        return AUTO_WINDOW_DEFAULT;
+    };
+    let batch_memtable_cap = (budget / 20).max(64 * 1024 * 1024);
+    let samples = num_samples.max(1) as u64;
+    for w in [100_000u32, 50_000, 25_000, 12_500, 6_250] {
+        let four_wins = 4u64
+            .saturating_mul(samples)
+            .saturating_mul(est_bytes_per_sample_window(w) as u64);
+        if four_wins <= batch_memtable_cap {
+            return w;
+        }
+    }
+    6_250
+}
+
+/// Default `--window-size` when `--memory-budget` is not set (`100_000 bp`).
 #[inline]
 pub fn auto_window_size_for_cohort(num_samples: usize) -> u32 {
-    if num_samples < 500 {
-        100_000
-    } else if num_samples < 1500 {
-        50_000
-    } else {
-        25_000
+    auto_window_size_with_budget(num_samples, None)
+}
+
+/// Detects the effective process memory limit in bytes (Linux cgroup limit, falling back to
+/// `/proc/meminfo` `MemTotal:`; `None` on non-Linux platforms).
+#[inline]
+pub fn detect_memory_limit_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_cgroup_memory_limit_bytes().or_else(read_linux_meminfo_total_bytes)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
-const AUTO_MEMTABLE_TARGET_WINDOWS: usize = 12;
-const AUTO_MEMTABLE_SCALE_CAP_MB: usize = 1024;
-
-/// Pure helper computing auto `--memtable-mb` given `num_samples`, `window_size`, and an optional
-/// Linux cgroup/host memory limit in bytes.
+/// Pure helper computing auto `--memtable-mb` given `num_samples`, `window_size`, `num_threads`,
+/// and an optional explicit `--memory-budget` in bytes.
+///
+/// Without a budget, targets `clamp(num_threads / 2, 12, 32)` windows per batch to saturate
+/// multi-core genotyping/encoding and amortize per-batch barriers (`>= 256 MiB`, rounded to 64 MiB).
+/// When `memory_budget_bytes` is set, caps batch footprint near `budget / 20` while keeping at
+/// least `2` windows in memory where `budget / 8` permits.
 #[inline]
-pub fn auto_memtable_mb_with_limit(
+pub fn auto_memtable_mb_with_budget(
     num_samples: usize,
     window_size: u32,
-    cgroup_limit_bytes: Option<u64>,
+    num_threads: usize,
+    memory_budget_bytes: Option<u64>,
 ) -> usize {
+    let target_windows = (num_threads / 2).clamp(12, 32);
     let per_win_bytes = num_samples
         .max(1)
         .saturating_mul(est_bytes_per_sample_window(window_size));
-    let two_win_bytes = per_win_bytes.saturating_mul(2);
-    let mut mb = if two_win_bytes <= 256 * 1024 * 1024 {
-        256
-    } else {
-        let raw_mb = two_win_bytes.div_ceil(1024 * 1024);
-        raw_mb.div_ceil(64).saturating_mul(64).clamp(256, 2048)
+    let target_mb = per_win_bytes
+        .saturating_mul(target_windows)
+        .div_ceil(1024 * 1024)
+        .div_ceil(64)
+        .saturating_mul(64)
+        .max(256);
+
+    let Some(budget) = memory_budget_bytes else {
+        return target_mb;
     };
-    if let Some(limit_bytes) = cgroup_limit_bytes {
-        let limit_mb = (limit_bytes / (1024 * 1024)) as usize;
-        let hard_cap_mb = (limit_mb / 8).max(64);
-        let scale_budget_mb = ((limit_mb / 64) / 64 * 64).min(AUTO_MEMTABLE_SCALE_CAP_MB);
-        let target_win_bytes = per_win_bytes.saturating_mul(AUTO_MEMTABLE_TARGET_WINDOWS);
-        let target_mb = target_win_bytes
-            .div_ceil(1024 * 1024)
-            .div_ceil(64)
-            .saturating_mul(64)
-            .min(scale_budget_mb);
-        mb = mb.max(target_mb).min(hard_cap_mb);
-    }
-    mb
+
+    let budget_mb = usize::try_from(budget / (1024 * 1024)).unwrap_or(usize::MAX);
+    let cap_mb = ((budget_mb / 20) / 64 * 64).max(64);
+    let hard_cap_mb = (budget_mb / 8).max(64);
+    let two_win_mb = per_win_bytes
+        .saturating_mul(2)
+        .div_ceil(1024 * 1024)
+        .div_ceil(64)
+        .saturating_mul(64);
+
+    target_mb
+        .min(cap_mb)
+        .max(two_win_mb.min(hard_cap_mb))
+        .max(64)
 }
 
-/// Automatically chooses `--memtable-mb` so cohorts of `1,000+` samples stay in-memory instead
-/// of silently spilling to SurrealKV, while scaling batch windows up to `1024 MiB` (<= `limit / 64`
-/// of cgroup/host RAM) to reduce per-batch overhead on high-memory nodes.
+/// Automatically chooses `--memtable-mb` for throughput-first batch sizing given `num_samples`
+/// and `window_size`.
 #[inline]
 pub fn auto_memtable_mb_for_cohort(num_samples: usize, window_size: u32) -> usize {
-    #[cfg(target_os = "linux")]
-    let limit = read_linux_cgroup_memory_limit_bytes().or_else(read_linux_meminfo_total_bytes);
-    #[cfg(not(target_os = "linux"))]
-    let limit = None;
-    auto_memtable_mb_with_limit(num_samples, window_size, limit)
+    auto_memtable_mb_with_budget(
+        num_samples,
+        window_size,
+        rayon::current_num_threads().max(1),
+        None,
+    )
+}
+
+/// Automatically tuned input buffer size and read-ahead ring depth for Phase 1 ingestion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoStreamIoParams {
+    pub buf_cap: usize,
+    pub read_ahead_blocks: usize,
+}
+
+#[inline]
+const fn floor_pow2(v: usize) -> usize {
+    if v == 0 {
+        0
+    } else {
+        1usize << (usize::BITS - 1 - v.leading_zeros())
+    }
+}
+
+/// Pure helper computing stripe-aligned `buf_cap` (`2048 KiB` default, or power-of-two in
+/// `64 KiB..=2048 KiB` under a `--memory-budget`) and `read_ahead_blocks` (`0..=4`).
+#[inline]
+pub fn auto_stream_io_params_with_budget(
+    num_samples: usize,
+    use_stream: bool,
+    has_cached_fds: bool,
+    memory_budget_bytes: Option<u64>,
+    override_buf_kb: Option<usize>,
+    override_read_ahead: Option<usize>,
+) -> AutoStreamIoParams {
+    if !use_stream {
+        return AutoStreamIoParams {
+            buf_cap: override_buf_kb.map_or(64 * 1024, |kb| kb.max(4) * 1024),
+            read_ahead_blocks: 0,
+        };
+    }
+
+    let Some(budget) = memory_budget_bytes else {
+        return AutoStreamIoParams {
+            buf_cap: override_buf_kb.map_or(2 * 1024 * 1024, |kb| kb.max(4) * 1024),
+            read_ahead_blocks: if !has_cached_fds {
+                0
+            } else {
+                override_read_ahead.unwrap_or(2)
+            },
+        };
+    };
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let ring_budget_u64 = (budget / 4).clamp(64 * MIB, 16 * GIB);
+    let ring_budget_bytes = usize::try_from(ring_budget_u64).unwrap_or(usize::MAX);
+    let per_sample_budget = ring_budget_bytes / num_samples.max(1);
+    let can_ring = has_cached_fds && override_read_ahead != Some(0);
+
+    let buf_cap = if let Some(kb) = override_buf_kb {
+        kb.max(4) * 1024
+    } else if can_ring {
+        if per_sample_budget < 128 * 1024 {
+            64 * 1024
+        } else {
+            floor_pow2((per_sample_budget / 2).clamp(64 * 1024, 2 * 1024 * 1024))
+        }
+    } else {
+        floor_pow2(per_sample_budget.clamp(64 * 1024, 2 * 1024 * 1024))
+    };
+
+    let read_ahead_blocks = if !has_cached_fds {
+        0
+    } else if let Some(ra) = override_read_ahead {
+        ra
+    } else if override_buf_kb.is_none() && per_sample_budget < 128 * 1024 {
+        0
+    } else {
+        let fit_ra = (per_sample_budget / buf_cap).saturating_sub(1);
+        let max_ra = (4 * 1024 * 1024 / buf_cap).clamp(2, 4);
+        fit_ra.clamp(1, max_ra)
+    };
+
+    AutoStreamIoParams {
+        buf_cap,
+        read_ahead_blocks,
+    }
 }
 
 #[inline]
@@ -846,6 +973,279 @@ struct BatchIngestStats {
     transpose_ms: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AdaptiveIoAction {
+    None,
+    StepUp {
+        from: usize,
+        to: usize,
+        baseline_bps: f64,
+    },
+    Keep {
+        limit: usize,
+        baseline_bps: f64,
+        probe_bps: f64,
+    },
+    Revert {
+        from: usize,
+        to: usize,
+        baseline_bps: f64,
+        probe_bps: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AdaptiveIoPhase {
+    Monitoring {
+        stall_streak: usize,
+        bps_sum: f64,
+        bps_count: usize,
+    },
+    Probing {
+        prev_limit: usize,
+        baseline_bps: f64,
+        settle_remaining: usize,
+        probe_bps_sum: f64,
+        probe_count: usize,
+    },
+    Cooldown {
+        remaining: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct AdaptiveIoController {
+    enabled: bool,
+    cur_limit: usize,
+    max_limit: usize,
+    step: usize,
+    phase: AdaptiveIoPhase,
+}
+
+impl AdaptiveIoController {
+    const MIN_PREAD_CALLS: u64 = 4;
+    const STALL_IO_WAIT_PCT: f64 = 5.0;
+    const STALL_WAIT_NS: u64 = 50_000_000;
+    const STALL_STREAK_TRIGGER: usize = 3;
+    const PROBE_SETTLE_BATCHES: usize = 1;
+    const PROBE_BATCHES: usize = 4;
+    const PROBE_GAIN_RATIO: f64 = 1.05;
+    const KEEP_COOLDOWN: usize = 2;
+    const REVERT_COOLDOWN: usize = 32;
+    const DEFAULT_STEP: usize = 8;
+
+    fn new(enabled: bool, initial_limit: usize, max_limit: usize) -> Self {
+        let max_limit = max_limit.max(initial_limit);
+        Self {
+            enabled: enabled && max_limit > initial_limit,
+            cur_limit: initial_limit,
+            max_limit,
+            step: Self::DEFAULT_STEP,
+            phase: AdaptiveIoPhase::Monitoring {
+                stall_streak: 0,
+                bps_sum: 0.0,
+                bps_count: 0,
+            },
+        }
+    }
+
+    fn observe_batch(
+        &mut self,
+        stats: &BatchIngestStats,
+        reader_stats: RingReaderStats,
+    ) -> AdaptiveIoAction {
+        if !self.enabled {
+            return AdaptiveIoAction::None;
+        }
+
+        let valid_io = reader_stats.pread_calls >= Self::MIN_PREAD_CALLS
+            && reader_stats.pread_ns > 0
+            && reader_stats.pread_bytes > 0;
+        let effective_bps = if valid_io {
+            (self.cur_limit as f64)
+                * (reader_stats.pread_bytes as f64)
+                / (reader_stats.pread_ns as f64 / 1e9)
+        } else {
+            0.0
+        };
+
+        let io_wait_pct = if stats.task_total_ns_sum > 0 {
+            (stats.counters.io_stall_ns as f64) * 100.0 / (stats.task_total_ns_sum as f64)
+        } else {
+            0.0
+        };
+        let is_stalling =
+            io_wait_pct >= Self::STALL_IO_WAIT_PCT && stats.counters.wait_ns >= Self::STALL_WAIT_NS;
+
+        match &mut self.phase {
+            AdaptiveIoPhase::Monitoring {
+                stall_streak,
+                bps_sum,
+                bps_count,
+            } => {
+                if self.cur_limit >= self.max_limit {
+                    *stall_streak = 0;
+                    *bps_sum = 0.0;
+                    *bps_count = 0;
+                    return AdaptiveIoAction::None;
+                }
+                if is_stalling && valid_io {
+                    *stall_streak += 1;
+                    *bps_sum += effective_bps;
+                    *bps_count += 1;
+                    if *stall_streak >= Self::STALL_STREAK_TRIGGER {
+                        let baseline_bps = *bps_sum / (*bps_count as f64);
+                        let prev_limit = self.cur_limit;
+                        let next_limit = (self.cur_limit + self.step).min(self.max_limit);
+                        self.cur_limit = next_limit;
+                        self.phase = AdaptiveIoPhase::Probing {
+                            prev_limit,
+                            baseline_bps,
+                            settle_remaining: Self::PROBE_SETTLE_BATCHES,
+                            probe_bps_sum: 0.0,
+                            probe_count: 0,
+                        };
+                        return AdaptiveIoAction::StepUp {
+                            from: prev_limit,
+                            to: next_limit,
+                            baseline_bps,
+                        };
+                    }
+                } else if !is_stalling {
+                    *stall_streak = 0;
+                    *bps_sum = 0.0;
+                    *bps_count = 0;
+                }
+                AdaptiveIoAction::None
+            }
+            AdaptiveIoPhase::Probing {
+                prev_limit,
+                baseline_bps,
+                settle_remaining,
+                probe_bps_sum,
+                probe_count,
+            } => {
+                if *settle_remaining > 0 {
+                    *settle_remaining -= 1;
+                    return AdaptiveIoAction::None;
+                }
+                if !valid_io {
+                    return AdaptiveIoAction::None;
+                }
+                *probe_bps_sum += effective_bps;
+                *probe_count += 1;
+                if *probe_count < Self::PROBE_BATCHES {
+                    return AdaptiveIoAction::None;
+                }
+                let base = *baseline_bps;
+                let prev = *prev_limit;
+                let probe_bps = *probe_bps_sum / (*probe_count as f64);
+                if probe_bps >= base * Self::PROBE_GAIN_RATIO {
+                    let limit = self.cur_limit;
+                    self.phase = AdaptiveIoPhase::Cooldown {
+                        remaining: Self::KEEP_COOLDOWN,
+                    };
+                    AdaptiveIoAction::Keep {
+                        limit,
+                        baseline_bps: base,
+                        probe_bps,
+                    }
+                } else {
+                    let from = self.cur_limit;
+                    self.cur_limit = prev;
+                    self.phase = AdaptiveIoPhase::Cooldown {
+                        remaining: Self::REVERT_COOLDOWN,
+                    };
+                    AdaptiveIoAction::Revert {
+                        from,
+                        to: prev,
+                        baseline_bps: base,
+                        probe_bps,
+                    }
+                }
+            }
+            AdaptiveIoPhase::Cooldown { remaining } => {
+                if *remaining > 1 {
+                    *remaining -= 1;
+                } else {
+                    self.phase = AdaptiveIoPhase::Monitoring {
+                        stall_streak: 0,
+                        bps_sum: 0.0,
+                        bps_count: 0,
+                    };
+                }
+                AdaptiveIoAction::None
+            }
+        }
+    }
+}
+
+fn apply_adaptive_io_observation(
+    controller: &mut AdaptiveIoController,
+    ring: Option<&RingPrefetcher>,
+    batch_idx: usize,
+    stats: &BatchIngestStats,
+    verbose: bool,
+) {
+    let reader_stats = ring.map(RingPrefetcher::take_reader_stats).unwrap_or_default();
+    match controller.observe_batch(stats, reader_stats) {
+        AdaptiveIoAction::None => {}
+        AdaptiveIoAction::StepUp {
+            from,
+            to,
+            baseline_bps,
+        } => {
+            if let Some(r) = ring {
+                r.set_active_reader_limit(to);
+            }
+            if verbose {
+                eprintln!(
+                    "[globster] [batch {}] Adaptive io_concurrency: stepping up {} -> {} (baseline {:.0} MiB/s)",
+                    batch_idx + 1,
+                    from,
+                    to,
+                    baseline_bps / (1024.0 * 1024.0),
+                );
+            }
+        }
+        AdaptiveIoAction::Keep {
+            limit,
+            baseline_bps,
+            probe_bps,
+        } => {
+            if verbose {
+                eprintln!(
+                    "[globster] [batch {}] Adaptive io_concurrency: keeping {} ({:.0} -> {:.0} MiB/s)",
+                    batch_idx + 1,
+                    limit,
+                    baseline_bps / (1024.0 * 1024.0),
+                    probe_bps / (1024.0 * 1024.0),
+                );
+            }
+        }
+        AdaptiveIoAction::Revert {
+            from,
+            to,
+            baseline_bps,
+            probe_bps,
+        } => {
+            if let Some(r) = ring {
+                r.set_active_reader_limit(to);
+            }
+            if verbose {
+                eprintln!(
+                    "[globster] [batch {}] Adaptive io_concurrency: reverting {} -> {} (saturated {:.0} vs {:.0} MiB/s; cooldown 32 batches)",
+                    batch_idx + 1,
+                    from,
+                    to,
+                    probe_bps / (1024.0 * 1024.0),
+                    baseline_bps / (1024.0 * 1024.0),
+                );
+            }
+        }
+    }
+}
+
 struct IngestedBatch {
     batch_idx: usize,
     batch_desc: String,
@@ -967,6 +1367,7 @@ type RegionWindowChunk = (usize, u32, Vec<(u32, PackedWindowBuffer)>);
 struct IngestTaskOutput {
     sample_idx: usize,
     task_ns: u64,
+    bytes_consumed: u64,
     counters: IoCounters,
     region_chunks: Vec<RegionWindowChunk>,
 }
@@ -1198,6 +1599,17 @@ fn sort_streams_for_ingest<T>(
     });
 }
 
+#[inline]
+fn batch_window_count(batch_regions: &[MacroRegion]) -> usize {
+    batch_regions
+        .iter()
+        .map(|r| {
+            let (sw, ew) = r.window_id_range();
+            (ew - sw + 1) as usize
+        })
+        .sum()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ingest_batch_in_memory<'a>(
     batch_idx: usize,
@@ -1210,8 +1622,11 @@ fn ingest_batch_in_memory<'a>(
     buf_cap: usize,
     limiter: Option<&'a ReadLimiter>,
     bgzf_decoder: BgzfDecoder,
+    ring: Option<&'a RingPrefetcher>,
     sample_streams: Option<&mut Vec<(usize, SampleStreamState<'a>)>>,
     sample_ewma_ns: Option<&mut [u64]>,
+    sample_ewma_bytes_per_win: Option<&mut [usize]>,
+    next_batch_windows: usize,
     io_pool: Option<&rayon::ThreadPool>,
 ) -> Result<Option<IngestedBatch>> {
     let t_ingest = Instant::now();
@@ -1224,84 +1639,193 @@ fn ingest_batch_in_memory<'a>(
             return Ok(None);
         }
         let num_tasks = streams.len();
-        sort_streams_for_ingest(
-            streams,
-            |s| s.buffered_bytes(),
-            sample_ewma_ns.as_deref(),
-        );
-        let queue = Mutex::new(std::mem::take(streams));
-        let aborted = AtomicBool::new(false);
 
-        let run_tasks = || -> Result<Vec<((usize, SampleStreamState<'a>), IngestTaskOutput)>> {
-            let results = (0..num_tasks)
-                .into_par_iter()
-                .with_max_len(1)
-                .map(|_| -> Result<Option<((usize, SampleStreamState<'a>), IngestTaskOutput)>> {
-                    if aborted.load(Ordering::Relaxed) {
-                        return Ok(None);
-                    }
-                    let next = queue.lock().unwrap().pop();
-                    let Some((sample_idx, mut stream)) = next else {
-                        return Ok(None);
-                    };
-                    let res = (|| -> Result<IngestTaskOutput> {
-                        let t_task = Instant::now();
-                        let mut sample_counters = IoCounters::default();
-                        let mut region_chunks = Vec::with_capacity(region_plans.len());
-                        let sample_name = &samples[sample_idx].sample_name;
-                        for rp in &region_plans {
-                            let (sparse, c) = stream.read_region(
-                                rp.contig_name,
-                                rp.target_rank,
-                                contig_ranks,
-                                rp.start,
-                                rp.end,
-                                rp.window_size,
-                            )?;
-                            sample_counters.add_assign(c);
-                            for (_, buf) in &sparse {
-                                ploidy_config.validate_sample_window(
-                                    rp.contig_name,
-                                    sample_name,
-                                    buf,
-                                )?;
-                            }
-                            if !sparse.is_empty() {
-                                region_chunks.push((
-                                    rp.region_slot_base,
-                                    rp.region_start_win,
-                                    sparse,
-                                ));
-                            }
-                        }
-                        Ok(IngestTaskOutput {
-                            sample_idx,
-                            task_ns: t_task.elapsed().as_nanos() as u64,
-                            counters: sample_counters,
-                            region_chunks,
-                        })
-                    })();
-                    match res {
-                        Ok(out) => Ok(Some(((sample_idx, stream), out))),
-                        Err(e) => {
-                            aborted.store(true, Ordering::Relaxed);
-                            Err(e)
-                        }
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(results.into_iter().flatten().collect())
-        };
-        let completed = match io_pool {
-            Some(pool) => pool.install(run_tasks)?,
-            None => run_tasks()?,
+        let run_one_stream = |sample_idx: usize,
+                              mut stream: SampleStreamState<'a>|
+         -> Result<((usize, SampleStreamState<'a>), IngestTaskOutput)> {
+            let t_task = Instant::now();
+            let pos_before = stream.total_bytes_consumed();
+            let mut sample_counters = IoCounters::default();
+            let mut region_chunks = Vec::with_capacity(region_plans.len());
+            let sample_name = &samples[sample_idx].sample_name;
+            for rp in &region_plans {
+                let (sparse, c) = stream.read_region(
+                    rp.contig_name,
+                    rp.target_rank,
+                    contig_ranks,
+                    rp.start,
+                    rp.end,
+                    rp.window_size,
+                )?;
+                sample_counters.add_assign(c);
+                for (_, buf) in &sparse {
+                    ploidy_config.validate_sample_window(rp.contig_name, sample_name, buf)?;
+                }
+                if !sparse.is_empty() {
+                    region_chunks.push((rp.region_slot_base, rp.region_start_win, sparse));
+                }
+            }
+            let bytes_consumed = stream.total_bytes_consumed().saturating_sub(pos_before);
+            let out = IngestTaskOutput {
+                sample_idx,
+                task_ns: t_task.elapsed().as_nanos() as u64,
+                bytes_consumed,
+                counters: sample_counters,
+                region_chunks,
+            };
+            Ok(((sample_idx, stream), out))
         };
 
-        let slot_count = slots.len().max(1) as u64;
+        let run_stream_wave = |mut wave: Vec<(usize, SampleStreamState<'a>)>|
+         -> Result<Vec<((usize, SampleStreamState<'a>), IngestTaskOutput)>> {
+            let wave_len = wave.len();
+            if wave_len == 0 {
+                return Ok(Vec::new());
+            }
+            if wave_len == 1 && io_pool.is_none() {
+                let (sample_idx, stream) = wave.pop().unwrap();
+                return Ok(vec![run_one_stream(sample_idx, stream)?]);
+            }
+            let queue = Mutex::new(wave);
+            let aborted = AtomicBool::new(false);
+            let run_tasks = || -> Result<Vec<((usize, SampleStreamState<'a>), IngestTaskOutput)>> {
+                let results = (0..wave_len)
+                    .into_par_iter()
+                    .with_max_len(1)
+                    .map(
+                        |_| -> Result<Option<((usize, SampleStreamState<'a>), IngestTaskOutput)>> {
+                            if aborted.load(Ordering::Relaxed) {
+                                return Ok(None);
+                            }
+                            let next = queue.lock().unwrap().pop();
+                            let Some((sample_idx, stream)) = next else {
+                                return Ok(None);
+                            };
+                            match run_one_stream(sample_idx, stream) {
+                                Ok(done) => Ok(Some(done)),
+                                Err(e) => {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    Err(e)
+                                }
+                            }
+                        },
+                    )
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(results.into_iter().flatten().collect())
+            };
+            match io_pool {
+                Some(pool) => pool.install(run_tasks),
+                None => run_tasks(),
+            }
+        };
+
+        let slot_count = slots.len().max(1);
+        let completed = if let Some(ring) = ring {
+            let mut ready_streams = Vec::with_capacity(num_tasks);
+            let mut pending_streams = Vec::new();
+            for (sample_idx, stream) in std::mem::take(streams) {
+                let ewma_per_win = sample_ewma_bytes_per_win
+                    .as_deref()
+                    .and_then(|s| s.get(sample_idx).copied())
+                    .unwrap_or(0);
+                let expected_bytes = ewma_per_win.saturating_mul(slot_count);
+                let cur_rem = stream.cur_buf_remaining();
+                let is_ready = !stream.is_ring_backed()
+                    || stream.is_eof()
+                    || ring.slot_has_ready_or_done(sample_idx)
+                    || (expected_bytes > 0
+                        && cur_rem >= expected_bytes.saturating_add(expected_bytes / 4));
+                if is_ready {
+                    ready_streams.push((sample_idx, stream));
+                } else {
+                    pending_streams.push((sample_idx, stream));
+                }
+            }
+
+            if !pending_streams.is_empty() {
+                pending_streams.sort_unstable_by_key(|(sample_idx, stream)| {
+                    let ewma_per_win = sample_ewma_bytes_per_win
+                        .as_deref()
+                        .and_then(|s| s.get(*sample_idx).copied())
+                        .unwrap_or(0);
+                    let expected = ewma_per_win.saturating_mul(slot_count).max(16 * 1024) as u64;
+                    let runway = (stream.cur_buf_remaining() as u64).saturating_mul(1024) / expected;
+                    (runway, *sample_idx)
+                });
+                let pending_indices: Vec<usize> =
+                    pending_streams.iter().map(|(idx, _)| *idx).collect();
+                ring.mark_urgent(&pending_indices);
+            }
+
+            let sort_by_cpu_ewma = |wave: &mut [(usize, SampleStreamState<'a>)]| {
+                wave.sort_unstable_by_key(|(sample_idx, _)| {
+                    let ewma = sample_ewma_ns
+                        .as_deref()
+                        .and_then(|s| s.get(*sample_idx).copied())
+                        .unwrap_or(0);
+                    (ewma, std::cmp::Reverse(*sample_idx))
+                });
+            };
+
+            sort_by_cpu_ewma(&mut ready_streams);
+            let mut completed = run_stream_wave(ready_streams)?;
+
+            while !pending_streams.is_empty() {
+                let pending_indices: Vec<usize> =
+                    pending_streams.iter().map(|(idx, _)| *idx).collect();
+                let t_defer = Instant::now();
+                let mut ready_ids = ring.wait_for_any_ready(&pending_indices);
+                let defer_ns = t_defer.elapsed().as_nanos() as u64;
+
+                let mut wave_streams = if ready_ids.is_empty() {
+                    std::mem::take(&mut pending_streams)
+                } else {
+                    ready_ids.sort_unstable();
+                    let mut wave = Vec::with_capacity(ready_ids.len());
+                    let mut still_pending =
+                        Vec::with_capacity(pending_streams.len().saturating_sub(ready_ids.len()));
+                    for entry in pending_streams {
+                        if ready_ids.binary_search(&entry.0).is_ok() {
+                            wave.push(entry);
+                        } else {
+                            still_pending.push(entry);
+                        }
+                    }
+                    pending_streams = still_pending;
+                    if wave.is_empty() {
+                        std::mem::take(&mut pending_streams)
+                    } else {
+                        wave
+                    }
+                };
+
+                sort_by_cpu_ewma(&mut wave_streams);
+                let mut wave_done = run_stream_wave(wave_streams)?;
+                if defer_ns > 0 {
+                    for (_, out) in &mut wave_done {
+                        out.counters.wait_ns += defer_ns;
+                        out.counters.io_stall_ns += defer_ns;
+                        out.task_ns += defer_ns;
+                    }
+                }
+                completed.extend(wave_done);
+            }
+            completed
+        } else {
+            sort_streams_for_ingest(
+                streams,
+                |s| s.buffered_bytes(),
+                sample_ewma_ns.as_deref(),
+            );
+            run_stream_wave(std::mem::take(streams))?
+        };
+
+        let slot_count_u64 = slot_count as u64;
         if let Some(ewma) = sample_ewma_ns {
             for (_, out) in &completed {
                 if let Some(slot) = ewma.get_mut(out.sample_idx) {
-                    let per_win = (out.task_ns / slot_count).max(1);
+                    let cpu_ns = out.task_ns.saturating_sub(out.counters.io_stall_ns);
+                    let per_win = (cpu_ns / slot_count_u64).max(1);
                     *slot = if *slot == 0 {
                         per_win
                     } else {
@@ -1311,11 +1835,52 @@ fn ingest_batch_in_memory<'a>(
             }
         }
 
+        let mut ewma_bytes_opt = sample_ewma_bytes_per_win;
+        if let Some(ewma_bytes) = ewma_bytes_opt.as_deref_mut() {
+            for (_, out) in &completed {
+                if out.bytes_consumed > 0
+                    && let Some(slot) = ewma_bytes.get_mut(out.sample_idx)
+                {
+                    let per_win_bytes = (out.bytes_consumed as usize).div_ceil(slot_count);
+                    *slot = if *slot == 0 {
+                        per_win_bytes
+                    } else if per_win_bytes > *slot {
+                        (*slot + per_win_bytes) / 2
+                    } else {
+                        (*slot * 3 + per_win_bytes) / 4
+                    };
+                }
+            }
+        }
+
         let mut task_outputs = Vec::with_capacity(completed.len());
         streams.reserve(completed.len());
-        for (stream_entry, out) in completed {
-            streams.push(stream_entry);
-            task_outputs.push(out);
+        if let Some(ring) = ring {
+            let next_wins = if next_batch_windows > 0 {
+                next_batch_windows
+            } else {
+                slot_count
+            };
+            let mut hints = Vec::with_capacity(completed.len());
+            for ((sample_idx, stream), out) in completed {
+                let ewma_per_win = ewma_bytes_opt
+                    .as_deref()
+                    .and_then(|s| s.get(sample_idx).copied())
+                    .unwrap_or(0);
+                hints.push((
+                    sample_idx,
+                    stream.cur_buf_remaining(),
+                    ewma_per_win.saturating_mul(next_wins),
+                ));
+                streams.push((sample_idx, stream));
+                task_outputs.push(out);
+            }
+            ring.update_batch_hints(&hints);
+        } else {
+            for (stream_entry, out) in completed {
+                streams.push(stream_entry);
+                task_outputs.push(out);
+            }
         }
 
         return Ok(Some(assemble_ingested_batch(
@@ -1372,6 +1937,7 @@ fn ingest_batch_in_memory<'a>(
                 Ok(IngestTaskOutput {
                     sample_idx: task.sample_idx,
                     task_ns: t_task.elapsed().as_nanos() as u64,
+                    bytes_consumed: 0,
                     counters,
                     region_chunks,
                 })
@@ -1527,24 +2093,18 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     }
 
     let num_threads = rayon::current_num_threads().max(1);
-    let buf_cap = if let Some(kb) = config.io_config.read_buffer_kb {
-        kb.max(4) * 1024
-    } else if use_stream {
-        let per_sample_budget =
-            (1024 * 1024 * 1024 / num_samples.max(1)).clamp(64 * 1024, 2 * 1024 * 1024);
-        (per_sample_budget / (64 * 1024)).max(1) * (64 * 1024)
-    } else {
-        64 * 1024
-    };
     let has_cached_fds = cohort.samples.iter().any(|s| s.file.is_some());
-    let read_ahead_blocks = if use_stream && has_cached_fds {
-        match config.io_config.read_ahead_blocks {
-            Some(n) => n,
-            None => (2048 * 1024 * 1024 / num_samples.max(1) / buf_cap).clamp(1, 4),
-        }
-    } else {
-        0
-    };
+    let AutoStreamIoParams {
+        buf_cap,
+        read_ahead_blocks,
+    } = auto_stream_io_params_with_budget(
+        num_samples,
+        use_stream,
+        has_cached_fds,
+        config.memory_budget_bytes,
+        config.io_config.read_buffer_kb,
+        config.io_config.read_ahead_blocks,
+    );
     let use_ring = read_ahead_blocks > 0;
 
     let use_prefetch = all_in_memory && config.io_config.prefetch_batches > 0;
@@ -1583,21 +2143,37 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         crate::index::advise_samples_random(&cohort.samples);
     }
 
-    let (ring_prefetcher, reader_threads, limiter) = if use_ring {
-        let r_threads = match config.io_config.io_concurrency {
-            Some(0) => num_threads,
-            Some(n) => n,
-            None => num_threads.min(32),
-        }
-        .min(num_samples)
-        .max(1);
-        let ring = RingPrefetcher::new(&cohort.samples, buf_cap, read_ahead_blocks, r_threads)?;
+    let (ring_prefetcher, reader_bounds, limiter) = if use_ring {
+        let (initial_readers, max_readers) = if config.io_config.io_concurrency.is_none() {
+            let init = num_threads.min(32).min(num_samples).max(1);
+            let max_r = (num_threads.saturating_mul(2))
+                .clamp(32, 64)
+                .min(num_samples)
+                .max(init);
+            (init, max_r)
+        } else {
+            let r = match config.io_config.io_concurrency {
+                Some(0) => num_threads,
+                Some(n) => n,
+                None => unreachable!(),
+            }
+            .min(num_samples)
+            .max(1);
+            (r, r)
+        };
+        let ring = RingPrefetcher::new_with_concurrency(
+            &cohort.samples,
+            buf_cap,
+            read_ahead_blocks,
+            initial_readers,
+            max_readers,
+        )?;
         let lim = if config.io_config.io_concurrency == Some(0) {
             None
         } else {
-            Some(ReadLimiter::new(r_threads))
+            Some(ReadLimiter::new(max_readers))
         };
-        (Some(ring), Some(r_threads), lim)
+        (Some(ring), Some((initial_readers, max_readers)), lim)
     } else {
         let lim = match config.io_config.io_concurrency {
             Some(0) => None,
@@ -1628,8 +2204,9 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             metadata_load_secs,
             format_memory_usage()
         );
-        let lim_desc = match (reader_threads, &limiter, config.io_config.io_concurrency) {
-            (Some(r), _, _) => format!("{r}"),
+        let lim_desc = match (reader_bounds, &limiter, config.io_config.io_concurrency) {
+            (Some((init, max_r)), _, None) if max_r > init => format!("{init}..{max_r} (auto)"),
+            (Some((init, _)), _, _) => format!("{init}"),
             (None, Some(_), Some(n)) => format!("{n}"),
             (None, Some(_), None) => format!("{}", io_threads.min(16)),
             (None, None, _) => String::from("unlimited"),
@@ -1647,6 +2224,16 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             String::new()
         };
         let mut extra_flags = String::new();
+        if let Some(budget) = config.memory_budget_bytes {
+            if budget >= 1024 * 1024 * 1024 {
+                extra_flags.push_str(&format!(
+                    ", mem_budget={:.1}GiB",
+                    budget as f64 / (1024.0 * 1024.0 * 1024.0)
+                ));
+            } else {
+                extra_flags.push_str(&format!(", mem_budget={}MiB", budget / (1024 * 1024)));
+            }
+        }
         if config.io_config.output_sync_file_range {
             extra_flags.push_str(", out_sfr=on");
         }
@@ -1935,6 +2522,10 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         };
 
         let ring_ref = ring_prefetcher.as_ref();
+        let adaptive_enabled =
+            use_ring && config.io_config.io_concurrency.is_none();
+        let (adaptive_init, adaptive_max) = reader_bounds.unwrap_or((1, 1));
+        let mut adaptive_io = AdaptiveIoController::new(adaptive_enabled, adaptive_init, adaptive_max);
 
         if use_prefetch {
             let (tx_ingest, rx_ingest) =
@@ -1947,11 +2538,13 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             let limiter_ref = limiter.as_ref();
             let io_pool_ref = io_pool.as_ref();
             let bgzf_decoder = config.io_config.bgzf_decoder;
+            let verbose = config.verbose;
 
             let ingest_handle = std::thread::Builder::new()
                 .name(String::from("globster-ing"))
                 .spawn_scoped(scope, move || -> Result<()> {
                 let mut sample_ewma_ns = vec![0u64; samples_ref.len()];
+                let mut sample_ewma_bytes_per_win = vec![0usize; samples_ref.len()];
                 let mut streams = if use_stream {
                     Some(
                         samples_ref
@@ -1977,6 +2570,9 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 };
 
                 for (batch_idx, batch_regions) in batches_ref.iter().enumerate() {
+                    let next_batch_windows = batches_ref
+                        .get(batch_idx + 1)
+                        .map_or(0, |next| batch_window_count(next));
                     if let Some(ingested) = ingest_batch_in_memory(
                         batch_idx,
                         batch_regions,
@@ -1988,12 +2584,23 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         buf_cap,
                         limiter_ref,
                         bgzf_decoder,
+                        ring_ref,
                         streams.as_mut(),
                         Some(&mut sample_ewma_ns),
+                        Some(&mut sample_ewma_bytes_per_win),
+                        next_batch_windows,
                         io_pool_ref,
-                    )? && tx_ingest.send(ingested).is_err()
-                    {
-                        break;
+                    )? {
+                        apply_adaptive_io_observation(
+                            &mut adaptive_io,
+                            ring_ref,
+                            batch_idx,
+                            &ingested.stats,
+                            verbose,
+                        );
+                        if tx_ingest.send(ingested).is_err() {
+                            break;
+                        }
                     }
                 }
                 Ok(())
@@ -2033,6 +2640,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             Ok(writer_secs)
         } else {
             let mut sample_ewma_ns = vec![0u64; cohort.samples.len()];
+            let mut sample_ewma_bytes_per_win = vec![0usize; cohort.samples.len()];
             let mut streams = if use_stream {
                 Some(
                     cohort
@@ -2062,13 +2670,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
 
             for (batch_idx, batch_regions) in batches.iter().enumerate() {
                 let batch_regions = *batch_regions;
-                let num_slots_est: usize = batch_regions
-                    .iter()
-                    .map(|r| {
-                        let (sw, ew) = r.window_id_range();
-                        (ew - sw + 1) as usize
-                    })
-                    .sum();
+                let num_slots_est = batch_window_count(batch_regions);
                 if num_slots_est == 0 {
                     continue;
                 }
@@ -2079,6 +2681,9 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                     config.max_memtable_mb > 0 && estimated_batch_bytes <= memtable_bytes;
 
                 if use_in_memory {
+                    let next_batch_windows = batches
+                        .get(batch_idx + 1)
+                        .map_or(0, |next| batch_window_count(next));
                     match ingest_batch_in_memory(
                         batch_idx,
                         batch_regions,
@@ -2090,11 +2695,21 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         buf_cap,
                         limiter.as_ref(),
                         config.io_config.bgzf_decoder,
+                        ring_ref,
                         streams.as_mut(),
                         Some(&mut sample_ewma_ns),
+                        Some(&mut sample_ewma_bytes_per_win),
+                        next_batch_windows,
                         io_pool.as_ref(),
                     ) {
                         Ok(Some(ingested)) => {
+                            apply_adaptive_io_observation(
+                                &mut adaptive_io,
+                                ring_ref,
+                                batch_idx,
+                                &ingested.stats,
+                                config.verbose,
+                            );
                             match process_in_memory_batch(
                                 ingested,
                                 0.0,
@@ -2974,6 +3589,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             macro_region_size: 200_000,
             window_size: 100_000,
             max_memtable_mb: 32,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         };
@@ -3037,6 +3653,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             macro_region_size: 200_000,
             window_size: 100_000,
             max_memtable_mb: 32,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         };
@@ -3064,6 +3681,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             macro_region_size: 200_000,
             window_size: 100_000,
             max_memtable_mb: 32,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         };
@@ -3196,6 +3814,7 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0:40:60:0,400
             macro_region_size: 10_000_000,
             window_size: 1_000_000,
             max_memtable_mb: 32,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         };
@@ -3247,6 +3866,7 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0:40:60:0,400
             macro_region_size: 10_000_000,
             window_size: 1_000_000,
             max_memtable_mb: 32,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         };
@@ -3330,6 +3950,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
             macro_region_size: 10_000_000,
             window_size: 1_000_000,
             max_memtable_mb: 32,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         };
@@ -3352,6 +3973,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
             macro_region_size: 10_000_000,
             window_size: 1_000_000,
             max_memtable_mb: 32,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         };
@@ -3371,6 +3993,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
             macro_region_size: 10_000_000,
             window_size: 1_000_000,
             max_memtable_mb: 32,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         };
@@ -3438,6 +4061,7 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
                 macro_region_size: 10_000,
                 window_size: 10_000,
                 max_memtable_mb: 32,
+                memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
             };
@@ -3613,6 +4237,7 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
                 macro_region_size: 10_000,
                 window_size: 1_000,
                 max_memtable_mb: 32,
+                memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
             };
@@ -3687,6 +4312,7 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
             macro_region_size: 10_000,
             window_size: 1_000,
             max_memtable_mb: 32,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         };
@@ -3784,6 +4410,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
                 macro_region_size: 4_000,
                 window_size: 1_000,
                 max_memtable_mb: 32,
+                memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
             };
@@ -3806,6 +4433,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
                 macro_region_size: 4_000,
                 window_size: 1_000,
                 max_memtable_mb: 32,
+                memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
             };
@@ -3831,6 +4459,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
                 macro_region_size: 4_000,
                 window_size: 1_000,
                 max_memtable_mb: 32,
+                memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
             };
@@ -3888,6 +4517,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
             macro_region_size: 4_000,
             window_size: 1_000,
             max_memtable_mb: 32,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         };
@@ -3907,6 +4537,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
             macro_region_size: 4_000,
             window_size: 1_000,
             max_memtable_mb: 32,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         })?;
@@ -3928,6 +4559,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
             macro_region_size: 4_000,
             window_size: 1_000,
             max_memtable_mb: 32,
+            memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
         })?;
@@ -4068,6 +4700,7 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
                 macro_region_size: 50_000,
                 window_size: 50_000,
                 max_memtable_mb: 32,
+                memory_budget_bytes: None,
                 verbose: false,
                 io_config,
             };
@@ -4162,6 +4795,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
                 macro_region_size: 100_000,
                 window_size: 100_000,
                 max_memtable_mb: 32,
+                memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig {
                     mode,
@@ -4246,33 +4880,315 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
         assert_eq!(est_bytes_per_sample_window(100_000), 256 * 1024);
         assert_eq!(est_bytes_per_sample_window(50_000), 128 * 1024);
         assert_eq!(est_bytes_per_sample_window(25_000), 64 * 1024);
+        assert_eq!(est_bytes_per_sample_window(12_500), 32 * 1024);
+        assert_eq!(est_bytes_per_sample_window(6_250), 16 * 1024);
         assert_eq!(est_bytes_per_sample_window(1), 16 * 1024);
-
-        assert_eq!(auto_window_size_for_cohort(10), 100_000);
-        assert_eq!(auto_window_size_for_cohort(365), 100_000);
-        assert_eq!(auto_window_size_for_cohort(499), 100_000);
-        assert_eq!(auto_window_size_for_cohort(500), 50_000);
-        assert_eq!(auto_window_size_for_cohort(1200), 50_000);
-        assert_eq!(auto_window_size_for_cohort(1500), 25_000);
 
         const GIB: u64 = 1024 * 1024 * 1024;
 
-        // Without detected RAM limit, preserve baseline >=2-window sizing
-        assert_eq!(auto_memtable_mb_with_limit(365, 100_000, None), 256);
-        assert_eq!(auto_memtable_mb_with_limit(1200, 50_000, None), 320);
-        assert_eq!(auto_memtable_mb_with_limit(4000, 25_000, None), 512);
+        // Throughput-first defaults never silently shrink window size with cohort size
+        assert_eq!(auto_window_size_for_cohort(10), 100_000);
+        assert_eq!(auto_window_size_for_cohort(365), 100_000);
+        assert_eq!(auto_window_size_for_cohort(1087), 100_000);
+        assert_eq!(auto_window_size_for_cohort(4000), 100_000);
+        assert_eq!(auto_window_size_for_cohort(10_000), 100_000);
 
-        // High-RAM nodes scale batch memtable toward 12 windows (<= limit / 64, capped at 1024 MiB)
-        assert_eq!(auto_memtable_mb_with_limit(10, 100_000, Some(64 * GIB)), 256);
-        assert_eq!(auto_memtable_mb_with_limit(100, 100_000, Some(64 * GIB)), 320);
-        assert_eq!(auto_memtable_mb_with_limit(365, 100_000, Some(16 * GIB)), 256);
-        assert_eq!(auto_memtable_mb_with_limit(365, 100_000, Some(32 * GIB)), 512);
-        assert_eq!(auto_memtable_mb_with_limit(365, 100_000, Some(64 * GIB)), 1024);
-        assert_eq!(auto_memtable_mb_with_limit(1200, 50_000, Some(64 * GIB)), 1024);
-        assert_eq!(auto_memtable_mb_with_limit(4000, 25_000, Some(64 * GIB)), 1024);
+        // Opt-in --memory-budget steps down windows cleanly to fit 4 windows in budget/20
+        assert_eq!(auto_window_size_with_budget(365, Some(64 * GIB)), 100_000);
+        assert_eq!(auto_window_size_with_budget(1200, Some(64 * GIB)), 100_000);
+        assert_eq!(auto_window_size_with_budget(4000, Some(64 * GIB)), 50_000);
+        assert_eq!(auto_window_size_with_budget(4000, Some(16 * GIB)), 12_500);
+        assert_eq!(auto_window_size_with_budget(10_000, Some(16 * GIB)), 6_250);
+        assert_eq!(auto_window_size_with_budget(4000, Some(2 * GIB)), 6_250);
 
-        // Low-RAM hard cap at 2 GiB (limit_mb / 8 = 256) caps large cohort memtable
-        assert_eq!(auto_memtable_mb_with_limit(4000, 25_000, Some(2 * GIB)), 256);
+        // Without --memory-budget, memtable scales by thread count (12..32 windows) without silent caps
+        assert_eq!(auto_memtable_mb_with_budget(10, 100_000, 32, None), 256);
+        assert_eq!(auto_memtable_mb_with_budget(365, 100_000, 32, None), 1472);
+        assert_eq!(auto_memtable_mb_with_budget(1087, 100_000, 32, None), 4352);
+        assert_eq!(auto_memtable_mb_with_budget(1087, 100_000, 64, None), 8704);
+
+        // With --memory-budget, memtable caps near budget/20 while preserving >=2 windows within budget/8
+        assert_eq!(
+            auto_memtable_mb_with_budget(365, 100_000, 32, Some(16 * GIB)),
+            768
+        );
+        assert_eq!(
+            auto_memtable_mb_with_budget(365, 100_000, 32, Some(32 * GIB)),
+            1472
+        );
+        assert_eq!(
+            auto_memtable_mb_with_budget(365, 100_000, 32, Some(64 * GIB)),
+            1472
+        );
+        assert_eq!(
+            auto_memtable_mb_with_budget(4000, 25_000, 32, Some(64 * GIB)),
+            3264
+        );
+        assert_eq!(
+            auto_memtable_mb_with_budget(4000, 25_000, 32, Some(128 * GIB)),
+            4032
+        );
+        assert_eq!(
+            auto_memtable_mb_with_budget(4000, 25_000, 32, Some(2 * GIB)),
+            256
+        );
+    }
+
+    #[test]
+    fn test_auto_stream_io_params_matrix_and_invariants() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let cohorts = [
+            1, 10, 100, 365, 500, 750, 1087, 1500, 2048, 4000, 5000, 8000, 10_000,
+        ];
+        let mem_budgets = [
+            Some(2 * GIB),
+            Some(8 * GIB),
+            Some(16 * GIB),
+            Some(32 * GIB),
+            Some(64 * GIB),
+            Some(128 * GIB),
+            Some(256 * GIB),
+        ];
+
+        // Unthrottled default (budget = None) always picks stripe-aligned 2 MiB x ra=2 across cohorts
+        for &n in &cohorts {
+            assert_eq!(
+                auto_stream_io_params_with_budget(n, true, true, None, None, None),
+                AutoStreamIoParams {
+                    buf_cap: 2 * MIB,
+                    read_ahead_blocks: 2,
+                }
+            );
+        }
+
+        // Budgeted mode obeys ring <= clamp(budget / 4, 64 MiB, 16 GiB) and pow2 buf_cap
+        for &n in &cohorts {
+            for &budget in &mem_budgets {
+                let params = auto_stream_io_params_with_budget(n, true, true, budget, None, None);
+                assert!(
+                    params.buf_cap.is_power_of_two(),
+                    "N={n}, budget={budget:?}: buf_cap {} not pow2",
+                    params.buf_cap
+                );
+                assert!(
+                    (64 * 1024..=2 * MIB).contains(&params.buf_cap),
+                    "N={n}, budget={budget:?}: buf_cap {} out of bounds",
+                    params.buf_cap
+                );
+                let ring_budget_bytes =
+                    (budget.unwrap() / 4).clamp(64 * 1024 * 1024, 16 * GIB) as usize;
+                if params.read_ahead_blocks > 0 {
+                    let total_ring_bytes = n
+                        .saturating_mul(params.read_ahead_blocks + 1)
+                        .saturating_mul(params.buf_cap);
+                    assert!(
+                        total_ring_bytes <= ring_budget_bytes,
+                        "N={n}, budget={budget:?}: total_ring_bytes={total_ring_bytes} > budget={ring_budget_bytes} (buf_cap={}, ra={})",
+                        params.buf_cap,
+                        params.read_ahead_blocks
+                    );
+                }
+            }
+        }
+
+        assert_eq!(
+            auto_stream_io_params_with_budget(1087, true, true, Some(64 * GIB), None, None),
+            AutoStreamIoParams {
+                buf_cap: 2 * MIB,
+                read_ahead_blocks: 2,
+            }
+        );
+        assert_eq!(
+            auto_stream_io_params_with_budget(1087, true, true, Some(16 * GIB), None, None),
+            AutoStreamIoParams {
+                buf_cap: MIB,
+                read_ahead_blocks: 2,
+            }
+        );
+        assert_eq!(
+            auto_stream_io_params_with_budget(4000, true, true, Some(16 * GIB), None, None),
+            AutoStreamIoParams {
+                buf_cap: 512 * 1024,
+                read_ahead_blocks: 1,
+            }
+        );
+        assert_eq!(
+            auto_stream_io_params_with_budget(4000, true, true, Some(2 * GIB), None, None),
+            AutoStreamIoParams {
+                buf_cap: 64 * 1024,
+                read_ahead_blocks: 1,
+            }
+        );
+        assert_eq!(
+            auto_stream_io_params_with_budget(8000, true, true, Some(2 * GIB), None, None),
+            AutoStreamIoParams {
+                buf_cap: 64 * 1024,
+                read_ahead_blocks: 0,
+            }
+        );
+
+        // Overrides and non-stream / uncached modes
+        assert_eq!(
+            auto_stream_io_params_with_budget(1087, false, true, None, None, Some(4)),
+            AutoStreamIoParams {
+                buf_cap: 64 * 1024,
+                read_ahead_blocks: 0,
+            }
+        );
+        assert_eq!(
+            auto_stream_io_params_with_budget(1087, true, false, Some(64 * GIB), Some(512), Some(3)),
+            AutoStreamIoParams {
+                buf_cap: 512 * 1024,
+                read_ahead_blocks: 0,
+            }
+        );
+        assert_eq!(
+            auto_stream_io_params_with_budget(1087, true, true, Some(64 * GIB), Some(1536), Some(0)),
+            AutoStreamIoParams {
+                buf_cap: 1536 * 1024,
+                read_ahead_blocks: 0,
+            }
+        );
+        assert_eq!(
+            auto_stream_io_params_with_budget(1087, true, true, None, Some(4096), Some(1)),
+            AutoStreamIoParams {
+                buf_cap: 4 * MIB,
+                read_ahead_blocks: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn test_adaptive_io_controller_step_up_keep_and_revert_cooldown() {
+        let mk_obs = |pread_bytes: u64, pread_ms: u64, wait_ms: u64, task_sum_ms: u64| {
+            (
+                BatchIngestStats {
+                    ingest_wall_secs: 0.2,
+                    counters: IoCounters {
+                        pread_calls: 100,
+                        pread_bytes,
+                        pread_ns: pread_ms * 1_000_000,
+                        wait_ns: wait_ms * 1_000_000,
+                        io_stall_ns: wait_ms * 1_000_000,
+                        seeks: 0,
+                    },
+                    task_total_ns_sum: task_sum_ms * 1_000_000,
+                    task_p50_ms: 2.0,
+                    task_p95_ms: 5.0,
+                    task_max_ms: 50.0,
+                    slowest_sample_name: String::from("S0"),
+                    slowest_sample_stall_ms: wait_ms as f64,
+                    slowest_sample_pread_ms: pread_ms as f64,
+                    transpose_ms: 0.5,
+                },
+                RingReaderStats {
+                    pread_calls: 100,
+                    pread_bytes,
+                    pread_ns: pread_ms * 1_000_000,
+                },
+            )
+        };
+
+        let mut ctrl = AdaptiveIoController::new(true, 32, 64);
+
+        // 1. Healthy batches (io_wait < 5%) never trigger StepUp
+        let (healthy_stats, healthy_reader) = mk_obs(300 * 1024 * 1024, 6_000, 10, 4_000);
+        for _ in 0..5 {
+            assert_eq!(
+                ctrl.observe_batch(&healthy_stats, healthy_reader),
+                AdaptiveIoAction::None
+            );
+        }
+
+        // 2. Non-consecutive stalls reset when interrupted by a healthy batch
+        let (stall_stats, stall_reader) = mk_obs(300 * 1024 * 1024, 16_000, 400, 4_000);
+        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        assert_eq!(
+            ctrl.observe_batch(&healthy_stats, healthy_reader),
+            AdaptiveIoAction::None
+        );
+
+        // 3 consecutive stalling batches trigger StepUp (32 -> 40)
+        // Baseline effective_bps at limit=32: 32 * 300 MiB / 16s = 600 MiB/s
+        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        match ctrl.observe_batch(&stall_stats, stall_reader) {
+            AdaptiveIoAction::StepUp { from, to, .. } => {
+                assert_eq!((from, to), (32, 40));
+            }
+            other => panic!("expected StepUp, got {other:?}"),
+        }
+
+        // First batch after StepUp is discarded as a settle batch, even with wildly skewed reader_stats
+        let (_, skewed_settle_reader) = mk_obs(300 * 1024 * 1024, 1_000_000, 400, 4_000);
+        assert_eq!(
+            ctrl.observe_batch(&stall_stats, skewed_settle_reader),
+            AdaptiveIoAction::None
+        );
+
+        // 3. Probe over 4 valid batches with >= 5% gain keeps 40 (and ignores skewed settle batch above)
+        // Probe effective_bps at limit=40: 40 * 300 MiB / 16s = 750 MiB/s (+25% > +5%)
+        for _ in 0..3 {
+            assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        }
+        match ctrl.observe_batch(&stall_stats, stall_reader) {
+            AdaptiveIoAction::Keep {
+                limit, probe_bps, ..
+            } => {
+                assert_eq!(limit, 40);
+                let probe_mib_s = probe_bps / (1024.0 * 1024.0);
+                assert!(
+                    (probe_mib_s - 750.0).abs() < 1.0,
+                    "settle batch polluted probe_bps: {probe_mib_s:.2} MiB/s"
+                );
+            }
+            other => panic!("expected Keep, got {other:?}"),
+        }
+
+        // 2 cooldown batches after Keep do not monitor
+        for _ in 0..2 {
+            assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        }
+
+        // 3 more stalling batches step up 40 -> 48 (baseline 750 MiB/s)
+        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        match ctrl.observe_batch(&stall_stats, stall_reader) {
+            AdaptiveIoAction::StepUp { from, to, .. } => assert_eq!((from, to), (40, 48)),
+            other => panic!("expected StepUp 40->48, got {other:?}"),
+        }
+
+        // 4. Saturated OSTs: pread time scales linearly with limit=48 => same 750 MiB/s (< 1.05 * 750)
+        // Probe effective_bps at limit=48: 48 * 300 MiB / 19.2s = 750 MiB/s
+        // First batch is discarded as the settle batch (feed fast phantom numbers to verify it's ignored).
+        let (sat_stats, sat_reader) = mk_obs(300 * 1024 * 1024, 19_200, 400, 4_000);
+        let (_, fast_phantom_reader) = mk_obs(300 * 1024 * 1024, 1_000, 400, 4_000);
+        assert_eq!(
+            ctrl.observe_batch(&sat_stats, fast_phantom_reader),
+            AdaptiveIoAction::None
+        );
+        for _ in 0..3 {
+            assert_eq!(ctrl.observe_batch(&sat_stats, sat_reader), AdaptiveIoAction::None);
+        }
+        match ctrl.observe_batch(&sat_stats, sat_reader) {
+            AdaptiveIoAction::Revert { from, to, .. } => assert_eq!((from, to), (48, 40)),
+            other => panic!("expected Revert 48->40, got {other:?}"),
+        }
+
+        // 32-batch cooldown prevents re-probing on saturated OSTs
+        for _ in 0..32 {
+            assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        }
+        // After 32-batch cooldown, 3 more stalls trigger another probe
+        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        match ctrl.observe_batch(&stall_stats, stall_reader) {
+            AdaptiveIoAction::StepUp { from, to, .. } => assert_eq!((from, to), (40, 48)),
+            other => panic!("expected StepUp after cooldown, got {other:?}"),
+        }
     }
 
     #[test]
@@ -4347,6 +5263,7 @@ MemAvailable:   45678900 kB
                 macro_region_size: 40_000,
                 window_size: 10_000,
                 max_memtable_mb: 32,
+                memory_budget_bytes: None,
                 verbose: false,
                 io_config,
             };
@@ -4376,6 +5293,114 @@ MemAvailable:   45678900 kB
         assert_eq!(sync_stats.total_variant_sites, pf_stats.total_variant_sites);
         assert!(sync_stats.total_variant_sites > 0);
         assert!(!IoConfig::default().output_sync_file_range);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ring_wave_dispatch_matches_indexed_bit_for_bit() -> Result<()> {
+        let dir = tempdir()?;
+        let s1_path = dir.path().join("S1_dense.g.vcf.gz");
+        let s2_path = dir.path().join("S2_shallow.g.vcf.gz");
+        let s3_path = dir.path().join("S3_mixed.g.vcf.gz");
+
+        let header = |name: &str| {
+            format!(
+                "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=500000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{name}\n"
+            )
+        };
+        let mut s1 = header("S1");
+        let mut s2 = header("S2");
+        let mut s3 = header("S3");
+
+        // Make S1 and S3 span multiple 4 KiB compressed blocks so wave dispatch + cur_buf
+        // hints + asymmetric EWMA exercise multiple refill cycles across batches, while S2
+        // stays shallow with long reference blocks.
+        for k in 0..900u32 {
+            let var_pos = k * 500 + 1;
+            s1.push_str(&format!(
+                "chr1\t{var_pos}\t.\tA\tG,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0:0.5,0:600,0,580,650,620,990\n"
+            ));
+            let b_start = var_pos + 1;
+            let b_end = var_pos + 499;
+            s1.push_str(&format!(
+                "chr1\t{b_start}\t.\tC\t<*>\t0\t.\tEND={b_end}\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:20:24:0,40,400\n"
+            ));
+        }
+        s1.push_str(
+            "chr1\t450001\t.\tC\t<*>\t0\t.\tEND=500000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:20:24:0,40,400\n",
+        );
+        s2.push_str(
+            "chr1\t1\t.\tN\t<*>\t0\t.\tEND=500000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:45:25:28:0,50,500\n",
+        );
+        for k in 0..250u32 {
+            let var_pos = k * 2_000 + 1;
+            s3.push_str(&format!(
+                "chr1\t{var_pos}\t.\tG\tT,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:28:14,14,0:0.5,0:550,0,520,600,580,990\n"
+            ));
+            let b_start = var_pos + 1;
+            let b_end = var_pos + 1_999;
+            s3.push_str(&format!(
+                "chr1\t{b_start}\t.\tA\t<*>\t0\t.\tEND={b_end}\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:42:22:25:0,45,450\n"
+            ));
+        }
+
+        write_indexed_gvcf_from_str(&s1_path, &s1)?;
+        write_indexed_gvcf_from_str(&s2_path, &s2)?;
+        write_indexed_gvcf_from_str(&s3_path, &s3)?;
+
+        let run_with = |name: &str, io_config: IoConfig| -> Result<(Vec<u8>, MergeStats)> {
+            let out_path = dir.path().join(name);
+            let cfg = MergeConfig {
+                input_gvcfs: vec![s1_path.clone(), s2_path.clone(), s3_path.clone()],
+                output_vcf: out_path.clone(),
+                base_pvcf: None,
+                index_format: OutputIndexFormat::Csi,
+                target_regions: None,
+                ploidy_config: PloidyConfig::new(),
+                filter_config: FilterConfig::default(),
+                macro_region_size: 50_000,
+                window_size: 25_000,
+                max_memtable_mb: 32,
+                memory_budget_bytes: None,
+                verbose: false,
+                io_config,
+            };
+            let stats = run_merge_pipeline(&cfg)?;
+            let mut reader = bgzf::io::Reader::new(File::open(&out_path)?);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            Ok((bytes, stats))
+        };
+
+        let (idx_bytes, idx_stats) = run_with(
+            "indexed.bcf",
+            IoConfig {
+                mode: IoMode::Indexed,
+                prefetch_batches: 0,
+                async_writer: false,
+                ..IoConfig::default()
+            },
+        )?;
+        let (ring_bytes, ring_stats) = run_with(
+            "ring_wave.bcf",
+            IoConfig {
+                mode: IoMode::Stream,
+                read_buffer_kb: Some(4),
+                read_ahead_blocks: Some(1),
+                io_concurrency: Some(2),
+                io_threads: None,
+                compute_threads: None,
+                prefetch_batches: 1,
+                async_writer: true,
+                ..IoConfig::default()
+            },
+        )?;
+
+        assert_eq!(ring_bytes, idx_bytes);
+        assert_eq!(ring_stats.total_variant_sites, idx_stats.total_variant_sites);
+        assert!(ring_stats.total_variant_sites > 100);
+        assert_eq!(ring_stats.total_seeks, 0);
 
         Ok(())
     }
