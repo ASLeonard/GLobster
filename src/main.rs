@@ -8,7 +8,7 @@ use globster::genotyper::FilterConfig;
 use globster::index::TargetRegions;
 use globster::ploidy::PloidyConfig;
 use globster::writer::{DEFAULT_BGZF_COMPRESSION_LEVEL, OutputIndexFormat};
-use globster::{IoConfig, IoMode, MergeConfig, run_merge_pipeline};
+use globster::{BgzfDecoder, IoConfig, IoMode, MergeConfig, run_merge_pipeline};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliIoMode {
@@ -23,6 +23,30 @@ impl From<CliIoMode> for IoMode {
             CliIoMode::Auto => IoMode::Auto,
             CliIoMode::Stream => IoMode::Stream,
             CliIoMode::Indexed => IoMode::Indexed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliBgzfDecoder {
+    Libdeflate,
+    Sirocco,
+}
+
+impl Default for CliBgzfDecoder {
+    fn default() -> Self {
+        match BgzfDecoder::default() {
+            BgzfDecoder::Libdeflate => Self::Libdeflate,
+            BgzfDecoder::Sirocco => Self::Sirocco,
+        }
+    }
+}
+
+impl From<CliBgzfDecoder> for BgzfDecoder {
+    fn from(dec: CliBgzfDecoder) -> Self {
+        match dec {
+            CliBgzfDecoder::Libdeflate => BgzfDecoder::Libdeflate,
+            CliBgzfDecoder::Sirocco => BgzfDecoder::Sirocco,
         }
     }
 }
@@ -116,13 +140,13 @@ struct Cli {
     #[arg(long = "macro-region-size", default_value_t = 30_000_000)]
     macro_region_size: u32,
 
-    /// Genomic Micro-Window size in base pairs (default: 100,000 bp).
-    #[arg(long = "window-size", default_value_t = 100_000)]
-    window_size: u32,
+    /// Genomic Micro-Window size in base pairs (default: auto, 100,000 bp for <500 samples, 50,000 bp for 500..1500, 25,000 bp for >=1500).
+    #[arg(long = "window-size", value_name = "BP")]
+    window_size: Option<u32>,
 
-    /// Maximum SurrealKV in-memory memtable size in MiB per Macro-Region (default: 256 MiB).
-    #[arg(long = "memtable-mb", default_value_t = 256)]
-    memtable_mb: usize,
+    /// Maximum SurrealKV in-memory memtable size in MiB per Macro-Region (default: auto, 256 MiB baseline scaled up with cohort size and available cgroup/host RAM up to 1024 MiB; 0 forces SurrealKV).
+    #[arg(long = "memtable-mb", value_name = "MIB")]
+    memtable_mb: Option<usize>,
 
     /// Print detailed per-batch progress (contig coordinates, active windows, phase timings, and running site totals) to stderr.
     #[arg(short = 'v', long = "verbose")]
@@ -131,6 +155,10 @@ struct Cli {
     /// Input reading strategy: `auto` (stream whole-genome if monotonic, else indexed), `stream`, or `indexed`.
     #[arg(long = "io-mode", value_enum, default_value_t = CliIoMode::Auto)]
     io_mode: CliIoMode,
+
+    /// BGZF input decompression backend (`libdeflate` or `sirocco`).
+    #[arg(long = "bgzf-decoder", value_enum, default_value_t = CliBgzfDecoder::default())]
+    bgzf_decoder: CliBgzfDecoder,
 
     /// Per-sample sequential read buffer size in KiB (default: auto, up to 2048 KiB in stream mode or 64 KiB in indexed mode).
     #[arg(long = "read-buffer-kb", value_name = "KIB")]
@@ -159,6 +187,18 @@ struct Cli {
     /// Disable background writer thread offloading for Phase 3 output writing and indexing.
     #[arg(long = "no-async-writer")]
     no_async_writer: bool,
+
+    /// Enable synchronous `sync_file_range(SYNC_FILE_RANGE_WRITE)` calls every 32 MiB on Linux.
+    #[arg(long = "output-sync-file-range", conflicts_with = "no_output_sync_file_range")]
+    output_sync_file_range: bool,
+
+    /// Legacy compatibility flag: synchronous `sync_file_range` is already disabled by default.
+    #[arg(long = "no-output-sync-file-range")]
+    no_output_sync_file_range: bool,
+
+    /// Advise `POSIX_FADV_RANDOM` on cached streaming input gVCF file descriptors to suppress kernel read-ahead.
+    #[arg(long = "input-fadvise-random")]
+    input_fadvise_random: bool,
 
     /// BGZF output compression level (0 = uncompressed, 1 = fastest, 4 = fast default, 6 = zlib default, up to 12).
     #[arg(
@@ -243,8 +283,125 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
     })
 }
 
+#[cfg(target_os = "linux")]
+const NO_MEMFD_EXEC_ENV: &str = "GLOBSTER_NO_MEMFD_EXEC";
+#[cfg(target_os = "linux")]
+const MEMFD_REEXECED_ENV: &str = "GLOBSTER_MEMFD_REEXECED";
+
+#[cfg(any(target_os = "linux", test))]
+fn is_network_or_parallel_fs_magic(f_type: u64) -> bool {
+    matches!(
+        f_type,
+        0x0bd0_0bd0 // Lustre (LL_SUPER_MAGIC)
+            | 0x6969 // NFS (NFS_SUPER_MAGIC)
+            | 0x4750_4653 // GPFS / Spectrum Scale
+            | 0x1983_0326 // BeeGFS
+            | 0x00c3_6400 // CephFS
+            | 0xaad7_aaea // PanFS
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_reexec_via_memfd() {
+    use std::ffi::CString;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let disabled = std::env::var(NO_MEMFD_EXEC_ENV)
+        .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false);
+    if disabled || std::env::var_os(MEMFD_REEXECED_ENV).is_some() {
+        return;
+    }
+
+    let mut exe_file = match fs::File::open("/proc/self/exe") {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatfs(exe_file.as_raw_fd(), &mut st) };
+    if rc != 0 || !is_network_or_parallel_fs_magic(st.f_type as u64) {
+        return;
+    }
+
+    let raw_rw = unsafe { libc::memfd_create(c"globster".as_ptr(), libc::MFD_CLOEXEC) };
+    if raw_rw < 0 {
+        return;
+    }
+    let mut rw_file = unsafe { fs::File::from_raw_fd(raw_rw) };
+    if io::copy(&mut exe_file, &mut rw_file).is_err() {
+        return;
+    }
+    drop(exe_file);
+
+    // Reopen read-only via /proc/self/fd before closing rw_file so execveat never sees ETXTBSY.
+    let ro_file = match fs::File::open(format!("/proc/self/fd/{}", rw_file.as_raw_fd())) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    drop(rw_file);
+
+    let mut argv: Vec<CString> = Vec::new();
+    for arg in std::env::args_os() {
+        match CString::new(arg.as_bytes()) {
+            Ok(s) => argv.push(s),
+            Err(_) => return,
+        }
+    }
+    if argv.is_empty() {
+        return;
+    }
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|s| s.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+
+    let mut envp: Vec<CString> = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        if k == MEMFD_REEXECED_ENV {
+            continue;
+        }
+        let mut kv = Vec::with_capacity(k.as_bytes().len() + 1 + v.as_bytes().len());
+        kv.extend_from_slice(k.as_bytes());
+        kv.push(b'=');
+        kv.extend_from_slice(v.as_bytes());
+        match CString::new(kv) {
+            Ok(s) => envp.push(s),
+            Err(_) => return,
+        }
+    }
+    let marker = format!("{MEMFD_REEXECED_ENV}=1");
+    let Ok(marker_c) = CString::new(marker) else {
+        return;
+    };
+    envp.push(marker_c);
+    let mut envp_ptrs: Vec<*const libc::c_char> = envp.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+
+    unsafe {
+        libc::syscall(
+            libc::SYS_execveat,
+            ro_file.as_raw_fd(),
+            c"".as_ptr(),
+            argv_ptrs.as_ptr(),
+            envp_ptrs.as_ptr(),
+            libc::AT_EMPTY_PATH,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn maybe_reexec_via_memfd() {}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    maybe_reexec_via_memfd();
+    #[cfg(target_os = "linux")]
+    if cli.verbose && std::env::var_os(MEMFD_REEXECED_ENV).is_some() {
+        eprintln!(
+            "[globster] Executing binary from anonymous memfd (avoiding network FS code-page eviction)"
+        );
+    }
 
     if let Some(threads) = cli.threads {
         if threads > 0 {
@@ -267,6 +424,12 @@ fn main() -> Result<()> {
     } else {
         OutputIndexFormat::Tbi
     };
+    let window_size = cli
+        .window_size
+        .unwrap_or_else(|| globster::auto_window_size_for_cohort(input_gvcfs.len()));
+    let max_memtable_mb = cli
+        .memtable_mb
+        .unwrap_or_else(|| globster::auto_memtable_mb_for_cohort(input_gvcfs.len(), window_size));
     let config = MergeConfig {
         input_gvcfs,
         output_vcf: cli.output.clone(),
@@ -276,8 +439,8 @@ fn main() -> Result<()> {
         ploidy_config,
         filter_config,
         macro_region_size: cli.macro_region_size,
-        window_size: cli.window_size,
-        max_memtable_mb: cli.memtable_mb,
+        window_size,
+        max_memtable_mb,
         verbose: cli.verbose,
         io_config: IoConfig {
             mode: cli.io_mode.into(),
@@ -289,6 +452,9 @@ fn main() -> Result<()> {
             prefetch_batches: cli.prefetch_batches,
             async_writer: !cli.no_async_writer,
             compression_level: cli.compression_level,
+            output_sync_file_range: cli.output_sync_file_range && !cli.no_output_sync_file_range,
+            input_fadvise_random: cli.input_fadvise_random,
+            bgzf_decoder: cli.bgzf_decoder.into(),
         },
     };
 
@@ -509,6 +675,7 @@ mod tests {
     fn test_cli_io_redesign_flags_parsing() {
         let cli_default = Cli::parse_from(["globster", "/tmp/a.g.vcf.gz", "-o", "out.vcf.gz"]);
         assert_eq!(cli_default.io_mode, CliIoMode::Auto);
+        assert_eq!(cli_default.bgzf_decoder, CliBgzfDecoder::default());
         assert_eq!(cli_default.read_buffer_kb, None);
         assert_eq!(cli_default.io_concurrency, None);
         assert_eq!(cli_default.io_threads, None);
@@ -516,15 +683,26 @@ mod tests {
         assert_eq!(cli_default.read_ahead_blocks, None);
         assert_eq!(cli_default.prefetch_batches, 1);
         assert!(!cli_default.no_async_writer);
+        assert!(!cli_default.output_sync_file_range);
+        assert!(!cli_default.no_output_sync_file_range);
+        assert!(!cli_default.input_fadvise_random);
         assert_eq!(cli_default.compression_level, 4);
+        assert_eq!(cli_default.window_size, None);
+        assert_eq!(cli_default.memtable_mb, None);
 
         let cli_custom = Cli::parse_from([
             "globster",
             "/tmp/a.g.vcf.gz",
             "-o",
             "out.bcf",
+            "--window-size",
+            "50000",
+            "--memtable-mb",
+            "0",
             "--io-mode",
             "indexed",
+            "--bgzf-decoder",
+            "sirocco",
             "--read-buffer-kb",
             "2048",
             "--io-concurrency",
@@ -538,10 +716,13 @@ mod tests {
             "--prefetch-batches",
             "2",
             "--no-async-writer",
+            "--no-output-sync-file-range",
+            "--input-fadvise-random",
             "--compression-level",
             "1",
         ]);
         assert_eq!(cli_custom.io_mode, CliIoMode::Indexed);
+        assert_eq!(cli_custom.bgzf_decoder, CliBgzfDecoder::Sirocco);
         assert_eq!(cli_custom.read_buffer_kb, Some(2048));
         assert_eq!(cli_custom.io_concurrency, Some(0));
         assert_eq!(cli_custom.io_threads, Some(20));
@@ -549,7 +730,11 @@ mod tests {
         assert_eq!(cli_custom.read_ahead_blocks, Some(8));
         assert_eq!(cli_custom.prefetch_batches, 2);
         assert!(cli_custom.no_async_writer);
+        assert!(cli_custom.no_output_sync_file_range);
+        assert!(cli_custom.input_fadvise_random);
         assert_eq!(cli_custom.compression_level, 1);
+        assert_eq!(cli_custom.window_size, Some(50_000));
+        assert_eq!(cli_custom.memtable_mb, Some(0));
 
         let cli_alias = Cli::parse_from([
             "globster",
@@ -561,6 +746,26 @@ mod tests {
         ]);
         assert_eq!(cli_alias.compression_level, 6);
 
+        let cli_sfr = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.bcf",
+            "--output-sync-file-range",
+        ]);
+        assert!(cli_sfr.output_sync_file_range);
+        assert!(!cli_sfr.no_output_sync_file_range);
+
+        assert!(Cli::try_parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.bcf",
+            "--output-sync-file-range",
+            "--no-output-sync-file-range",
+        ])
+        .is_err());
+
         assert!(Cli::try_parse_from([
             "globster",
             "/tmp/a.g.vcf.gz",
@@ -570,5 +775,21 @@ mod tests {
             "13",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn test_is_network_or_parallel_fs_magic() {
+        assert!(is_network_or_parallel_fs_magic(0x0bd0_0bd0)); // Lustre
+        assert!(is_network_or_parallel_fs_magic(0x6969)); // NFS
+        assert!(is_network_or_parallel_fs_magic(0x4750_4653)); // GPFS
+        assert!(is_network_or_parallel_fs_magic(0x1983_0326)); // BeeGFS
+        assert!(is_network_or_parallel_fs_magic(0x00c3_6400)); // CephFS
+        assert!(is_network_or_parallel_fs_magic(0xaad7_aaea)); // PanFS
+
+        assert!(!is_network_or_parallel_fs_magic(0x0102_1994)); // tmpfs
+        assert!(!is_network_or_parallel_fs_magic(0xef53)); // ext4
+        assert!(!is_network_or_parallel_fs_magic(0x5846_5342)); // XFS
+        assert!(!is_network_or_parallel_fs_magic(0x9123_683e)); // btrfs
+        assert!(!is_network_or_parallel_fs_magic(0));
     }
 }

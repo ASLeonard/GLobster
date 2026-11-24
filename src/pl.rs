@@ -622,7 +622,27 @@ pub fn project_variant_record_pl_with_ploidy(
     target_ploidy: u8,
     out_pl: &mut SmallVec<[u16; 6]>,
 ) -> [GenotypeAllele; 2] {
+    let mut cohort_to_sample: SmallVec<[usize; 8]> = SmallVec::new();
+    project_variant_record_pl_with_mapping(
+        var,
+        cohort_ref,
+        cohort_alts,
+        target_ploidy,
+        out_pl,
+        &mut cohort_to_sample,
+    )
+}
+
+pub(crate) fn project_variant_record_pl_with_mapping(
+    var: &VariantRecord,
+    cohort_ref: &[u8],
+    cohort_alts: &[AlleleBytes],
+    target_ploidy: u8,
+    out_pl: &mut SmallVec<[u16; 6]>,
+    cohort_to_sample: &mut SmallVec<[usize; 8]>,
+) -> [GenotypeAllele; 2] {
     out_pl.clear();
+    cohort_to_sample.clear();
     if target_ploidy == 0 {
         return [GenotypeAllele::MISSING, GenotypeAllele::NONE];
     }
@@ -633,7 +653,7 @@ pub fn project_variant_record_pl_with_ploidy(
     let total_cohort_alleles = 1 + k_cohort;
 
     // 1. Map each cohort allele (0..=K) to the sample's local allele index (0..=m_s+1)
-    let mut cohort_to_sample: SmallVec<[usize; 8]> = SmallVec::with_capacity(total_cohort_alleles);
+    cohort_to_sample.reserve(total_cohort_alleles);
     cohort_to_sample.push(0); // REF -> 0
 
     // Also track where each of the sample's local concrete alleles (1..=m_s) lands in the cohort
