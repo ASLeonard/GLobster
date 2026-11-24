@@ -1,6 +1,6 @@
 [package]
 name = "globster"
-version = "0.2.0"
+version = "0.7.0"
 edition = "2024"
 authors = ["Alexander S. Leonard"]
 description = "Fast, low-memory DeepVariant gVCF to population VCF merger"

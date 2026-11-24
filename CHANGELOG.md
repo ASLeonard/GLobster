@@ -13,11 +13,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [0.7.0] - 2026-11-24
+
+### Added
+- **Incremental `N+M` Cohort Updates (`--pVCF` / `--pvcf`)**:
+  - Added `--pVCF` support for exact sparse updates (querying existing sample gVCFs only at novel sites/alleles) and fast pVCF-only updates for rapid cohort expansion.
+- **High-Throughput Streaming I/O, BGZF Acceleration & Adaptive Concurrency**:
+  - Added streaming macro-region ingestion with runway/urgency-scheduled async `RingPrefetcher`, non-starving wave dispatch, and hysteretic `AdaptiveIoController` concurrency scaling (`--io-concurrency`, `--read-buffer-kb`, `--read-ahead-blocks`, `--prefetch-batches`, `--io-threads`, `--compute-threads`).
+  - Added `sirocco` BGZF decompression backend as default (`--bgzf-decoder`), decoupled async writer with direct `libdeflater` BGZF compression (`--compression-level`), Linux trailing `posix_fadvise(DONTNEED)` cache eviction, and Linux `memfd` auto-reexec on parallel/network filesystems.
+  - Added throughput-first default sizing paired with opt-in `--memory-budget <SIZE|auto>`.
+- **Branding**:
+  - Added vector project logo and icon (`assets/globster-logo.svg`, `assets/globster-icon.svg`).
+
 ### Changed
 - **Explicit-Only Ploidy & Strict Upstream Validation (`src/ploidy.rs`, `src/lib.rs`, `src/main.rs`)**:
   - Removed all built-in genome build presets (`--genome-build`, `GenomeBuild`), automatic contig-length/prefix PAR inference (`resolve_with_contigs`), and default `chrM`/`MT` haploid assumptions; `GLobster` now preserves native gVCF ploidy unless `--sex-map`, `--par-bed`, or `--haploid-contigs` is explicitly supplied.
   - Added strict validation rejecting diploid upstream gVCF records in configured haploid regions (`--haploid-contigs` or male non-PAR `X`/`Y` when `--sex-map` is used) so non-sex-aware calls are never silently coerced to missing `.`.
-- **VCF v4.5 / BCF v2.2 Output & SoA Columnar Sample Storage (`src/genotyper.rs`, `src/writer.rs`)**:
+- **Single-Pass Parser, VCF v4.5 / BCF v2.2 Output & SoA Columnar Sample Storage (`src/parser.rs`, `src/genotyper.rs`, `src/writer.rs`)**:
+  - Refactored gVCF parsing into a single-pass hot/cold SWAR parser.
   - Upgraded population output to `##fileformat=VCFv4.5` (with BCF v2.2 §6.3.3.9 explicit first-allele `GT` phasing bits for phased diploid and called haploid calls).
   - Refactored `MergedSiteRecord::samples` from AoS (`Vec<SampleGenotypeCall>`) to SIMD-friendly columnar Struct-of-Arrays (`SampleColumns`), enabling branchless SIMD width reductions, zero-copy `Int16`/`Int32` BCF emission, SIMD `Int16 -> Int8` narrowing, a `0/0` `RefBlock` VCF formatting fast path, and an `INFO/AQ` short-circuit when `PL[0] == 0`.
 
