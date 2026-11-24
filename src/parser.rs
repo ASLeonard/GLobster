@@ -426,16 +426,17 @@ fn parse_u16_delim_fast(rem: &mut &[u8], delim: u8) -> Option<u16> {
     let lim = bytes.len().min(6);
     while i < lim {
         let b = bytes[i];
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            val = val * 10 + d as u32;
+            i += 1;
+            continue;
+        }
         if b == delim {
             *rem = &bytes[i + 1..];
             return Some(val.min(u16::MAX as u32) as u16);
         }
-        let d = b.wrapping_sub(b'0');
-        if d > 9 {
-            return None;
-        }
-        val = val * 10 + d as u32;
-        i += 1;
+        return None;
     }
     None
 }
@@ -456,18 +457,19 @@ fn parse_u16_eol_fast(bytes: &[u8]) -> Option<(u16, usize)> {
     let lim = len.min(6);
     while i < lim {
         let b = bytes[i];
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            val = val * 10 + d as u32;
+            i += 1;
+            continue;
+        }
         if b == b'\n' {
             return Some((val.min(u16::MAX as u32) as u16, i + 1));
         }
         if b == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
             return Some((val.min(u16::MAX as u32) as u16, i + 2));
         }
-        let d = b.wrapping_sub(b'0');
-        if d > 9 {
-            return None;
-        }
-        val = val * 10 + d as u32;
-        i += 1;
+        return None;
     }
     None
 }
@@ -826,14 +828,20 @@ fn parse_ref_block_pl_slow(mut pl_b: &[u8], is_haploid: bool) -> (u16, u16, u16)
 
 #[inline(always)]
 fn parse_ref_block_pl_eol(bytes: &[u8]) -> Option<(u16, u16, u16, usize)> {
-    if bytes.len() >= 6 && bytes[0] == b'0' && bytes[1] == b',' {
-        let mut r = &bytes[2..];
-        let pl_01 = parse_u16_delim_fast(&mut r, b',')?;
-        let (pl_11, end_consumed) = parse_u16_eol_fast(r)?;
-        let consumed = (bytes.len() - r.len()) + end_consumed;
-        return Some((0, pl_01, pl_11, consumed));
+    if bytes.len() < 6 {
+        return None;
     }
-    None
+    let mut r = bytes;
+    let pl_00 = if r[0] == b'0' && r[1] == b',' {
+        r = &r[2..];
+        0
+    } else {
+        parse_u16_delim_fast(&mut r, b',')?
+    };
+    let pl_01 = parse_u16_delim_fast(&mut r, b',')?;
+    let (pl_11, end_consumed) = parse_u16_eol_fast(r)?;
+    let consumed = (bytes.len() - r.len()) + end_consumed;
+    Some((pl_00, pl_01, pl_11, consumed))
 }
 
 #[inline(always)]
@@ -854,12 +862,19 @@ fn consume_ref_block_gt_stream(rem: &mut &[u8]) -> Option<u8> {
 
 #[inline]
 fn parse_ref_block_pl(pl_b: &[u8], is_haploid: bool) -> (u16, u16, u16) {
-    if !is_haploid && pl_b.len() >= 5 && pl_b[0] == b'0' && pl_b[1] == b',' {
-        let mut r = &pl_b[2..];
-        if let Some(pl_01) = parse_u16_delim_fast(&mut r, b',')
+    if !is_haploid && pl_b.len() >= 5 {
+        let mut r = pl_b;
+        let pl_00_opt = if r[0] == b'0' && r[1] == b',' {
+            r = &r[2..];
+            Some(0)
+        } else {
+            parse_u16_delim_fast(&mut r, b',')
+        };
+        if let Some(pl_00) = pl_00_opt
+            && let Some(pl_01) = parse_u16_delim_fast(&mut r, b',')
             && let Some(pl_11) = parse_u16_clamped(r)
         {
-            return (0, pl_01, pl_11);
+            return (pl_00, pl_01, pl_11);
         }
     }
     parse_ref_block_pl_slow(pl_b, is_haploid)
@@ -1818,13 +1833,24 @@ mod tests {
             (b"0,60,599".as_slice(), (0, 60, 599)),
             (b"0,80000,9999999999".as_slice(), (0, 65535, 65535)),
             (b"29,0,2369".as_slice(), (29, 0, 2369)),
+            (b"80000,0,2369".as_slice(), (u16::MAX, 0, 2369)),
+            (b"123456,0,2369".as_slice(), (u16::MAX, 0, 2369)),
         ] {
             assert_eq!(parse_ref_block_pl(input, false), exp);
         }
         assert_eq!(parse_ref_block_pl_eol(b"0,60,599\n"), Some((0, 60, 599, 9)));
         assert_eq!(parse_ref_block_pl_eol(b"0,0,0\r\n"), Some((0, 0, 0, 7)));
         assert_eq!(parse_ref_block_pl_eol(b"0,80000,80000\n"), Some((0, 65535, 65535, 14)));
-        assert_eq!(parse_ref_block_pl_eol(b"29,0,2369\n"), None);
+        assert_eq!(parse_ref_block_pl_eol(b"29,0,2369\n"), Some((29, 0, 2369, 10)));
+        assert_eq!(
+            parse_ref_block_pl_eol(b"80000,0,2369\r\n"),
+            Some((u16::MAX, 0, 2369, 14))
+        );
+        assert_eq!(parse_ref_block_pl_eol(b"123456,0,2369\n"), None);
+        assert_eq!(parse_ref_block_pl_eol(b".,0,2369\n"), None);
+        assert_eq!(parse_ref_block_pl_eol(b"0,50\n"), None);
+        assert_eq!(parse_ref_block_pl_eol(b"12,0\n"), None);
+        assert_eq!(parse_ref_block_pl_eol(b"29,0,2369:100\n"), None);
 
         // Verify `parse_ad_slice`, `parse_pl_slice`, and `parse_vaf_slice` edge cases & colon stop
         let mut pl = SmallVec::new();
@@ -2026,12 +2052,13 @@ mod tests {
             assert_eq!(got_consumed, nl + 1);
             cursor = &cursor[got_consumed..];
         }
-        // Lines 0, 1 (MedDp), 3 (MinDp after line 2 hint switch), 5 (Dp after line 4 hint switch)
-        // must hit the inline fast path, and line 9 (>5-digit PL) returns NeedSlowPath.
+        // Lines 0, 1 (MedDp), 3 (MinDp after line 2 hint switch), 5 (Dp after line 4 hint switch),
+        // and 7 (MedDp `./.` with PL[0] != 0 after line 6 switch) must hit the inline fast path,
+        // while line 8 (haploid GT + schema switch) and line 9 (>5-digit PL) return NeedSlowPath.
         assert_eq!(
             fast_hits,
             [
-                true, true, false, true, false, true, false, false, false, false, false, false,
+                true, true, false, true, false, true, false, true, false, false, false, false,
                 false, false
             ]
         );
@@ -2069,5 +2096,220 @@ mod tests {
         assert!(ref_block_attrs_equal(&a, &b));
         b.filter = FilterStatus::LowQual as u8;
         assert!(!ref_block_attrs_equal(&a, &b));
+    }
+
+    #[test]
+    fn test_deepvariant_1_10_format_varieties() {
+        // 1) DV 1.10+ without MED_DP (`GT:GQ:MIN_DP:PL`): first ref block adapts hint to MinDp,
+        //    then 0/0, ./. (PL[0] != 0), and zero-depth ./. all hit FastStreamParse::RefBlock.
+        let min_dp_lines: &[&[u8]] = &[
+            b"10001001\t.\tT\t<*>\t0\t.\tEND=10001050\tGT:GQ:MIN_DP:PL\t0/0:50:16:0,48,479\n",
+            b"10001051\t.\tA\t<*>\t0\t.\tEND=10001060\tGT:GQ:MIN_DP:PL\t./.:0:17:8,0,398\n",
+            b"10001061\t.\tC\t<*>\t0\t.\tEND=10001070\tGT:GQ:MIN_DP:PL\t0/0:45:19:0,54,539\n",
+            b"10001071\t.\tG\t<*>\t0\t.\tEND=10001080\tGT:GQ:MIN_DP:PL\t./.:0:0:0,0,0\n",
+        ];
+        let mut min_dp_state = SampleParserState::default();
+        let mut min_dp_hits = Vec::new();
+        let mut min_dp_blocks = Vec::new();
+        for &after in min_dp_lines {
+            let mut full_line = b"1\t".to_vec();
+            full_line.extend_from_slice(&after[..after.len() - 1]);
+            let ParsedGvcfRecord::RefBlock { block: expected, .. } =
+                parse_gvcf_line(&full_line).unwrap().unwrap()
+            else {
+                panic!("expected RefBlock");
+            };
+
+            let slow_after = String::from_utf8(after[..after.len() - 1].to_vec())
+                .unwrap()
+                .replacen("\t0\t.\tEND=", "\t0\tPASS\tEND=", 1);
+            let ParsedGvcfRecord::RefBlock { block: fallback, .. } =
+                parse_gvcf_line_after_chrom(b"1", slow_after.as_bytes()).unwrap().unwrap()
+            else {
+                panic!("expected RefBlock from fallback");
+            };
+            assert_eq!(expected, fallback);
+
+            let res = parse_fast_after_chrom_eol(after, &min_dp_state).unwrap();
+            min_dp_hits.push(matches!(res, FastStreamParse::RefBlock { .. }));
+            let StreamRecord::RefBlock(stream_blk, consumed) = (match res {
+                FastStreamParse::RefBlock { block, consumed } => {
+                    StreamRecord::RefBlock(block, consumed)
+                }
+                FastStreamParse::NeedSlowPath {
+                    pos,
+                    after_pos_offset,
+                    canonical_sample,
+                } => parse_slow_after_pos_eol(
+                    after,
+                    pos,
+                    after_pos_offset,
+                    canonical_sample,
+                    &mut min_dp_state,
+                )
+                .unwrap(),
+            }) else {
+                panic!("expected RefBlock from stream");
+            };
+            assert_eq!(consumed, after.len());
+            assert_eq!(stream_blk, expected);
+            assert_eq!(stream_blk.dp, stream_blk.min_dp);
+            min_dp_blocks.push(stream_blk);
+        }
+        assert_eq!(min_dp_state.ref_format_hint, RefFormatSchema::MinDp);
+        assert_eq!(min_dp_hits, [false, true, true, true]);
+        assert!(min_dp_blocks[1].is_missing());
+        assert_eq!(min_dp_blocks[1].pl_array(), [8, 0, 398]);
+        assert!(min_dp_blocks[3].is_missing());
+        assert_eq!(min_dp_blocks[3].min_dp, 0);
+        assert_eq!(min_dp_blocks[3].dp, 0);
+
+        // 2) DV 1.10+ with MED_DP (`GT:GQ:MIN_DP:MED_DP:PL`): 0/0 and ./. (PL[0] != 0) both hit
+        //    FastStreamParse::RefBlock and preserve distinct min_dp vs dp (MED_DP).
+        let med_state = SampleParserState::default();
+        let med_cases: &[(&[u8], u16, u16, [u16; 3], bool)] = &[
+            (
+                b"10002001\t.\tA\t<*>\t0\t.\tEND=10002020\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:19:22:0,57,569\n",
+                19,
+                22,
+                [0, 57, 569],
+                false,
+            ),
+            (
+                b"10002021\t.\tT\t<*>\t0\t.\tEND=10002025\tGT:GQ:MIN_DP:MED_DP:PL\t./.:0:22:25:23,0,503\n",
+                22,
+                25,
+                [23, 0, 503],
+                true,
+            ),
+        ];
+        for &(after, exp_min_dp, exp_dp, exp_pl, exp_missing) in med_cases {
+            let FastStreamParse::RefBlock { block, consumed } =
+                parse_fast_after_chrom_eol(after, &med_state).unwrap()
+            else {
+                panic!("expected FastStreamParse::RefBlock for MED_DP line");
+            };
+            assert_eq!(consumed, after.len());
+            assert_eq!(block.min_dp, exp_min_dp);
+            assert_eq!(block.dp, exp_dp);
+            assert_eq!(block.pl_array(), exp_pl);
+            assert_eq!(block.is_missing(), exp_missing);
+
+            let slow_after = String::from_utf8(after[..after.len() - 1].to_vec())
+                .unwrap()
+                .replacen("\t0\t.\tEND=", "\t0\tPASS\tEND=", 1);
+            let ParsedGvcfRecord::RefBlock { block: fallback, .. } =
+                parse_gvcf_line_after_chrom(b"1", slow_after.as_bytes()).unwrap().unwrap()
+            else {
+                panic!("expected RefBlock from fallback");
+            };
+            assert_eq!(block, fallback);
+        }
+        assert_eq!(med_state.ref_format_hint, RefFormatSchema::MedDp);
+
+        // 3) DV 1.10+ haploid reference blocks and haploid variant (chrX/chrY)
+        let hap_ref0 = b"Y\t100001\t.\tG\t<*>\t0\t.\tEND=100050\tGT:GQ:MIN_DP:PL\t0:50:18:0,54\n";
+        let StreamRecord::RefBlock(hap_blk0, hap_c0) =
+            parse_record_after_chrom_eol(&hap_ref0[2..], &mut SampleParserState::default()).unwrap()
+        else {
+            panic!("expected haploid RefBlock");
+        };
+        assert_eq!(hap_c0, hap_ref0.len() - 2);
+        assert!(hap_blk0.is_haploid());
+        assert!(!hap_blk0.is_missing());
+        assert_eq!(hap_blk0.gq, 50);
+        assert_eq!(hap_blk0.min_dp, 18);
+        assert_eq!(hap_blk0.dp, 18);
+        assert_eq!(hap_blk0.pl_array(), [0, 54, 54]);
+
+        let hap_ref_miss =
+            b"Y\t100051\t.\tA\t<*>\t0\t.\tEND=100060\tGT:GQ:MIN_DP:MED_DP:PL\t.:0:18:19:12,0\n";
+        let StreamRecord::RefBlock(hap_blk_miss, hap_c1) =
+            parse_record_after_chrom_eol(&hap_ref_miss[2..], &mut SampleParserState::default())
+                .unwrap()
+        else {
+            panic!("expected missing haploid RefBlock");
+        };
+        assert_eq!(hap_c1, hap_ref_miss.len() - 2);
+        assert!(hap_blk_miss.is_haploid());
+        assert!(hap_blk_miss.is_missing());
+        assert_eq!(hap_blk_miss.gq, 0);
+        assert_eq!(hap_blk_miss.min_dp, 18);
+        assert_eq!(hap_blk_miss.dp, 19);
+        assert_eq!(hap_blk_miss.pl_array(), [12, 0, 0]);
+
+        let hap_var = b"Y\t100061\t.\tC\tT,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1:45:20:0,20,0:1,0:450,0";
+        let ParsedGvcfRecord::Variant { record: hv, .. } =
+            parse_gvcf_line(hap_var).unwrap().unwrap()
+        else {
+            panic!("expected haploid Variant");
+        };
+        assert_eq!(hv.gt, [GenotypeAllele::allele(1), GenotypeAllele::NONE]);
+        assert!(!hv.phased);
+        assert_eq!(hv.gq, 45);
+        assert_eq!(hv.dp, 20);
+        assert_eq!(hv.ad.as_slice(), &[0, 20, 0]);
+        assert_eq!(hv.vaf.as_slice(), &[1.0, 0.0]);
+        assert_eq!(hv.pl.as_slice(), &[450, 0]);
+
+        // 4) DV 1.10+ variant formats: unphased, phased PS:PL, WhatsHap PL:PS,
+        //    methylation-enabled MF:MD:MT (both with and without PS), plus filters.
+        let sr_refcall = b"1\t10003001\t.\tG\tA,<*>\t3.2\tRefCall\t.\tGT:GQ:DP:AD:VAF:PL\t0/0:15:24:22,2,0:0.083333,0:0,18,220,990,990,990";
+        let ParsedGvcfRecord::Variant { record: r1, .. } =
+            parse_gvcf_line(sr_refcall).unwrap().unwrap()
+        else {
+            panic!("expected Variant");
+        };
+        assert_eq!(r1.filter, FilterStatus::RefCall);
+        assert_eq!(r1.gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
+        assert_eq!(r1.ps, None);
+        assert_eq!(r1.gq, 15);
+        assert_eq!(r1.dp, 24);
+        assert_eq!(r1.pl.as_slice(), &[0, 18, 220, 990, 990, 990]);
+
+        let lr_ps_pl = b"1\t10003010\t.\tA\tG,<*>\t38.5\tPASS\t.\tGT:GQ:DP:AD:VAF:PS:PL\t0|1:38:30:14,16,0:0.533333,0:10000001:380,0,350,990,990,990";
+        let whatshap_pl_ps = b"1\t10003010\t.\tA\tG,<*>\t38.5\tPASS\t.\tGT:GQ:DP:AD:VAF:PL:PS\t0|1:38:30:14,16,0:0.533333,0:380,0,350,990,990,990:10000001";
+        let meth_no_ps = b"1\t10003010\t.\tA\tG,<*>\t38.5\tPASS\t.\tGT:GQ:DP:AD:VAF:PL:MF:MD:MT\t0|1:38:30:14,16,0:0.533333,0:380,0,350,990,990,990:0.1,0.9:1,14:0/1";
+        let meth_with_ps = b"1\t10003010\t.\tA\tG,<*>\t38.5\tLowQual\t.\tGT:GQ:DP:AD:VAF:PS:PL:MF:MD:MT\t0|1:38:30:14,16,0:0.533333,0:10000001:380,0,350,990,990,990:0.1,0.9:1,14:0/1";
+
+        let ParsedGvcfRecord::Variant { record: v_ps_pl, .. } =
+            parse_gvcf_line(lr_ps_pl).unwrap().unwrap()
+        else {
+            panic!("expected Variant");
+        };
+        let ParsedGvcfRecord::Variant { record: v_pl_ps, .. } =
+            parse_gvcf_line(whatshap_pl_ps).unwrap().unwrap()
+        else {
+            panic!("expected Variant");
+        };
+        let ParsedGvcfRecord::Variant { record: v_meth_no_ps, .. } =
+            parse_gvcf_line(meth_no_ps).unwrap().unwrap()
+        else {
+            panic!("expected Variant");
+        };
+        let ParsedGvcfRecord::Variant { record: v_meth_ps, .. } =
+            parse_gvcf_line(meth_with_ps).unwrap().unwrap()
+        else {
+            panic!("expected Variant");
+        };
+
+        assert_eq!(v_ps_pl, v_pl_ps);
+        assert_eq!(v_ps_pl.ps, Some(10000001));
+        assert!(v_ps_pl.phased);
+        assert_eq!(v_meth_no_ps.ps, None);
+        assert_eq!(v_meth_no_ps.pl, v_ps_pl.pl);
+        assert_eq!(v_meth_ps.filter, FilterStatus::LowQual);
+        assert_eq!(v_meth_ps.ps, Some(10000001));
+        assert_eq!(v_meth_ps.pl, v_ps_pl.pl);
+
+        let nocall_var = b"1\t10003020\t.\tT\tC,<*>\t1.5\tNoCall\t.\tGT:GQ:DP:AD:VAF:PL\t./.:1:0:0,0,0:0,0:0,0,0,0,0,0";
+        let ParsedGvcfRecord::Variant { record: v_nc, .. } =
+            parse_gvcf_line(nocall_var).unwrap().unwrap()
+        else {
+            panic!("expected Variant");
+        };
+        assert_eq!(v_nc.filter, FilterStatus::NoCall);
+        assert_eq!(v_nc.gt, [GenotypeAllele::MISSING, GenotypeAllele::MISSING]);
+        assert_eq!(v_nc.dp, 0);
     }
 }
