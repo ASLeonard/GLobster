@@ -1610,6 +1610,11 @@ fn batch_window_count(batch_regions: &[MacroRegion]) -> usize {
         .sum()
 }
 
+#[inline]
+fn should_run_in_cur_buffered_wave(slot_ready_or_done: bool, cur_rem_bytes: usize) -> bool {
+    slot_ready_or_done || cur_rem_bytes > 0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ingest_batch_in_memory<'a>(
     batch_idx: usize,
@@ -1769,6 +1774,38 @@ fn ingest_batch_in_memory<'a>(
 
             sort_by_cpu_ewma(&mut ready_streams);
             let mut completed = run_stream_wave(ready_streams)?;
+
+            if !pending_streams.is_empty() {
+                let mut cur_buffered_wave = Vec::new();
+                let mut empty_pending = Vec::new();
+                for (sample_idx, stream) in pending_streams {
+                    if should_run_in_cur_buffered_wave(
+                        ring.slot_has_ready_or_done(sample_idx),
+                        stream.cur_buf_remaining(),
+                    ) {
+                        cur_buffered_wave.push((sample_idx, stream));
+                    } else {
+                        empty_pending.push((sample_idx, stream));
+                    }
+                }
+                pending_streams = empty_pending;
+
+                if !cur_buffered_wave.is_empty() {
+                    cur_buffered_wave.sort_unstable_by_key(|(sample_idx, _)| {
+                        let ewma = sample_ewma_ns
+                            .as_deref()
+                            .and_then(|s| s.get(*sample_idx).copied())
+                            .unwrap_or(0);
+                        (
+                            ring.slot_has_ready_or_done(*sample_idx),
+                            ewma,
+                            std::cmp::Reverse(*sample_idx),
+                        )
+                    });
+                    let wave2_done = run_stream_wave(cur_buffered_wave)?;
+                    completed.extend(wave2_done);
+                }
+            }
 
             while !pending_streams.is_empty() {
                 let pending_indices: Vec<usize> =
@@ -5403,5 +5440,16 @@ MemAvailable:   45678900 kB
         assert_eq!(ring_stats.total_seeks, 0);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_cur_buffered_wave_avoids_false_deferral() {
+        // Streams that already hold buffered bytes (`cur_rem_bytes > 0`) or have a ready/EOF
+        // ring slot must dispatch immediately after Wave 1 rather than blocking in wait_for_any_ready.
+        assert!(should_run_in_cur_buffered_wave(false, 1));
+        assert!(should_run_in_cur_buffered_wave(false, 512 * 1024));
+        assert!(should_run_in_cur_buffered_wave(true, 0));
+        assert!(should_run_in_cur_buffered_wave(true, 4096));
+        assert!(!should_run_in_cur_buffered_wave(false, 0));
     }
 }
