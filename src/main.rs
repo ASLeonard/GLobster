@@ -8,7 +8,7 @@ use globster::genotyper::FilterConfig;
 use globster::index::TargetRegions;
 use globster::ploidy::PloidyConfig;
 use globster::writer::{DEFAULT_BGZF_COMPRESSION_LEVEL, OutputIndexFormat};
-use globster::{IoConfig, IoMode, MergeConfig, run_merge_pipeline};
+use globster::{BgzfDecoder, IoConfig, IoMode, MergeConfig, run_merge_pipeline};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliIoMode {
@@ -23,6 +23,30 @@ impl From<CliIoMode> for IoMode {
             CliIoMode::Auto => IoMode::Auto,
             CliIoMode::Stream => IoMode::Stream,
             CliIoMode::Indexed => IoMode::Indexed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliBgzfDecoder {
+    Libdeflate,
+    Sirocco,
+}
+
+impl Default for CliBgzfDecoder {
+    fn default() -> Self {
+        match BgzfDecoder::default() {
+            BgzfDecoder::Libdeflate => Self::Libdeflate,
+            BgzfDecoder::Sirocco => Self::Sirocco,
+        }
+    }
+}
+
+impl From<CliBgzfDecoder> for BgzfDecoder {
+    fn from(dec: CliBgzfDecoder) -> Self {
+        match dec {
+            CliBgzfDecoder::Libdeflate => BgzfDecoder::Libdeflate,
+            CliBgzfDecoder::Sirocco => BgzfDecoder::Sirocco,
         }
     }
 }
@@ -131,6 +155,10 @@ struct Cli {
     /// Input reading strategy: `auto` (stream whole-genome if monotonic, else indexed), `stream`, or `indexed`.
     #[arg(long = "io-mode", value_enum, default_value_t = CliIoMode::Auto)]
     io_mode: CliIoMode,
+
+    /// BGZF input decompression backend (`libdeflate` or `sirocco`).
+    #[arg(long = "bgzf-decoder", value_enum, default_value_t = CliBgzfDecoder::default())]
+    bgzf_decoder: CliBgzfDecoder,
 
     /// Per-sample sequential read buffer size in KiB (default: auto, up to 2048 KiB in stream mode or 64 KiB in indexed mode).
     #[arg(long = "read-buffer-kb", value_name = "KIB")]
@@ -426,6 +454,7 @@ fn main() -> Result<()> {
             compression_level: cli.compression_level,
             output_sync_file_range: cli.output_sync_file_range && !cli.no_output_sync_file_range,
             input_fadvise_random: cli.input_fadvise_random,
+            bgzf_decoder: cli.bgzf_decoder.into(),
         },
     };
 
@@ -646,6 +675,7 @@ mod tests {
     fn test_cli_io_redesign_flags_parsing() {
         let cli_default = Cli::parse_from(["globster", "/tmp/a.g.vcf.gz", "-o", "out.vcf.gz"]);
         assert_eq!(cli_default.io_mode, CliIoMode::Auto);
+        assert_eq!(cli_default.bgzf_decoder, CliBgzfDecoder::default());
         assert_eq!(cli_default.read_buffer_kb, None);
         assert_eq!(cli_default.io_concurrency, None);
         assert_eq!(cli_default.io_threads, None);
@@ -671,6 +701,8 @@ mod tests {
             "0",
             "--io-mode",
             "indexed",
+            "--bgzf-decoder",
+            "sirocco",
             "--read-buffer-kb",
             "2048",
             "--io-concurrency",
@@ -690,6 +722,7 @@ mod tests {
             "1",
         ]);
         assert_eq!(cli_custom.io_mode, CliIoMode::Indexed);
+        assert_eq!(cli_custom.bgzf_decoder, CliBgzfDecoder::Sirocco);
         assert_eq!(cli_custom.read_buffer_kb, Some(2048));
         assert_eq!(cli_custom.io_concurrency, Some(0));
         assert_eq!(cli_custom.io_threads, Some(20));

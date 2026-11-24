@@ -20,6 +20,7 @@ noodles = { version = "0.119.0", features = ["vcf", "bcf", "bgzf", "tabix", "csi
 noodles-bgzf = { version = "0.52.0", features = ["libdeflate"] }
 rayon = "1.10"
 ryu = "1.0"
+sirocco = "0.3"
 smallvec = { version = "1.13", features = ["union", "const_generics", "const_new"] }
 surrealkv = "1.0.0"
 tempfile = "3.14"

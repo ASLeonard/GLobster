@@ -25,6 +25,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 use crate::genotyper::{
     DefaultDeepVariantAggregator, FilterConfig, MergedSiteRecord, genotype_window_with_config,
 };
+pub use crate::index::BgzfDecoder;
 use crate::index::MacroRegion;
 use crate::index::{
     ContigInfo, IoCounters, ReadLimiter, RingPrefetcher, SampleDataset, SampleStreamState,
@@ -94,6 +95,8 @@ pub struct IoConfig {
     pub output_sync_file_range: bool,
     /// Whether to advise `POSIX_FADV_RANDOM` on cached streaming input file handles on Linux.
     pub input_fadvise_random: bool,
+    /// BGZF input decompression backend (`Libdeflate` or `Sirocco`).
+    pub bgzf_decoder: BgzfDecoder,
 }
 
 impl Default for IoConfig {
@@ -110,6 +113,7 @@ impl Default for IoConfig {
             compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
             output_sync_file_range: false,
             input_fadvise_random: false,
+            bgzf_decoder: BgzfDecoder::default(),
         }
     }
 }
@@ -1205,6 +1209,7 @@ fn ingest_batch_in_memory<'a>(
     split_large_regions: bool,
     buf_cap: usize,
     limiter: Option<&'a ReadLimiter>,
+    bgzf_decoder: BgzfDecoder,
     sample_streams: Option<&mut Vec<(usize, SampleStreamState<'a>)>>,
     sample_ewma_ns: Option<&mut [u64]>,
     io_pool: Option<&rayon::ThreadPool>,
@@ -1350,6 +1355,7 @@ fn ingest_batch_in_memory<'a>(
                     task.target_intervals,
                     buf_cap,
                     limiter,
+                    bgzf_decoder,
                 )?;
                 for (_, buf) in &sparse {
                     ploidy_config.validate_sample_window(
@@ -1648,13 +1654,14 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             extra_flags.push_str(", in_fadv=random");
         }
         eprintln!(
-            "[globster] Planned {} batch(es) across {} macro-region(s) (max {} windows/batch, window={} bp, memtable={} MiB) | io_mode={}, buf={} KiB, io_concurrency={}, ring={}, prefetch={}{}, async_writer={}, zlevel={}{}",
+            "[globster] Planned {} batch(es) across {} macro-region(s) (max {} windows/batch, window={} bp, memtable={} MiB) | io_mode={}, bgzf_dec={}, buf={} KiB, io_concurrency={}, ring={}, prefetch={}{}, async_writer={}, zlevel={}{}",
             total_batches,
             macro_regions.len(),
             max_batch_windows,
             config.window_size,
             config.max_memtable_mb,
             if use_stream { "stream" } else { "indexed" },
+            config.io_config.bgzf_decoder.as_str(),
             buf_cap / 1024,
             lim_desc,
             ring_desc,
@@ -1939,6 +1946,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             let ploidy_ref = &config.ploidy_config;
             let limiter_ref = limiter.as_ref();
             let io_pool_ref = io_pool.as_ref();
+            let bgzf_decoder = config.io_config.bgzf_decoder;
 
             let ingest_handle = std::thread::Builder::new()
                 .name(String::from("globster-ing"))
@@ -1958,7 +1966,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                                         buf_cap,
                                         limiter_ref,
                                         ring_ref,
-                                    ),
+                                    )
+                                    .with_bgzf_decoder(bgzf_decoder),
                                 )
                             })
                             .collect::<Vec<_>>(),
@@ -1978,6 +1987,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         split_large_regions,
                         buf_cap,
                         limiter_ref,
+                        bgzf_decoder,
                         streams.as_mut(),
                         Some(&mut sample_ewma_ns),
                         io_pool_ref,
@@ -2038,7 +2048,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                                     buf_cap,
                                     limiter.as_ref(),
                                     ring_ref,
-                                ),
+                                )
+                                .with_bgzf_decoder(config.io_config.bgzf_decoder),
                             )
                         })
                         .collect::<Vec<_>>(),
@@ -2078,6 +2089,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         split_large_regions,
                         buf_cap,
                         limiter.as_ref(),
+                        config.io_config.bgzf_decoder,
                         streams.as_mut(),
                         Some(&mut sample_ewma_ns),
                         io_pool.as_ref(),
@@ -2208,6 +2220,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                                                 task.target_intervals,
                                                 buf_cap,
                                                 limiter.as_ref(),
+                                                config.io_config.bgzf_decoder,
                                             )?;
                                         for (win_id, buf) in &sparse_windows {
                                             config.ploidy_config.validate_sample_window(
