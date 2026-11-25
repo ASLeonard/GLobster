@@ -88,7 +88,7 @@ For whole-genome merges without out-of-order `-r` targets, `--io-mode auto` sele
   2. Current-batch `urgent` slots,
   3. Lowest buffered runway `(cur_buf_remaining + ring_ready_bytes) / ewma_batch_bytes`, ensuring dense/high-depth samples do not starve behind shallow samples.
 - **Non-Starving Wave Dispatch:** Computes ready streams first (ordered by pure-CPU EWMA), dispatches remaining `cur_buf`-backed streams immediately in Wave 2 so samples holding enough bytes never block behind future read-ahead blocks (`wait=0`), and parks only truly empty (`cur_buf == 0`) slots on `wait_for_any_ready` without tying up Rayon compute threads.
-- **Hysteretic `AdaptiveIoController`:** When `--io-concurrency` is unset in ring stream mode, starts at `min(threads, 32)` active readers (with pool headroom up to `clamp(threads * 2, 32, 64)`). Only if 3 consecutive batches stall (`io_wait >= 5%` and `wait >= 50 ms`) does it step up by `+8` readers, wait 1 settle batch, verify Little's Law throughput over 4 live epoch-tagged `RingReaderStats` batches (`>= +5%` gain to keep), or revert with a 32-batch cooldown when OST bandwidth saturates.
+- **Hysteretic `AdaptiveIoController`:** When `--io-concurrency` is unset in ring stream mode, starts at `min(threads, 32)` active readers (with pool headroom up to `clamp(threads * 2, 32, 64)`). Only if 3 consecutive batches stall (`io_wait >= 5%` and `wait >= 50 ms`) does it enter an unbiased 4-batch baseline window (aborting back to monitoring if stalls clear), then step up by `+8` readers, wait 1 settle batch, verify Little's Law throughput over 4 live epoch-tagged `RingReaderStats` batches (`>= +8%` gain to keep), or revert with exponential cooldown backoff (`32 -> 64 -> 128 -> 256` batches) when OST bandwidth saturates.
 
 ---
 

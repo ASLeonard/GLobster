@@ -991,6 +991,7 @@ enum AdaptiveIoAction {
         to: usize,
         baseline_bps: f64,
         probe_bps: f64,
+        cooldown: usize,
     },
 }
 
@@ -998,8 +999,11 @@ enum AdaptiveIoAction {
 enum AdaptiveIoPhase {
     Monitoring {
         stall_streak: usize,
+    },
+    Baseline {
         bps_sum: f64,
-        bps_count: usize,
+        count: usize,
+        stall_count: usize,
     },
     Probing {
         prev_limit: usize,
@@ -1019,6 +1023,7 @@ struct AdaptiveIoController {
     cur_limit: usize,
     max_limit: usize,
     step: usize,
+    revert_streak: u32,
     phase: AdaptiveIoPhase,
 }
 
@@ -1027,11 +1032,13 @@ impl AdaptiveIoController {
     const STALL_IO_WAIT_PCT: f64 = 5.0;
     const STALL_WAIT_NS: u64 = 50_000_000;
     const STALL_STREAK_TRIGGER: usize = 3;
+    const BASELINE_BATCHES: usize = 4;
     const PROBE_SETTLE_BATCHES: usize = 1;
     const PROBE_BATCHES: usize = 4;
-    const PROBE_GAIN_RATIO: f64 = 1.05;
+    const PROBE_GAIN_RATIO: f64 = 1.08;
     const KEEP_COOLDOWN: usize = 2;
     const REVERT_COOLDOWN: usize = 32;
+    const MAX_REVERT_BACKOFF_SHIFT: u32 = 3;
     const DEFAULT_STEP: usize = 8;
 
     fn new(enabled: bool, initial_limit: usize, max_limit: usize) -> Self {
@@ -1041,11 +1048,8 @@ impl AdaptiveIoController {
             cur_limit: initial_limit,
             max_limit,
             step: Self::DEFAULT_STEP,
-            phase: AdaptiveIoPhase::Monitoring {
-                stall_streak: 0,
-                bps_sum: 0.0,
-                bps_count: 0,
-            },
+            revert_streak: 0,
+            phase: AdaptiveIoPhase::Monitoring { stall_streak: 0 },
         }
     }
 
@@ -1078,45 +1082,61 @@ impl AdaptiveIoController {
             io_wait_pct >= Self::STALL_IO_WAIT_PCT && stats.counters.wait_ns >= Self::STALL_WAIT_NS;
 
         match &mut self.phase {
-            AdaptiveIoPhase::Monitoring {
-                stall_streak,
-                bps_sum,
-                bps_count,
-            } => {
+            AdaptiveIoPhase::Monitoring { stall_streak } => {
                 if self.cur_limit >= self.max_limit {
                     *stall_streak = 0;
-                    *bps_sum = 0.0;
-                    *bps_count = 0;
                     return AdaptiveIoAction::None;
                 }
                 if is_stalling && valid_io {
                     *stall_streak += 1;
-                    *bps_sum += effective_bps;
-                    *bps_count += 1;
                     if *stall_streak >= Self::STALL_STREAK_TRIGGER {
-                        let baseline_bps = *bps_sum / (*bps_count as f64);
-                        let prev_limit = self.cur_limit;
-                        let next_limit = (self.cur_limit + self.step).min(self.max_limit);
-                        self.cur_limit = next_limit;
-                        self.phase = AdaptiveIoPhase::Probing {
-                            prev_limit,
-                            baseline_bps,
-                            settle_remaining: Self::PROBE_SETTLE_BATCHES,
-                            probe_bps_sum: 0.0,
-                            probe_count: 0,
-                        };
-                        return AdaptiveIoAction::StepUp {
-                            from: prev_limit,
-                            to: next_limit,
-                            baseline_bps,
+                        self.phase = AdaptiveIoPhase::Baseline {
+                            bps_sum: 0.0,
+                            count: 0,
+                            stall_count: 0,
                         };
                     }
                 } else if !is_stalling {
                     *stall_streak = 0;
-                    *bps_sum = 0.0;
-                    *bps_count = 0;
                 }
                 AdaptiveIoAction::None
+            }
+            AdaptiveIoPhase::Baseline {
+                bps_sum,
+                count,
+                stall_count,
+            } => {
+                if !valid_io {
+                    return AdaptiveIoAction::None;
+                }
+                *bps_sum += effective_bps;
+                *count += 1;
+                if is_stalling {
+                    *stall_count += 1;
+                }
+                if *count < Self::BASELINE_BATCHES {
+                    return AdaptiveIoAction::None;
+                }
+                if *stall_count == 0 {
+                    self.phase = AdaptiveIoPhase::Monitoring { stall_streak: 0 };
+                    return AdaptiveIoAction::None;
+                }
+                let baseline_bps = *bps_sum / (*count as f64);
+                let prev_limit = self.cur_limit;
+                let next_limit = (self.cur_limit + self.step).min(self.max_limit);
+                self.cur_limit = next_limit;
+                self.phase = AdaptiveIoPhase::Probing {
+                    prev_limit,
+                    baseline_bps,
+                    settle_remaining: Self::PROBE_SETTLE_BATCHES,
+                    probe_bps_sum: 0.0,
+                    probe_count: 0,
+                };
+                AdaptiveIoAction::StepUp {
+                    from: prev_limit,
+                    to: next_limit,
+                    baseline_bps,
+                }
             }
             AdaptiveIoPhase::Probing {
                 prev_limit,
@@ -1142,6 +1162,7 @@ impl AdaptiveIoController {
                 let probe_bps = *probe_bps_sum / (*probe_count as f64);
                 if probe_bps >= base * Self::PROBE_GAIN_RATIO {
                     let limit = self.cur_limit;
+                    self.revert_streak = 0;
                     self.phase = AdaptiveIoPhase::Cooldown {
                         remaining: Self::KEEP_COOLDOWN,
                     };
@@ -1152,15 +1173,19 @@ impl AdaptiveIoController {
                     }
                 } else {
                     let from = self.cur_limit;
+                    let cooldown = Self::REVERT_COOLDOWN
+                        << self.revert_streak.min(Self::MAX_REVERT_BACKOFF_SHIFT);
+                    self.revert_streak = self.revert_streak.saturating_add(1);
                     self.cur_limit = prev;
                     self.phase = AdaptiveIoPhase::Cooldown {
-                        remaining: Self::REVERT_COOLDOWN,
+                        remaining: cooldown,
                     };
                     AdaptiveIoAction::Revert {
                         from,
                         to: prev,
                         baseline_bps: base,
                         probe_bps,
+                        cooldown,
                     }
                 }
             }
@@ -1168,11 +1193,7 @@ impl AdaptiveIoController {
                 if *remaining > 1 {
                     *remaining -= 1;
                 } else {
-                    self.phase = AdaptiveIoPhase::Monitoring {
-                        stall_streak: 0,
-                        bps_sum: 0.0,
-                        bps_count: 0,
-                    };
+                    self.phase = AdaptiveIoPhase::Monitoring { stall_streak: 0 };
                 }
                 AdaptiveIoAction::None
             }
@@ -1228,18 +1249,20 @@ fn apply_adaptive_io_observation(
             to,
             baseline_bps,
             probe_bps,
+            cooldown,
         } => {
             if let Some(r) = ring {
                 r.set_active_reader_limit(to);
             }
             if verbose {
                 eprintln!(
-                    "[globster] [batch {}] Adaptive io_concurrency: reverting {} -> {} (saturated {:.0} vs {:.0} MiB/s; cooldown 32 batches)",
+                    "[globster] [batch {}] Adaptive io_concurrency: reverting {} -> {} (saturated {:.0} vs {:.0} MiB/s; cooldown {} batches)",
                     batch_idx + 1,
                     from,
                     to,
                     probe_bps / (1024.0 * 1024.0),
                     baseline_bps / (1024.0 * 1024.0),
+                    cooldown,
                 );
             }
         }
@@ -5148,10 +5171,11 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
             AdaptiveIoAction::None
         );
 
-        // 3 consecutive stalling batches trigger StepUp (32 -> 40)
+        // 3 consecutive stalling trigger batches enter Baseline; 4 baseline batches emit StepUp (32 -> 40)
         // Baseline effective_bps at limit=32: 32 * 300 MiB / 16s = 600 MiB/s
-        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
-        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        for _ in 0..6 {
+            assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        }
         match ctrl.observe_batch(&stall_stats, stall_reader) {
             AdaptiveIoAction::StepUp { from, to, .. } => {
                 assert_eq!((from, to), (32, 40));
@@ -5166,8 +5190,8 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
             AdaptiveIoAction::None
         );
 
-        // 3. Probe over 4 valid batches with >= 5% gain keeps 40 (and ignores skewed settle batch above)
-        // Probe effective_bps at limit=40: 40 * 300 MiB / 16s = 750 MiB/s (+25% > +5%)
+        // 3. Probe over 4 valid batches with >= 8% gain keeps 40 (and ignores skewed settle batch above)
+        // Probe effective_bps at limit=40: 40 * 300 MiB / 16s = 750 MiB/s (+25% > +8%)
         for _ in 0..3 {
             assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
         }
@@ -5190,15 +5214,16 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
             assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
         }
 
-        // 3 more stalling batches step up 40 -> 48 (baseline 750 MiB/s)
-        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
-        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        // 3 trigger + 4 baseline batches step up 40 -> 48 (baseline 750 MiB/s)
+        for _ in 0..6 {
+            assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        }
         match ctrl.observe_batch(&stall_stats, stall_reader) {
             AdaptiveIoAction::StepUp { from, to, .. } => assert_eq!((from, to), (40, 48)),
             other => panic!("expected StepUp 40->48, got {other:?}"),
         }
 
-        // 4. Saturated OSTs: pread time scales linearly with limit=48 => same 750 MiB/s (< 1.05 * 750)
+        // 4. Saturated OSTs: pread time scales linearly with limit=48 => same 750 MiB/s (< 1.08 * 750)
         // Probe effective_bps at limit=48: 48 * 300 MiB / 19.2s = 750 MiB/s
         // First batch is discarded as the settle batch (feed fast phantom numbers to verify it's ignored).
         let (sat_stats, sat_reader) = mk_obs(300 * 1024 * 1024, 19_200, 400, 4_000);
@@ -5211,7 +5236,15 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
             assert_eq!(ctrl.observe_batch(&sat_stats, sat_reader), AdaptiveIoAction::None);
         }
         match ctrl.observe_batch(&sat_stats, sat_reader) {
-            AdaptiveIoAction::Revert { from, to, .. } => assert_eq!((from, to), (48, 40)),
+            AdaptiveIoAction::Revert {
+                from,
+                to,
+                cooldown,
+                ..
+            } => {
+                assert_eq!((from, to), (48, 40));
+                assert_eq!(cooldown, 32);
+            }
             other => panic!("expected Revert 48->40, got {other:?}"),
         }
 
@@ -5219,12 +5252,187 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
         for _ in 0..32 {
             assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
         }
-        // After 32-batch cooldown, 3 more stalls trigger another probe
-        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
-        assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        // After 32-batch cooldown, 3 trigger + 4 baseline batches trigger another probe
+        for _ in 0..6 {
+            assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        }
         match ctrl.observe_batch(&stall_stats, stall_reader) {
             AdaptiveIoAction::StepUp { from, to, .. } => assert_eq!((from, to), (40, 48)),
             other => panic!("expected StepUp after cooldown, got {other:?}"),
+        }
+
+        // 5. Second consecutive revert doubles cooldown backoff to 64 batches
+        for _ in 0..4 {
+            assert_eq!(ctrl.observe_batch(&sat_stats, sat_reader), AdaptiveIoAction::None);
+        }
+        match ctrl.observe_batch(&sat_stats, sat_reader) {
+            AdaptiveIoAction::Revert {
+                from,
+                to,
+                cooldown,
+                ..
+            } => {
+                assert_eq!((from, to), (48, 40));
+                assert_eq!(cooldown, 64);
+            }
+            other => panic!("expected 2nd Revert 48->40, got {other:?}"),
+        }
+
+        // 6. Keeping a step-up resets revert_streak back to 0 (next revert uses 32 again)
+        for _ in 0..64 {
+            assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        }
+        for _ in 0..6 {
+            assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        }
+        assert!(matches!(
+            ctrl.observe_batch(&stall_stats, stall_reader),
+            AdaptiveIoAction::StepUp {
+                from: 40,
+                to: 48,
+                ..
+            }
+        ));
+        // Boost throughput at 48 by > 8% so Keep triggers (48 * 300 MiB / 16s = 900 MiB/s vs 750 MiB/s)
+        for _ in 0..4 {
+            assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        }
+        assert!(matches!(
+            ctrl.observe_batch(&stall_stats, stall_reader),
+            AdaptiveIoAction::Keep { limit: 48, .. }
+        ));
+        for _ in 0..2 {
+            assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        }
+        for _ in 0..6 {
+            assert_eq!(ctrl.observe_batch(&stall_stats, stall_reader), AdaptiveIoAction::None);
+        }
+        assert!(matches!(
+            ctrl.observe_batch(&stall_stats, stall_reader),
+            AdaptiveIoAction::StepUp {
+                from: 48,
+                to: 56,
+                ..
+            }
+        ));
+        // Saturated at 56 -> Revert should use initial 32-batch cooldown again
+        let (sat56_stats, sat56_reader) = mk_obs(300 * 1024 * 1024, 22_400, 400, 4_000);
+        for _ in 0..4 {
+            assert_eq!(
+                ctrl.observe_batch(&sat56_stats, sat56_reader),
+                AdaptiveIoAction::None
+            );
+        }
+        match ctrl.observe_batch(&sat56_stats, sat56_reader) {
+            AdaptiveIoAction::Revert {
+                from,
+                to,
+                cooldown,
+                ..
+            } => {
+                assert_eq!((from, to), (56, 48));
+                assert_eq!(cooldown, 32);
+            }
+            other => panic!("expected Revert 56->48 with reset cooldown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_adaptive_io_controller_unbiased_baseline_and_transient_abort() {
+        let mk_obs = |bps_mib_s: f64, limit: usize, wait_ms: u64, task_sum_ms: u64| {
+            let pread_bytes = 300 * 1024 * 1024u64;
+            let pread_ns =
+                (((limit as f64) * (pread_bytes as f64)) / (bps_mib_s * 1024.0 * 1024.0) * 1e9)
+                    .round() as u64;
+            (
+                BatchIngestStats {
+                    ingest_wall_secs: 0.2,
+                    counters: IoCounters {
+                        pread_calls: 100,
+                        pread_bytes,
+                        pread_ns,
+                        wait_ns: wait_ms * 1_000_000,
+                        io_stall_ns: wait_ms * 1_000_000,
+                        seeks: 0,
+                    },
+                    task_total_ns_sum: task_sum_ms * 1_000_000,
+                    task_p50_ms: 2.0,
+                    task_p95_ms: 5.0,
+                    task_max_ms: 50.0,
+                    slowest_sample_name: String::from("S0"),
+                    slowest_sample_stall_ms: wait_ms as f64,
+                    slowest_sample_pread_ms: pread_ns as f64 / 1e6,
+                    transpose_ms: 0.5,
+                },
+                RingReaderStats {
+                    pread_calls: 100,
+                    pread_bytes,
+                    pread_ns,
+                },
+            )
+        };
+
+        // 1. Transient stall abort: 3 stalling trigger batches followed by 4 healthy batches abort without StepUp
+        let mut ctrl = AdaptiveIoController::new(true, 40, 64);
+        let (dip_stats, dip_reader) = mk_obs(1870.0, 40, 400, 4_000);
+        let (healthy_stats, healthy_reader) = mk_obs(2200.0, 40, 10, 4_000);
+        for _ in 0..3 {
+            assert_eq!(ctrl.observe_batch(&dip_stats, dip_reader), AdaptiveIoAction::None);
+        }
+        for _ in 0..4 {
+            assert_eq!(
+                ctrl.observe_batch(&healthy_stats, healthy_reader),
+                AdaptiveIoAction::None
+            );
+        }
+        // Must require another full 3 trigger batches after abort (not immediate StepUp)
+        assert_eq!(ctrl.observe_batch(&dip_stats, dip_reader), AdaptiveIoAction::None);
+        assert_eq!(ctrl.observe_batch(&dip_stats, dip_reader), AdaptiveIoAction::None);
+        assert_eq!(ctrl.observe_batch(&dip_stats, dip_reader), AdaptiveIoAction::None);
+
+        // 2. Regression-to-the-mean resistance:
+        //    3 depressed dip stalls at 1870 MiB/s triggered Baseline above.
+        //    Now feed 4 unbiased baseline batches (2 stalling @ 1900 MiB/s, 2 healthy @ 2200 MiB/s => mean 2050 MiB/s).
+        let (base_stall_s, base_stall_r) = mk_obs(1900.0, 40, 400, 4_000);
+        let (base_ok_s, base_ok_r) = mk_obs(2200.0, 40, 10, 4_000);
+        assert_eq!(ctrl.observe_batch(&base_stall_s, base_stall_r), AdaptiveIoAction::None);
+        assert_eq!(ctrl.observe_batch(&base_ok_s, base_ok_r), AdaptiveIoAction::None);
+        assert_eq!(ctrl.observe_batch(&base_stall_s, base_stall_r), AdaptiveIoAction::None);
+        let baseline_mib_s = match ctrl.observe_batch(&base_ok_s, base_ok_r) {
+            AdaptiveIoAction::StepUp {
+                from,
+                to,
+                baseline_bps,
+            } => {
+                assert_eq!((from, to), (40, 48));
+                let mib_s = baseline_bps / (1024.0 * 1024.0);
+                assert!(
+                    (mib_s - 2050.0).abs() < 2.0,
+                    "expected unbiased baseline ~2050 MiB/s, got {mib_s:.2}"
+                );
+                mib_s
+            }
+            other => panic!("expected StepUp 40->48, got {other:?}"),
+        };
+        assert!(baseline_mib_s > 2000.0);
+
+        // Settle batch + 4 probe batches at ~2120 MiB/s (same noise floor: beats biased 1870 by +13%,
+        // but beats unbiased 2050 by only +3.4% < +8%), so saturated Lustre cleanly reverts!
+        let (probe_s, probe_r) = mk_obs(2120.0, 48, 300, 4_000);
+        for _ in 0..4 {
+            assert_eq!(ctrl.observe_batch(&probe_s, probe_r), AdaptiveIoAction::None);
+        }
+        match ctrl.observe_batch(&probe_s, probe_r) {
+            AdaptiveIoAction::Revert {
+                from,
+                to,
+                cooldown,
+                ..
+            } => {
+                assert_eq!((from, to), (48, 40));
+                assert_eq!(cooldown, 32);
+            }
+            other => panic!("expected Revert 48->40 on saturated jitter, got {other:?}"),
         }
     }
 
