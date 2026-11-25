@@ -206,7 +206,12 @@ struct Cli {
     io_mode: CliIoMode,
 
     /// BGZF input decompression backend (`libdeflate` or `sirocco`).
-    #[arg(long = "bgzf-decoder", value_enum, default_value_t = CliBgzfDecoder::default())]
+    #[arg(
+        long = "bgzf-decoder",
+        value_enum,
+        default_value_t = CliBgzfDecoder::default(),
+        hide = true
+    )]
     bgzf_decoder: CliBgzfDecoder,
 
     /// Per-sample sequential read buffer size in KiB (default: 2048 KiB in stream mode, scaled down only if --memory-budget is set, or 64 KiB in indexed mode).
@@ -217,37 +222,17 @@ struct Cli {
     #[arg(long = "io-concurrency", value_name = "N")]
     io_concurrency: Option<usize>,
 
-    /// Optional override for Stage 1 I/O + BGZF decompression Rayon threads (default shares the global Rayon pool when ring prefetching is enabled, else 3/4 of --threads).
-    #[arg(long = "io-threads", value_name = "N")]
-    io_threads: Option<usize>,
-
-    /// Optional override for Stage 2 genotyping/encoding Rayon threads (default shares the global Rayon pool when ring prefetching is enabled, else 3/4 of --threads).
-    #[arg(long = "compute-threads", value_name = "N")]
-    compute_threads: Option<usize>,
-
     /// Per-sample async read-ahead ring buffer depth in blocks (0 = disabled/synchronous; default: 2 blocks in stream mode, scaled down only if --memory-budget is set).
     #[arg(long = "read-ahead-blocks", value_name = "N")]
     read_ahead_blocks: Option<usize>,
 
     /// Number of future batches to prefetch on a background I/O thread (0 = inline, 1 = double-buffered).
-    #[arg(long = "prefetch-batches", default_value_t = 1, value_name = "N")]
+    #[arg(long = "prefetch-batches", default_value_t = 1, value_name = "N", hide = true)]
     prefetch_batches: usize,
 
     /// Disable background writer thread offloading for Phase 3 output writing and indexing.
-    #[arg(long = "no-async-writer")]
+    #[arg(long = "no-async-writer", hide = true)]
     no_async_writer: bool,
-
-    /// Enable synchronous `sync_file_range(SYNC_FILE_RANGE_WRITE)` calls every 32 MiB on Linux.
-    #[arg(long = "output-sync-file-range", conflicts_with = "no_output_sync_file_range")]
-    output_sync_file_range: bool,
-
-    /// Legacy compatibility flag: synchronous `sync_file_range` is already disabled by default.
-    #[arg(long = "no-output-sync-file-range")]
-    no_output_sync_file_range: bool,
-
-    /// Advise `POSIX_FADV_RANDOM` on cached streaming input gVCF file descriptors to suppress kernel read-ahead.
-    #[arg(long = "input-fadvise-random")]
-    input_fadvise_random: bool,
 
     /// BGZF output compression level (0 = uncompressed, 1 = fastest, 4 = fast default, 6 = zlib default, up to 12).
     #[arg(
@@ -507,14 +492,14 @@ fn main() -> Result<()> {
             mode: cli.io_mode.into(),
             read_buffer_kb: cli.read_buffer_kb,
             io_concurrency: cli.io_concurrency,
-            io_threads: cli.io_threads,
-            compute_threads: cli.compute_threads,
+            io_threads: None,
+            compute_threads: None,
             read_ahead_blocks: cli.read_ahead_blocks,
             prefetch_batches: cli.prefetch_batches,
             async_writer: !cli.no_async_writer,
             compression_level: cli.compression_level,
-            output_sync_file_range: cli.output_sync_file_range && !cli.no_output_sync_file_range,
-            input_fadvise_random: cli.input_fadvise_random,
+            output_sync_file_range: false,
+            input_fadvise_random: false,
             bgzf_decoder: cli.bgzf_decoder.into(),
         },
     };
@@ -739,14 +724,9 @@ mod tests {
         assert_eq!(cli_default.bgzf_decoder, CliBgzfDecoder::default());
         assert_eq!(cli_default.read_buffer_kb, None);
         assert_eq!(cli_default.io_concurrency, None);
-        assert_eq!(cli_default.io_threads, None);
-        assert_eq!(cli_default.compute_threads, None);
         assert_eq!(cli_default.read_ahead_blocks, None);
         assert_eq!(cli_default.prefetch_batches, 1);
         assert!(!cli_default.no_async_writer);
-        assert!(!cli_default.output_sync_file_range);
-        assert!(!cli_default.no_output_sync_file_range);
-        assert!(!cli_default.input_fadvise_random);
         assert_eq!(cli_default.compression_level, 4);
         assert_eq!(cli_default.window_size, None);
         assert_eq!(cli_default.memtable_mb, None);
@@ -769,17 +749,11 @@ mod tests {
             "2048",
             "--io-concurrency",
             "0",
-            "--io-threads",
-            "20",
-            "--compute-threads",
-            "24",
             "--read-ahead-blocks",
             "8",
             "--prefetch-batches",
             "2",
             "--no-async-writer",
-            "--no-output-sync-file-range",
-            "--input-fadvise-random",
             "--compression-level",
             "1",
         ]);
@@ -787,13 +761,9 @@ mod tests {
         assert_eq!(cli_custom.bgzf_decoder, CliBgzfDecoder::Sirocco);
         assert_eq!(cli_custom.read_buffer_kb, Some(2048));
         assert_eq!(cli_custom.io_concurrency, Some(0));
-        assert_eq!(cli_custom.io_threads, Some(20));
-        assert_eq!(cli_custom.compute_threads, Some(24));
         assert_eq!(cli_custom.read_ahead_blocks, Some(8));
         assert_eq!(cli_custom.prefetch_batches, 2);
         assert!(cli_custom.no_async_writer);
-        assert!(cli_custom.no_output_sync_file_range);
-        assert!(cli_custom.input_fadvise_random);
         assert_eq!(cli_custom.compression_level, 1);
         assert_eq!(cli_custom.window_size, Some(50_000));
         assert_eq!(cli_custom.memtable_mb, Some(0));
@@ -808,25 +778,43 @@ mod tests {
         ]);
         assert_eq!(cli_alias.compression_level, 6);
 
-        let cli_sfr = Cli::parse_from([
-            "globster",
-            "/tmp/a.g.vcf.gz",
-            "-o",
-            "out.bcf",
-            "--output-sync-file-range",
-        ]);
-        assert!(cli_sfr.output_sync_file_range);
-        assert!(!cli_sfr.no_output_sync_file_range);
-
-        assert!(Cli::try_parse_from([
-            "globster",
-            "/tmp/a.g.vcf.gz",
-            "-o",
-            "out.bcf",
-            "--output-sync-file-range",
-            "--no-output-sync-file-range",
-        ])
-        .is_err());
+        for removed in [
+            vec!["globster", "/tmp/a.g.vcf.gz", "-o", "out.bcf", "--io-threads", "8"],
+            vec![
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "-o",
+                "out.bcf",
+                "--compute-threads",
+                "8",
+            ],
+            vec![
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "-o",
+                "out.bcf",
+                "--output-sync-file-range",
+            ],
+            vec![
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "-o",
+                "out.bcf",
+                "--no-output-sync-file-range",
+            ],
+            vec![
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "-o",
+                "out.bcf",
+                "--input-fadvise-random",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&removed).is_err(),
+                "removed flag should be rejected: {removed:?}"
+            );
+        }
 
         assert!(Cli::try_parse_from([
             "globster",
