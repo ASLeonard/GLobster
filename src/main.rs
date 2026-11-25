@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
-use globster::genotyper::FilterConfig;
+use globster::genotyper::{ExtraInfoFlags, FilterConfig, VariantIdMode};
 use globster::index::TargetRegions;
 use globster::ploidy::PloidyConfig;
 use globster::writer::{DEFAULT_BGZF_COMPRESSION_LEVEL, OutputIndexFormat};
@@ -49,6 +49,70 @@ impl From<CliBgzfDecoder> for BgzfDecoder {
             CliBgzfDecoder::Sirocco => BgzfDecoder::Sirocco,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliVariantIdMode {
+    Allele,
+    None,
+    Hash,
+    Sequential,
+}
+
+impl From<CliVariantIdMode> for VariantIdMode {
+    fn from(mode: CliVariantIdMode) -> Self {
+        match mode {
+            CliVariantIdMode::Allele => VariantIdMode::Allele,
+            CliVariantIdMode::None => VariantIdMode::None,
+            CliVariantIdMode::Hash => VariantIdMode::Hash,
+            CliVariantIdMode::Sequential => VariantIdMode::Sequential,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliMemoryBudget {
+    Auto,
+    Bytes(u64),
+}
+
+fn parse_memory_budget(raw: &str) -> std::result::Result<CliMemoryBudget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("memory budget cannot be empty"));
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(CliMemoryBudget::Auto);
+    }
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    if split_idx == 0 {
+        return Err(format!(
+            "invalid memory budget '{raw}' (expected e.g. '64G', '32GiB', '4096M', '64', or 'auto')"
+        ));
+    }
+    let (num_str, suffix) = trimmed.split_at(split_idx);
+    let val: u64 = num_str
+        .parse()
+        .map_err(|_| format!("invalid numeric value in memory budget '{raw}'"))?;
+    if val == 0 {
+        return Err(String::from("memory budget must be greater than 0"));
+    }
+    let mult: u64 = match suffix.trim().to_ascii_lowercase().as_str() {
+        "" | "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "t" | "tb" | "tib" => 1024u64 * 1024 * 1024 * 1024,
+        other => {
+            return Err(format!(
+                "unsupported memory budget unit '{other}' in '{raw}' (expected K/M/G/T, KB/MB/GB/TB, KiB/MiB/GiB/TiB, bare GiB integer, or 'auto')"
+            ));
+        }
+    };
+    val.checked_mul(mult)
+        .map(CliMemoryBudget::Bytes)
+        .ok_or_else(|| format!("memory budget '{raw}' overflows u64 bytes"))
 }
 
 /// GLobster: High-performance, low-memory DeepVariant gVCF to population VCF merger.
@@ -124,6 +188,26 @@ struct Cli {
     #[arg(long = "no-spanning-deletions")]
     no_spanning_deletions: bool,
 
+    /// Mask individual sample genotypes with sample DP below this threshold to missing (`./.` or `.`) (0 = disabled).
+    #[arg(long = "min-sample-dp", default_value_t = 0, value_name = "INT")]
+    min_sample_dp: u32,
+
+    /// Mask individual sample genotypes with sample GQ below this threshold to missing (`./.` or `.`) (0 = disabled).
+    #[arg(long = "min-sample-gq", default_value_t = 0, value_name = "INT")]
+    min_sample_gq: u32,
+
+    /// Emit conditional per-sample FORMAT/RNC reason-for-no-call codes on sites with at least one no-call reason.
+    #[arg(long = "rnc")]
+    rnc: bool,
+
+    /// Comma-separated optional site-level INFO annotations (`NONE`, `ALL`, `MAF`, `F_MISSING`, `AC_Hom`, `AC_Het`, `AC_Hemi`, `HWE`, `ExcHet`, `AB`, `PASS_AC`, `HP`).
+    #[arg(long = "info", default_value = "NONE", value_name = "FIELDS")]
+    info: String,
+
+    /// Variant ID format (`allele` = `<CHROM>_<POS>_<REF>_<ALT>` joined by `;` on multiallelics, `none` = `.`, `hash` = deterministic `v_<20 base36>`, `sequential` = `1,2,3,...`).
+    #[arg(long = "id-mode", value_enum, default_value_t = CliVariantIdMode::Allele)]
+    id_mode: CliVariantIdMode,
+
     /// Write a CSI (`.csi`) index instead of the default Tabix (`.tbi`) index for `.vcf.gz` output.
     #[arg(long = "csi", conflicts_with = "no_index")]
     csi: bool,
@@ -140,13 +224,17 @@ struct Cli {
     #[arg(long = "macro-region-size", default_value_t = 30_000_000)]
     macro_region_size: u32,
 
-    /// Genomic Micro-Window size in base pairs (default: auto, 100,000 bp for <500 samples, 50,000 bp for 500..1500, 25,000 bp for >=1500).
+    /// Genomic Micro-Window size in base pairs (default: 100,000 bp; scales down only if --memory-budget is set).
     #[arg(long = "window-size", value_name = "BP")]
     window_size: Option<u32>,
 
-    /// Maximum SurrealKV in-memory memtable size in MiB per Macro-Region (default: auto, 256 MiB baseline scaled up with cohort size and available cgroup/host RAM up to 1024 MiB; 0 forces SurrealKV).
+    /// Maximum SurrealKV in-memory memtable size in MiB per Macro-Region (default: auto, scaled for 12..32 windows/batch by thread count & cohort size; 0 forces SurrealKV).
     #[arg(long = "memtable-mb", value_name = "MIB")]
     memtable_mb: Option<usize>,
+
+    /// Optional total process memory budget (e.g., `64G`, `32GiB`, `16384M`, bare GiB integer, or `auto` for cgroup/host RAM) to cap window, memtable, and ring buffer footprints.
+    #[arg(long = "memory-budget", value_name = "SIZE|auto", value_parser = parse_memory_budget)]
+    memory_budget: Option<CliMemoryBudget>,
 
     /// Print detailed per-batch progress (contig coordinates, active windows, phase timings, and running site totals) to stderr.
     #[arg(short = 'v', long = "verbose")]
@@ -157,48 +245,33 @@ struct Cli {
     io_mode: CliIoMode,
 
     /// BGZF input decompression backend (`libdeflate` or `sirocco`).
-    #[arg(long = "bgzf-decoder", value_enum, default_value_t = CliBgzfDecoder::default())]
+    #[arg(
+        long = "bgzf-decoder",
+        value_enum,
+        default_value_t = CliBgzfDecoder::default(),
+        hide = true
+    )]
     bgzf_decoder: CliBgzfDecoder,
 
-    /// Per-sample sequential read buffer size in KiB (default: auto, up to 2048 KiB in stream mode or 64 KiB in indexed mode).
+    /// Per-sample sequential read buffer size in KiB (default: 2048 KiB in stream mode, scaled down only if --memory-budget is set, or 64 KiB in indexed mode).
     #[arg(long = "read-buffer-kb", value_name = "KIB")]
     read_buffer_kb: Option<usize>,
 
-    /// Maximum concurrent in-flight OS read syscalls (0 = unlimited; default: up to 32 in ring stream mode, 16 in non-ring stream mode, unlimited in indexed mode).
-    #[arg(long = "io-concurrency", value_name = "N")]
-    io_concurrency: Option<usize>,
+    /// Enable opt-in adaptive streaming I/O concurrency (starts at `-t` readers and lazily scales up while throughput improves).
+    #[arg(long = "adaptive-io")]
+    adaptive_io: bool,
 
-    /// Optional override for Stage 1 I/O + BGZF decompression Rayon threads (default shares the global Rayon pool when ring prefetching is enabled, else 3/4 of --threads).
-    #[arg(long = "io-threads", value_name = "N")]
-    io_threads: Option<usize>,
-
-    /// Optional override for Stage 2 genotyping/encoding Rayon threads (default shares the global Rayon pool when ring prefetching is enabled, else 3/4 of --threads).
-    #[arg(long = "compute-threads", value_name = "N")]
-    compute_threads: Option<usize>,
-
-    /// Per-sample async read-ahead ring buffer depth in blocks (0 = disabled/synchronous; default: auto, up to 4 blocks within a 2 GiB cohort budget in stream mode).
+    /// Per-sample async read-ahead ring buffer depth in blocks (0 = disabled/synchronous; default: 2 blocks in stream mode, scaled down only if --memory-budget is set).
     #[arg(long = "read-ahead-blocks", value_name = "N")]
     read_ahead_blocks: Option<usize>,
 
     /// Number of future batches to prefetch on a background I/O thread (0 = inline, 1 = double-buffered).
-    #[arg(long = "prefetch-batches", default_value_t = 1, value_name = "N")]
+    #[arg(long = "prefetch-batches", default_value_t = 1, value_name = "N", hide = true)]
     prefetch_batches: usize,
 
     /// Disable background writer thread offloading for Phase 3 output writing and indexing.
-    #[arg(long = "no-async-writer")]
+    #[arg(long = "no-async-writer", hide = true)]
     no_async_writer: bool,
-
-    /// Enable synchronous `sync_file_range(SYNC_FILE_RANGE_WRITE)` calls every 32 MiB on Linux.
-    #[arg(long = "output-sync-file-range", conflicts_with = "no_output_sync_file_range")]
-    output_sync_file_range: bool,
-
-    /// Legacy compatibility flag: synchronous `sync_file_range` is already disabled by default.
-    #[arg(long = "no-output-sync-file-range")]
-    no_output_sync_file_range: bool,
-
-    /// Advise `POSIX_FADV_RANDOM` on cached streaming input gVCF file descriptors to suppress kernel read-ahead.
-    #[arg(long = "input-fadvise-random")]
-    input_fadvise_random: bool,
 
     /// BGZF output compression level (0 = uncompressed, 1 = fastest, 4 = fast default, 6 = zlib default, up to 12).
     #[arg(
@@ -273,6 +346,7 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
             cli.min_call_rate
         );
     }
+    let extra_info = ExtraInfoFlags::from_cli_str(&cli.info)?;
     Ok(FilterConfig {
         min_qual: cli.min_qual,
         min_dp: cli.min_dp,
@@ -280,6 +354,11 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
         max_homopolymer_alleles: cli.max_homopolymer_alleles,
         min_aq: cli.min_aq,
         spanning_deletions: !cli.no_spanning_deletions,
+        min_sample_dp: cli.min_sample_dp,
+        min_sample_gq: cli.min_sample_gq,
+        emit_rnc: cli.rnc,
+        extra_info,
+        id_mode: cli.id_mode.into(),
     })
 }
 
@@ -424,12 +503,23 @@ fn main() -> Result<()> {
     } else {
         OutputIndexFormat::Tbi
     };
-    let window_size = cli
-        .window_size
-        .unwrap_or_else(|| globster::auto_window_size_for_cohort(input_gvcfs.len()));
-    let max_memtable_mb = cli
-        .memtable_mb
-        .unwrap_or_else(|| globster::auto_memtable_mb_for_cohort(input_gvcfs.len(), window_size));
+    let memory_budget_bytes = match cli.memory_budget {
+        None => None,
+        Some(CliMemoryBudget::Auto) => globster::detect_memory_limit_bytes(),
+        Some(CliMemoryBudget::Bytes(b)) => Some(b),
+    };
+    let num_threads = rayon::current_num_threads().max(1);
+    let window_size = cli.window_size.unwrap_or_else(|| {
+        globster::auto_window_size_with_budget(input_gvcfs.len(), memory_budget_bytes)
+    });
+    let max_memtable_mb = cli.memtable_mb.unwrap_or_else(|| {
+        globster::auto_memtable_mb_with_budget(
+            input_gvcfs.len(),
+            window_size,
+            num_threads,
+            memory_budget_bytes,
+        )
+    });
     let config = MergeConfig {
         input_gvcfs,
         output_vcf: cli.output.clone(),
@@ -441,19 +531,18 @@ fn main() -> Result<()> {
         macro_region_size: cli.macro_region_size,
         window_size,
         max_memtable_mb,
+        memory_budget_bytes,
         verbose: cli.verbose,
         io_config: IoConfig {
             mode: cli.io_mode.into(),
             read_buffer_kb: cli.read_buffer_kb,
-            io_concurrency: cli.io_concurrency,
-            io_threads: cli.io_threads,
-            compute_threads: cli.compute_threads,
+            adaptive_io: cli.adaptive_io,
             read_ahead_blocks: cli.read_ahead_blocks,
             prefetch_batches: cli.prefetch_batches,
             async_writer: !cli.no_async_writer,
             compression_level: cli.compression_level,
-            output_sync_file_range: cli.output_sync_file_range && !cli.no_output_sync_file_range,
-            input_fadvise_random: cli.input_fadvise_random,
+            output_sync_file_range: false,
+            input_fadvise_random: false,
             bgzf_decoder: cli.bgzf_decoder.into(),
         },
     };
@@ -612,8 +701,41 @@ mod tests {
                 max_homopolymer_alleles: 3,
                 min_aq: 10,
                 spanning_deletions: true,
+                ..FilterConfig::default()
             }
         );
+
+        let cli_opts = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "--min-sample-dp",
+            "12",
+            "--min-sample-gq",
+            "20",
+            "--rnc",
+            "--info",
+            "MAF,HWE,HP",
+            "-o",
+            "out.vcf.gz",
+        ]);
+        let filter_opts = build_filter_config(&cli_opts)?;
+        assert_eq!(filter_opts.min_sample_dp, 12);
+        assert_eq!(filter_opts.min_sample_gq, 20);
+        assert!(filter_opts.emit_rnc);
+        assert!(filter_opts.extra_info.contains(ExtraInfoFlags::MAF));
+        assert!(filter_opts.extra_info.contains(ExtraInfoFlags::HWE));
+        assert!(filter_opts.extra_info.contains(ExtraInfoFlags::HP));
+        assert!(!filter_opts.extra_info.contains(ExtraInfoFlags::AB));
+
+        let cli_bad_info = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "--info",
+            "NO_SUCH_FIELD",
+            "-o",
+            "out.vcf.gz",
+        ]);
+        assert!(build_filter_config(&cli_bad_info).is_err());
 
         let cli_no_span = Cli::parse_from([
             "globster",
@@ -623,6 +745,28 @@ mod tests {
             "out.vcf.gz",
         ]);
         assert!(!build_filter_config(&cli_no_span)?.spanning_deletions);
+
+        let cli_default_id = Cli::parse_from(["globster", "/tmp/a.g.vcf.gz", "-o", "out.vcf.gz"]);
+        assert_eq!(
+            build_filter_config(&cli_default_id)?.id_mode,
+            VariantIdMode::Allele
+        );
+        for (arg, expected) in [
+            ("none", VariantIdMode::None),
+            ("allele", VariantIdMode::Allele),
+            ("hash", VariantIdMode::Hash),
+            ("sequential", VariantIdMode::Sequential),
+        ] {
+            let cli_id = Cli::parse_from([
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "--id-mode",
+                arg,
+                "-o",
+                "out.vcf.gz",
+            ]);
+            assert_eq!(build_filter_config(&cli_id)?.id_mode, expected);
+        }
         Ok(())
     }
 
@@ -677,18 +821,14 @@ mod tests {
         assert_eq!(cli_default.io_mode, CliIoMode::Auto);
         assert_eq!(cli_default.bgzf_decoder, CliBgzfDecoder::default());
         assert_eq!(cli_default.read_buffer_kb, None);
-        assert_eq!(cli_default.io_concurrency, None);
-        assert_eq!(cli_default.io_threads, None);
-        assert_eq!(cli_default.compute_threads, None);
+        assert!(!cli_default.adaptive_io);
         assert_eq!(cli_default.read_ahead_blocks, None);
         assert_eq!(cli_default.prefetch_batches, 1);
         assert!(!cli_default.no_async_writer);
-        assert!(!cli_default.output_sync_file_range);
-        assert!(!cli_default.no_output_sync_file_range);
-        assert!(!cli_default.input_fadvise_random);
         assert_eq!(cli_default.compression_level, 4);
         assert_eq!(cli_default.window_size, None);
         assert_eq!(cli_default.memtable_mb, None);
+        assert_eq!(cli_default.memory_budget, None);
 
         let cli_custom = Cli::parse_from([
             "globster",
@@ -705,33 +845,22 @@ mod tests {
             "sirocco",
             "--read-buffer-kb",
             "2048",
-            "--io-concurrency",
-            "0",
-            "--io-threads",
-            "20",
-            "--compute-threads",
-            "24",
+            "--adaptive-io",
             "--read-ahead-blocks",
             "8",
             "--prefetch-batches",
             "2",
             "--no-async-writer",
-            "--no-output-sync-file-range",
-            "--input-fadvise-random",
             "--compression-level",
             "1",
         ]);
         assert_eq!(cli_custom.io_mode, CliIoMode::Indexed);
         assert_eq!(cli_custom.bgzf_decoder, CliBgzfDecoder::Sirocco);
         assert_eq!(cli_custom.read_buffer_kb, Some(2048));
-        assert_eq!(cli_custom.io_concurrency, Some(0));
-        assert_eq!(cli_custom.io_threads, Some(20));
-        assert_eq!(cli_custom.compute_threads, Some(24));
+        assert!(cli_custom.adaptive_io);
         assert_eq!(cli_custom.read_ahead_blocks, Some(8));
         assert_eq!(cli_custom.prefetch_batches, 2);
         assert!(cli_custom.no_async_writer);
-        assert!(cli_custom.no_output_sync_file_range);
-        assert!(cli_custom.input_fadvise_random);
         assert_eq!(cli_custom.compression_level, 1);
         assert_eq!(cli_custom.window_size, Some(50_000));
         assert_eq!(cli_custom.memtable_mb, Some(0));
@@ -746,25 +875,51 @@ mod tests {
         ]);
         assert_eq!(cli_alias.compression_level, 6);
 
-        let cli_sfr = Cli::parse_from([
-            "globster",
-            "/tmp/a.g.vcf.gz",
-            "-o",
-            "out.bcf",
-            "--output-sync-file-range",
-        ]);
-        assert!(cli_sfr.output_sync_file_range);
-        assert!(!cli_sfr.no_output_sync_file_range);
-
-        assert!(Cli::try_parse_from([
-            "globster",
-            "/tmp/a.g.vcf.gz",
-            "-o",
-            "out.bcf",
-            "--output-sync-file-range",
-            "--no-output-sync-file-range",
-        ])
-        .is_err());
+        for removed in [
+            vec!["globster", "/tmp/a.g.vcf.gz", "-o", "out.bcf", "--io-threads", "8"],
+            vec![
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "-o",
+                "out.bcf",
+                "--compute-threads",
+                "8",
+            ],
+            vec![
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "-o",
+                "out.bcf",
+                "--io-concurrency",
+                "8",
+            ],
+            vec![
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "-o",
+                "out.bcf",
+                "--output-sync-file-range",
+            ],
+            vec![
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "-o",
+                "out.bcf",
+                "--no-output-sync-file-range",
+            ],
+            vec![
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "-o",
+                "out.bcf",
+                "--input-fadvise-random",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&removed).is_err(),
+                "removed flag should be rejected: {removed:?}"
+            );
+        }
 
         assert!(Cli::try_parse_from([
             "globster",
@@ -791,5 +946,66 @@ mod tests {
         assert!(!is_network_or_parallel_fs_magic(0x5846_5342)); // XFS
         assert!(!is_network_or_parallel_fs_magic(0x9123_683e)); // btrfs
         assert!(!is_network_or_parallel_fs_magic(0));
+    }
+
+    #[test]
+    fn test_cli_memory_budget_parsing() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = 1024 * KIB;
+        const GIB: u64 = 1024 * MIB;
+        const TIB: u64 = 1024 * GIB;
+
+        assert_eq!(parse_memory_budget("auto").unwrap(), CliMemoryBudget::Auto);
+        assert_eq!(parse_memory_budget("AUTO").unwrap(), CliMemoryBudget::Auto);
+        assert_eq!(
+            parse_memory_budget("64").unwrap(),
+            CliMemoryBudget::Bytes(64 * GIB)
+        );
+        assert_eq!(
+            parse_memory_budget("32G").unwrap(),
+            CliMemoryBudget::Bytes(32 * GIB)
+        );
+        assert_eq!(
+            parse_memory_budget("32GiB").unwrap(),
+            CliMemoryBudget::Bytes(32 * GIB)
+        );
+        assert_eq!(
+            parse_memory_budget("16384M").unwrap(),
+            CliMemoryBudget::Bytes(16384 * MIB)
+        );
+        assert_eq!(
+            parse_memory_budget("512KiB").unwrap(),
+            CliMemoryBudget::Bytes(512 * KIB)
+        );
+        assert_eq!(
+            parse_memory_budget("1T").unwrap(),
+            CliMemoryBudget::Bytes(TIB)
+        );
+
+        assert!(parse_memory_budget("0").is_err());
+        assert!(parse_memory_budget("0G").is_err());
+        assert!(parse_memory_budget("abc").is_err());
+        assert!(parse_memory_budget("").is_err());
+        assert!(parse_memory_budget("999999999999T").is_err());
+
+        let cli = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.bcf",
+            "--memory-budget",
+            "64G",
+        ]);
+        assert_eq!(cli.memory_budget, Some(CliMemoryBudget::Bytes(64 * GIB)));
+
+        let cli_auto = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "-o",
+            "out.bcf",
+            "--memory-budget",
+            "auto",
+        ]);
+        assert_eq!(cli_auto.memory_budget, Some(CliMemoryBudget::Auto));
     }
 }

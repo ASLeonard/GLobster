@@ -1,0 +1,73 @@
+# Usage & Output Format
+
+Input files must be block-gzipped single-sample DeepVariant gVCFs (`.g.vcf.gz`) accompanied by `.tbi` or `.csi` indexes. Output format is inferred automatically from `-o` (`.vcf.gz`/`.bgz`, `.bcf`, or `.vcf`), with on-the-fly `.tbi`/`.csi` index generation enabled by default.
+
+---
+
+## Common Workflows
+
+### Basic Cohort Merge
+
+Pass gVCF paths positionally or via a file list (`#` comments and blank lines ignored; recommended for 1,000+ samples):
+
+```bash
+globster -o cohort.vcf.gz sample1.g.vcf.gz sample2.g.vcf.gz sample3.g.vcf.gz
+
+# Large cohort via file list -> binary BCF2 with .csi index
+globster -L gvcfs.txt -o cohort.bcf
+```
+
+### Incremental `N+M` Cohort Updates (`--pVCF`)
+
+Pass an existing indexed population VCF/BCF via `--pVCF` (`--pvcf`). GLobster automatically updates unchanged cohort sites in $O(M)$ time and selects between two modes:
+
+```bash
+# Exact Sparse Lookup Mode (existing + new gVCFs passed):
+# queries old gVCFs via .tbi/.csi only in windows containing novel sites or alleles
+globster --pVCF cohort_N.vcf.gz -L all_N_plus_M_gvcfs.txt -o cohort_N_plus_M.vcf.gz
+
+# Fast pVCF-Only Mode (only new gVCFs passed):
+# zero random I/O on old samples; omitted existing samples receive ./. at brand-new sites
+globster --pVCF cohort_N.bcf new1.g.vcf.gz new2.g.vcf.gz -o cohort_N_plus_M.bcf
+```
+
+### Target Regions & Indexing
+
+```bash
+# Comma-separated regions (uses index chunks and skips empty contigs)
+globster -L gvcfs.txt -r chr1,chr2:1000000-2000000 -o subset.bcf
+
+# 0-based half-open BED targets, forcing CSI index on BGZF VCF output
+globster -L gvcfs.txt -R targets.bed -o cohort.vcf.gz --csi
+```
+
+### Sex Chromosomes, PARs, Haploid Contigs & Filtering
+
+```bash
+globster \
+  -L gvcfs.txt \
+  --sex-map cohort.ped \
+  --par-bed par.bed \
+  --haploid-contigs chrM \
+  --min-qual 20 \
+  --min-aq 20 \
+  --min-dp 10 \
+  --min-call-rate 0.9 \
+  -t 32 \
+  -o cohort.bcf
+```
+
+> **Explicit-only ploidy:** GLobster assumes no genome build, PAR coordinates, or default `chrM`/`MT` haploidy unless explicitly provided via `--sex-map`/`--ped`, `--par-bed`, or `--haploid-contigs`. Native gVCF ploidy is preserved, and when `--sex-map` or `--haploid-contigs` is given, diploid records in configured haploid regions are rejected instead of being silently coerced to missing `.`.
+
+---
+
+## Variant Normalization, `PL` Projection & Output Schema
+
+- **DeepVariant `1.10+` & Legacy gVCFs:** Supports both `GT:GQ:MIN_DP:MED_DP:PL` and `GT:GQ:MIN_DP:PL` reference blocks, preserving non-zero `PL[0]` and `GQ` on `./.` `<*>` reference blocks while zeroing `PL` on `./.` variant records whose alleles map solely to `<*>`.
+- **`<*>` `PL` Projection & Normalization:** Projects sample-local diploid and haploid `PL` vectors (`[REF, ALT_1, ..., ALT_m, <*>]`) into the unified cohort allele space `[REF, ALT_1, ..., ALT_K]` via VCF v4.5 colexicographical indexing. Uncalled `ALT` alleles are pruned and preserved in `INFO/UNCALLED`, shared right-suffixes are trimmed, mixed SNPs/indels normalize via local `REF` extension without an external FASTA, and spanning deletions (`*`) are projected across overlapping downstream sites and window boundaries.
+- **Output Standards:** Emits **VCF v4.5** or **BCF v2.2** (with explicit first-allele `GT` phasing bits and enforced within-sample `FORMAT/PS` consistency).
+  - **`ID`:** Configurable via `--id-mode` (`allele` default: right-trimmed `<CHROM>_<POS>_<REF>_<ALT>` joined by `;` on multiallelic sites; `none` for `.`; `hash` for deterministic `v_<20 base36>` IDs; `sequential` for 1-based integers `1, 2, 3, ...`)
+  - **`FILTER`:** `PASS`, `RefCall`, `LowQual`, `LowDP`, `LowCallRate`, `Homopolymer`
+  - **`INFO`:** `DP`, `NS`, `AN`, `AC`, `AF`, `AQ`, `UNCALLED`; plus opt-in `--info` tags (`MAF`, `F_MISSING`, `AC_Hom`, `AC_Het`, `AC_Hemi`, `HWE`, `ExcHet`, `AB`, `PASS_AC`, `HP`)
+  - **`FORMAT`:** `GT`, `GQ`, `DP`, `MIN_DP`, `AD`, `VAF`, `PL`, `FT`, `PS` (emitted on sites with phased calls), and opt-in `RNC` (`--rnc`, `Number=1,Type=String`, emitted only on sites with at least one missing-allele reason: `I` = uncalled input with `DP > 0`, `D` = `DP=0` or masked by `--min-sample-dp`, `Q` = masked by `--min-sample-gq`, `M` = missing locus coverage, `P` = partial multi-base `REF` span coverage, `-` = unrepresentable spanning deletion, `L` = lost unrepresented allele, `C` = ploidy/overlapping variant conflict, `Z` = zero effective ploidy, `.` = called)
+  - **Provenance Headers:** Always emits `##GLobster_version` and `##GLobster_config`. Input `##DeepVariant_*` and `##reference` headers are emitted at top level when identical across all samples, or deduplicated into `##GLobster_input_profile`, `##META=<ID=InputProfile,...>`, and per-sample `##SAMPLE=<ID=...,InputProfile=...>` records when cohorts are heterogeneous (preserved across `--pVCF` updates).

@@ -1,12 +1,13 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::marker::PhantomData;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -379,6 +380,37 @@ fn max_cached_sample_fds(needed_samples: usize) -> usize {
     DEFAULT_MAX_CACHED_SAMPLE_FDS
 }
 
+/// Caller provenance metadata extracted from a sample's input gVCF header
+/// (e.g., `##DeepVariant_version=...`, `##DeepVariant_*`, `##reference=...`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SampleCallerProvenance {
+    pub entries: Vec<(String, String)>,
+}
+
+impl SampleCallerProvenance {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn insert(&mut self, key: String, val: String) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            *existing = val;
+        } else {
+            self.entries.push((key, val));
+            self.entries.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 /// Metadata and in-memory index for a single input sample gVCF.
 #[derive(Debug, Clone)]
 pub struct SampleDataset {
@@ -388,6 +420,8 @@ pub struct SampleDataset {
     pub index: LoadedIndex,
     /// Cached open file handle for stateless concurrent `pread` (`read_at`) across worker threads.
     pub file: Option<Arc<File>>,
+    /// Caller provenance key-value pairs extracted from the sample's input gVCF header.
+    pub provenance: SampleCallerProvenance,
 }
 
 /// Unified metadata across the entire cohort of input gVCFs.
@@ -747,16 +781,35 @@ pub(crate) fn parse_contig_header_line(line: &str) -> Option<(String, Option<u32
     id.map(|name| (name, length))
 }
 
-/// Reads the header of an open BGZF-compressed `.g.vcf.gz` file to extract its sample name
-/// and `##contig` lines.
+/// Parses a caller-provenance `##key=value` VCF header line (`DeepVariant*` or `reference`).
+#[inline]
+pub(crate) fn parse_caller_provenance_line(line: &str) -> Option<(&str, &str)> {
+    let body = line.strip_prefix("##")?;
+    let (key, val) = body.split_once('=')?;
+    if key.is_empty() {
+        return None;
+    }
+    let is_dv = key.len() >= 11 && key[..11].eq_ignore_ascii_case("DeepVariant");
+    let is_ref = key.eq_ignore_ascii_case("reference");
+    if is_dv || is_ref {
+        Some((key, val))
+    } else {
+        None
+    }
+}
+
+/// Reads the header of an open BGZF-compressed `.g.vcf.gz` file to extract its sample name,
+/// `##contig` lines, and caller provenance metadata.
+#[allow(clippy::type_complexity)]
 fn inspect_gvcf_header_from_file(
     file: &File,
     vcf_path: &Path,
-) -> Result<(String, Vec<(String, Option<u32>)>)> {
+) -> Result<(String, Vec<(String, Option<u32>)>, SampleCallerProvenance)> {
     let mut reader = bgzf::io::Reader::new(BufReader::new(file));
     let mut line_buf = String::new();
     let mut contigs = Vec::new();
     let mut sample_name = None;
+    let mut provenance = SampleCallerProvenance::default();
 
     loop {
         line_buf.clear();
@@ -771,6 +824,8 @@ fn inspect_gvcf_header_from_file(
             if let Some(c) = parse_contig_header_line(line) {
                 contigs.push(c);
             }
+        } else if let Some((key, val)) = parse_caller_provenance_line(line) {
+            provenance.insert(key.to_string(), val.to_string());
         } else if line.starts_with("#CHROM\t") {
             let fields: Vec<&str> = line.split('\t').collect();
             if fields.len() < 10 {
@@ -799,7 +854,7 @@ fn inspect_gvcf_header_from_file(
             vcf_path.display()
         )
     })?;
-    Ok((sample_name, contigs))
+    Ok((sample_name, contigs, provenance))
 }
 
 /// Loads all sample `.tbi`/`.csi` indexes into memory and extracts sample names and contigs
@@ -829,22 +884,25 @@ pub fn load_cohort_metadata_with_options(
             };
             let file = File::open(path)
                 .with_context(|| format!("failed to open gVCF {}", path.display()))?;
-            let (sample_name, header_contigs) = inspect_gvcf_header_from_file(&file, path)?;
+            let (sample_name, header_contigs, provenance) =
+                inspect_gvcf_header_from_file(&file, path)?;
             let cached_file = if cache_fds {
                 Some(Arc::new(file))
             } else {
                 None
             };
-            Ok((sample_name, header_contigs, index, cached_file))
+            Ok((sample_name, header_contigs, provenance, index, cached_file))
         })
         .collect::<Result<Vec<_>>>()?;
 
     let mut samples = Vec::with_capacity(vcf_paths.len());
     let mut contig_order: Vec<String> = Vec::new();
     let mut contig_lengths: HashMap<String, Option<u32>> = HashMap::new();
+    let mut warned_contig_lens: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut seen_samples: HashMap<String, PathBuf> = HashMap::new();
 
-    for (idx, (path, (sample_name, header_contigs, index, cached_file))) in
+    for (idx, (path, (sample_name, header_contigs, provenance, index, cached_file))) in
         vcf_paths.iter().zip(loaded_per_sample).enumerate()
     {
         if let Some(prev_path) = seen_samples.insert(sample_name.clone(), path.clone()) {
@@ -862,6 +920,15 @@ pub fn load_cohort_metadata_with_options(
                 contig_lengths.insert(c_name, c_len);
             } else if let Some(len) = c_len {
                 let entry = contig_lengths.get_mut(&c_name).unwrap();
+                if let Some(prev) = *entry
+                    && prev != len
+                    && warned_contig_lens.insert(c_name.clone())
+                {
+                    eprintln!(
+                        "[globster] Warning: conflicting header lengths for contig '{}' ({} vs {}; using max)",
+                        c_name, prev, len
+                    );
+                }
                 *entry = Some(entry.map_or(len, |prev| prev.max(len)));
             }
         }
@@ -879,6 +946,7 @@ pub fn load_cohort_metadata_with_options(
             vcf_path: path.clone(),
             index,
             file: cached_file,
+            provenance,
         });
     }
 
@@ -997,8 +1065,10 @@ fn pread_once(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-#[cfg(target_os = "linux")]
-const INPUT_FADVISE_DROP_INTERVAL: u64 = 4 * 1024 * 1024;
+#[inline]
+fn adaptive_input_drop_interval(block_size: usize) -> u64 {
+    (block_size as u64).clamp(1024 * 1024, 4 * 1024 * 1024)
+}
 
 #[cfg(target_os = "linux")]
 #[inline]
@@ -1025,6 +1095,7 @@ fn maybe_drop_sequential_input_cache(
     last_dropped: &mut u64,
     read_start: u64,
     bytes_read: usize,
+    drop_interval: u64,
 ) {
     #[cfg(target_os = "linux")]
     {
@@ -1036,7 +1107,7 @@ fn maybe_drop_sequential_input_cache(
             return;
         }
         let end = read_start + (bytes_read as u64);
-        if end.saturating_sub(*last_dropped) >= INPUT_FADVISE_DROP_INTERVAL {
+        if end.saturating_sub(*last_dropped) >= drop_interval {
             let drop_end = end & !4095u64;
             if drop_end > *last_dropped {
                 drop_clean_page_cache(file, *last_dropped, drop_end - *last_dropped);
@@ -1046,7 +1117,7 @@ fn maybe_drop_sequential_input_cache(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (file, last_dropped, read_start, bytes_read);
+        let _ = (file, last_dropped, read_start, bytes_read, drop_interval);
     }
 }
 
@@ -1115,6 +1186,16 @@ impl<'a> PreadFileReader<'a> {
         self.buf_len.saturating_sub(self.buf_pos)
     }
 
+    #[inline]
+    fn cur_buf_remaining(&self) -> usize {
+        self.buf_len.saturating_sub(self.buf_pos)
+    }
+
+    #[inline]
+    fn pos(&self) -> u64 {
+        self.pos
+    }
+
     fn refill_buf(&mut self) -> io::Result<bool> {
         if self.buf_pos < self.buf_len {
             return Ok(true);
@@ -1157,6 +1238,7 @@ impl<'a> PreadFileReader<'a> {
                 &mut self.last_dropped_offset,
                 read_start,
                 n,
+                adaptive_input_drop_interval(self.buf_cap),
             );
         }
         self.buf_pos = 0;
@@ -1203,6 +1285,7 @@ impl Read for PreadFileReader<'_> {
                     &mut self.last_dropped_offset,
                     read_start,
                     n,
+                    adaptive_input_drop_interval(self.buf_cap),
                 );
             }
             self.pos += n as u64;
@@ -1631,6 +1714,9 @@ enum PendingRecord {
     },
 }
 
+const CONSUMER_CV_STRIPES: usize = 64;
+const MIN_EWMA_BATCH_BYTES: usize = 16 * 1024;
+
 struct ReadyBlock {
     buf: Vec<u8>,
     len: usize,
@@ -1640,13 +1726,28 @@ struct ReadyBlock {
 struct RingSlot {
     file: Option<Arc<File>>,
     ready: VecDeque<ReadyBlock>,
+    ready_bytes: usize,
+    cur_rem_bytes: usize,
+    ewma_batch_bytes: usize,
     next_offset: u64,
     last_dropped_offset: u64,
+    heap_gen: u32,
     inflight: bool,
     waiting_consumer: bool,
+    urgent: bool,
+    in_waiting_queue: bool,
+    in_urgent_queue: bool,
+    batch_watched: bool,
     eof: bool,
     closed: bool,
     error: Option<io::Error>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RingReaderStats {
+    pub pread_calls: u64,
+    pub pread_bytes: u64,
+    pub pread_ns: u64,
 }
 
 struct RingScheduler {
@@ -1655,8 +1756,19 @@ struct RingScheduler {
     max_free_bufs: usize,
     max_blocks_per_slot: usize,
     block_size: usize,
-    scan_cursor: usize,
+    drop_interval: u64,
+    waiting_queue: VecDeque<usize>,
+    urgent_queue: VecDeque<usize>,
+    prefetch_heap: BinaryHeap<Reverse<(u32, usize, u32)>>,
     waiting_consumers: usize,
+    batch_waiters: usize,
+    inflight_reads: usize,
+    active_limit: usize,
+    max_limit: usize,
+    limit_epoch: u64,
+    epoch_pread_calls: u64,
+    epoch_pread_bytes: u64,
+    epoch_pread_ns: u64,
     shutdown: bool,
 }
 
@@ -1668,55 +1780,93 @@ impl RingScheduler {
         }
     }
 
-    /// Picks the next eligible slot in round-robin order from `scan_cursor`,
-    /// prioritizing any slot whose consumer thread is actively waiting on an empty queue,
-    /// and otherwise returning the lowest-depth queue (breaking early at depth 0 when idle).
-    fn pick_next_slot(&self) -> Option<usize> {
-        let n = self.slots.len();
-        if n == 0 {
-            return None;
+    #[inline]
+    fn runway_score(slot: &RingSlot) -> u32 {
+        let total = slot.cur_rem_bytes.saturating_add(slot.ready_bytes) as u64;
+        let denom = slot.ewma_batch_bytes.max(MIN_EWMA_BATCH_BYTES) as u64;
+        (total.saturating_mul(1024) / denom).min(u32::MAX as u64) as u32
+    }
+
+    #[inline]
+    fn is_slot_eligible(&self, idx: usize) -> bool {
+        let slot = &self.slots[idx];
+        !slot.closed
+            && !slot.eof
+            && !slot.inflight
+            && slot.error.is_none()
+            && slot.file.is_some()
+            && slot.ready.len() < self.max_blocks_per_slot
+    }
+
+    #[inline]
+    fn enqueue_eligible(&mut self, idx: usize) {
+        if !self.is_slot_eligible(idx) {
+            return;
         }
-        let mut best_idx = None;
-        let mut best_depth = usize::MAX;
-        for step in 0..n {
-            let idx = (self.scan_cursor + step) % n;
-            let slot = &self.slots[idx];
-            if slot.closed
-                || slot.eof
-                || slot.inflight
-                || slot.error.is_some()
-                || slot.file.is_none()
-            {
-                continue;
+        let slot = &mut self.slots[idx];
+        slot.heap_gen = slot.heap_gen.wrapping_add(1);
+        let score = Self::runway_score(slot);
+        let slot_gen = slot.heap_gen;
+        self.prefetch_heap.push(Reverse((score, idx, slot_gen)));
+        if self.prefetch_heap.len() > self.slots.len().saturating_mul(4).max(64) {
+            self.rebuild_heap();
+        }
+    }
+
+    fn rebuild_heap(&mut self) {
+        let mut entries = Vec::with_capacity(self.slots.len());
+        for idx in 0..self.slots.len() {
+            if self.is_slot_eligible(idx) {
+                let slot = &mut self.slots[idx];
+                slot.heap_gen = slot.heap_gen.wrapping_add(1);
+                let score = Self::runway_score(slot);
+                entries.push(Reverse((score, idx, slot.heap_gen)));
             }
-            let depth = slot.ready.len();
-            if depth >= self.max_blocks_per_slot {
-                continue;
-            }
-            if slot.waiting_consumer || (self.waiting_consumers == 0 && depth == 0) {
+        }
+        self.prefetch_heap = BinaryHeap::from(entries);
+    }
+
+    /// Picks the next eligible slot using 3-tier priority:
+    /// 1) slots with a consumer thread actively stalled in `refill_buf`,
+    /// 2) slots marked `urgent` for the current wave/batch,
+    /// 3) lowest-runway slot (`(cur_rem + ready_bytes) / ewma_batch_bytes`) from the min-heap.
+    fn pick_next_slot(&mut self) -> Option<usize> {
+        while let Some(idx) = self.waiting_queue.pop_front() {
+            self.slots[idx].in_waiting_queue = false;
+            if self.slots[idx].waiting_consumer && self.is_slot_eligible(idx) {
                 return Some(idx);
             }
-            if depth < best_depth {
-                best_depth = depth;
-                best_idx = Some(idx);
+        }
+        while let Some(idx) = self.urgent_queue.pop_front() {
+            self.slots[idx].in_urgent_queue = false;
+            if self.slots[idx].urgent && self.is_slot_eligible(idx) {
+                return Some(idx);
             }
         }
-        best_idx
+        while let Some(Reverse((_, idx, slot_gen))) = self.prefetch_heap.pop() {
+            if self.slots[idx].heap_gen == slot_gen && self.is_slot_eligible(idx) {
+                return Some(idx);
+            }
+        }
+        None
     }
 }
 
 struct RingPrefetcherShared {
     state: Mutex<RingScheduler>,
     slot_ready_bytes: Vec<AtomicUsize>,
+    slot_done: Vec<AtomicBool>,
     reader_cv: Condvar,
-    consumer_cv: Condvar,
+    consumer_cvs: [Condvar; CONSUMER_CV_STRIPES],
+    batch_wait_cv: Condvar,
 }
 
-/// Asynchronous multi-sample ring-buffer prefetcher that keeps fixed-size (`1 MiB`)
+/// Asynchronous multi-sample ring-buffer prefetcher that keeps fixed-size
 /// sequential OS reads in flight ahead of BGZF decompression so workers rarely stall on Lustre.
 pub struct RingPrefetcher {
     shared: Arc<RingPrefetcherShared>,
-    handles: Vec<JoinHandle<()>>,
+    max_limit: usize,
+    handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl RingPrefetcher {
@@ -1726,20 +1876,51 @@ impl RingPrefetcher {
         max_blocks_per_slot: usize,
         reader_threads: usize,
     ) -> Result<Self> {
+        Self::new_with_concurrency(
+            samples,
+            block_size,
+            max_blocks_per_slot,
+            reader_threads,
+            reader_threads,
+        )
+    }
+
+    pub fn new_with_concurrency(
+        samples: &[SampleDataset],
+        block_size: usize,
+        max_blocks_per_slot: usize,
+        initial_readers: usize,
+        max_readers: usize,
+    ) -> Result<Self> {
         let block_size = block_size.max(4096);
         let max_blocks_per_slot = max_blocks_per_slot.max(1);
         let active_files = samples.iter().filter(|s| s.file.is_some()).count();
-        let num_readers = reader_threads.min(active_files);
+        let max_readers = max_readers.max(initial_readers).min(active_files);
+        let active_limit = if active_files == 0 {
+            0
+        } else {
+            initial_readers.min(max_readers).max(1)
+        };
+        let init_ewma_bytes = (block_size / 4).max(MIN_EWMA_BATCH_BYTES);
+        let drop_interval = adaptive_input_drop_interval(block_size);
 
         let slots: Vec<RingSlot> = samples
             .iter()
             .map(|s| RingSlot {
                 file: s.file.clone(),
                 ready: VecDeque::with_capacity(max_blocks_per_slot),
+                ready_bytes: 0,
+                cur_rem_bytes: 0,
+                ewma_batch_bytes: init_ewma_bytes,
                 next_offset: 0,
                 last_dropped_offset: 0,
+                heap_gen: 0,
                 inflight: false,
                 waiting_consumer: false,
+                urgent: false,
+                in_waiting_queue: false,
+                in_urgent_queue: false,
+                batch_watched: false,
                 eof: s.file.is_none(),
                 closed: s.file.is_none(),
                 error: None,
@@ -1747,33 +1928,53 @@ impl RingPrefetcher {
             .collect();
         let slot_ready_bytes: Vec<AtomicUsize> =
             (0..samples.len()).map(|_| AtomicUsize::new(0)).collect();
+        let slot_done: Vec<AtomicBool> = samples
+            .iter()
+            .map(|s| AtomicBool::new(s.file.is_none()))
+            .collect();
         let max_ring_blocks = active_files.saturating_mul(max_blocks_per_slot).max(16);
         let byte_budget_bufs = (256 * 1024 * 1024 / block_size).clamp(16, 256);
-        let max_free_bufs = num_readers
+        let max_free_bufs = active_limit
             .saturating_mul(4)
             .max(active_files / 2)
             .min(byte_budget_bufs)
             .max(16)
             .min(max_ring_blocks);
 
+        let mut scheduler = RingScheduler {
+            slots,
+            free_bufs: Vec::with_capacity(max_free_bufs),
+            max_free_bufs,
+            max_blocks_per_slot,
+            block_size,
+            drop_interval,
+            waiting_queue: VecDeque::new(),
+            urgent_queue: VecDeque::new(),
+            prefetch_heap: BinaryHeap::with_capacity(samples.len()),
+            waiting_consumers: 0,
+            batch_waiters: 0,
+            inflight_reads: 0,
+            active_limit,
+            max_limit: max_readers,
+            limit_epoch: 0,
+            epoch_pread_calls: 0,
+            epoch_pread_bytes: 0,
+            epoch_pread_ns: 0,
+            shutdown: false,
+        };
+        scheduler.rebuild_heap();
+
         let shared = Arc::new(RingPrefetcherShared {
-            state: Mutex::new(RingScheduler {
-                slots,
-                free_bufs: Vec::with_capacity(max_free_bufs),
-                max_free_bufs,
-                max_blocks_per_slot,
-                block_size,
-                scan_cursor: 0,
-                waiting_consumers: 0,
-                shutdown: false,
-            }),
+            state: Mutex::new(scheduler),
             slot_ready_bytes,
+            slot_done,
             reader_cv: Condvar::new(),
-            consumer_cv: Condvar::new(),
+            consumer_cvs: std::array::from_fn(|_| Condvar::new()),
+            batch_wait_cv: Condvar::new(),
         });
 
-        let mut handles = Vec::with_capacity(num_readers);
-        for i in 0..num_readers {
+        let mut handles = Vec::with_capacity(active_limit);
+        for i in 0..active_limit {
             let shared_ref = Arc::clone(&shared);
             let handle = std::thread::Builder::new()
                 .name(format!("globster-rd-{i}"))
@@ -1782,28 +1983,119 @@ impl RingPrefetcher {
             handles.push(handle);
         }
 
-        Ok(Self { shared, handles })
+        Ok(Self {
+            shared,
+            max_limit: max_readers,
+            handles: Mutex::new(handles),
+        })
+    }
+
+    pub fn active_reader_limit(&self) -> usize {
+        self.shared.state.lock().unwrap().active_limit
+    }
+
+    pub fn spawned_reader_threads(&self) -> usize {
+        self.handles.lock().unwrap().len()
+    }
+
+    pub fn set_active_reader_limit(&self, new_limit: usize) -> usize {
+        let mut target = if self.max_limit == 0 {
+            0
+        } else {
+            new_limit.clamp(1, self.max_limit)
+        };
+        if target > 0 {
+            let mut handles = self.handles.lock().unwrap();
+            while handles.len() < target {
+                let idx = handles.len();
+                let shared_ref = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name(format!("globster-rd-{idx}"))
+                    .spawn(move || Self::reader_loop(shared_ref))
+                {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => {
+                        target = handles.len();
+                        break;
+                    }
+                }
+            }
+        }
+        let mut sched = self.shared.state.lock().unwrap();
+        let final_target = if sched.max_limit == 0 {
+            0
+        } else {
+            target.clamp(1, sched.max_limit)
+        };
+        let changed = final_target != sched.active_limit;
+        let increased = final_target > sched.active_limit;
+        sched.active_limit = final_target;
+        if changed {
+            sched.limit_epoch = sched.limit_epoch.wrapping_add(1);
+            sched.epoch_pread_calls = 0;
+            sched.epoch_pread_bytes = 0;
+            sched.epoch_pread_ns = 0;
+        }
+        if increased {
+            self.shared.reader_cv.notify_all();
+        }
+        final_target
+    }
+
+    pub fn take_reader_stats(&self) -> RingReaderStats {
+        let mut sched = self.shared.state.lock().unwrap();
+        let stats = RingReaderStats {
+            pread_calls: sched.epoch_pread_calls,
+            pread_bytes: sched.epoch_pread_bytes,
+            pread_ns: sched.epoch_pread_ns,
+        };
+        sched.epoch_pread_calls = 0;
+        sched.epoch_pread_bytes = 0;
+        sched.epoch_pread_ns = 0;
+        stats
     }
 
     fn reader_loop(shared: Arc<RingPrefetcherShared>) {
         loop {
-            let (slot_idx, file, offset, mut last_dropped, maybe_buf, block_size) = {
+            let (
+                slot_idx,
+                file,
+                offset,
+                mut last_dropped,
+                maybe_buf,
+                block_size,
+                drop_interval,
+                read_epoch,
+            ) = {
                 let mut sched = shared.state.lock().unwrap();
                 loop {
                     if sched.shutdown {
                         return;
                     }
-                    if let Some(idx) = sched.pick_next_slot() {
-                        let n = sched.slots.len();
-                        sched.scan_cursor = (idx + 1) % n;
+                    if sched.inflight_reads < sched.active_limit
+                        && let Some(idx) = sched.pick_next_slot()
+                    {
+                        sched.inflight_reads += 1;
                         let block_size = sched.block_size;
+                        let drop_interval = sched.drop_interval;
+                        let read_epoch = sched.limit_epoch;
                         let maybe_buf = sched.free_bufs.pop();
                         let slot = &mut sched.slots[idx];
                         slot.inflight = true;
+                        slot.urgent = false;
                         let file = slot.file.as_ref().unwrap().clone();
                         let offset = slot.next_offset;
                         let last_dropped = slot.last_dropped_offset;
-                        break (idx, file, offset, last_dropped, maybe_buf, block_size);
+                        break (
+                            idx,
+                            file,
+                            offset,
+                            last_dropped,
+                            maybe_buf,
+                            block_size,
+                            drop_interval,
+                            read_epoch,
+                        );
                     }
                     sched = shared.reader_cv.wait(sched).unwrap();
                 }
@@ -1824,10 +2116,11 @@ impl RingPrefetcher {
             };
             let pread_ns = t_io.elapsed().as_nanos() as u64;
             if let Ok(n) = &read_res {
-                maybe_drop_sequential_input_cache(&file, &mut last_dropped, offset, *n);
+                maybe_drop_sequential_input_cache(&file, &mut last_dropped, offset, *n, drop_interval);
             }
 
             let mut sched = shared.state.lock().unwrap();
+            sched.inflight_reads = sched.inflight_reads.saturating_sub(1);
             let shutting_down = sched.shutdown;
             let closed = sched.slots[slot_idx].closed;
             sched.slots[slot_idx].inflight = false;
@@ -1837,6 +2130,9 @@ impl RingPrefetcher {
                 if shutting_down {
                     return;
                 }
+                if sched.batch_waiters > 0 && sched.slots[slot_idx].batch_watched {
+                    shared.batch_wait_cv.notify_all();
+                }
                 continue;
             }
 
@@ -1844,26 +2140,38 @@ impl RingPrefetcher {
             match read_res {
                 Ok(0) => {
                     sched.slots[slot_idx].eof = true;
+                    shared.slot_done[slot_idx].store(true, Ordering::Release);
                     sched.recycle_buf(buf);
                 }
                 Ok(n) => {
+                    if read_epoch == sched.limit_epoch {
+                        sched.epoch_pread_calls += 1;
+                        sched.epoch_pread_bytes += n as u64;
+                        sched.epoch_pread_ns += pread_ns;
+                    }
                     sched.slots[slot_idx].next_offset += n as u64;
+                    sched.slots[slot_idx].ready_bytes += n;
                     sched.slots[slot_idx].ready.push_back(ReadyBlock {
                         buf,
                         len: n,
                         pread_ns,
                     });
-                    shared.slot_ready_bytes[slot_idx].fetch_add(n, Ordering::Relaxed);
+                    shared.slot_ready_bytes[slot_idx].fetch_add(n, Ordering::Release);
                 }
                 Err(e) => {
                     sched.slots[slot_idx].error = Some(e);
+                    shared.slot_done[slot_idx].store(true, Ordering::Release);
                     sched.recycle_buf(buf);
                 }
             }
 
-            if sched.waiting_consumers > 0 {
-                shared.consumer_cv.notify_all();
+            if sched.slots[slot_idx].waiting_consumer {
+                shared.consumer_cvs[slot_idx & (CONSUMER_CV_STRIPES - 1)].notify_all();
             }
+            if sched.batch_waiters > 0 && sched.slots[slot_idx].batch_watched {
+                shared.batch_wait_cv.notify_all();
+            }
+            sched.enqueue_eligible(slot_idx);
         }
     }
 
@@ -1872,7 +2180,129 @@ impl RingPrefetcher {
         self.shared
             .slot_ready_bytes
             .get(sample_idx)
-            .map_or(0, |a| a.load(Ordering::Relaxed))
+            .map_or(0, |a| a.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn slot_has_ready_or_done(&self, sample_idx: usize) -> bool {
+        let ready = self
+            .shared
+            .slot_ready_bytes
+            .get(sample_idx)
+            .is_some_and(|a| a.load(Ordering::Acquire) > 0);
+        if ready {
+            return true;
+        }
+        self.shared
+            .slot_done
+            .get(sample_idx)
+            .is_some_and(|a| a.load(Ordering::Acquire))
+    }
+
+    pub fn update_batch_hints(&self, hints: &[(usize, usize, usize)]) {
+        if hints.is_empty() {
+            return;
+        }
+        let mut sched = self.shared.state.lock().unwrap();
+        for &(idx, cur_rem_bytes, expected_batch_bytes) in hints {
+            if let Some(slot) = sched.slots.get_mut(idx) {
+                slot.cur_rem_bytes = cur_rem_bytes;
+                if expected_batch_bytes > 0 {
+                    slot.ewma_batch_bytes = expected_batch_bytes.max(MIN_EWMA_BATCH_BYTES);
+                }
+            }
+        }
+        sched.rebuild_heap();
+        self.shared.reader_cv.notify_all();
+    }
+
+    pub fn mark_urgent(&self, indices: &[usize]) {
+        if indices.is_empty() {
+            return;
+        }
+        let mut sched = self.shared.state.lock().unwrap();
+        let mut pushed = false;
+        for &idx in indices {
+            if idx < sched.slots.len()
+                && sched.slots[idx].ready.is_empty()
+                && sched.is_slot_eligible(idx)
+            {
+                let slot = &mut sched.slots[idx];
+                slot.urgent = true;
+                if !slot.in_urgent_queue {
+                    slot.in_urgent_queue = true;
+                    sched.urgent_queue.push_back(idx);
+                    pushed = true;
+                }
+            }
+        }
+        if pushed {
+            self.shared.reader_cv.notify_all();
+        }
+    }
+
+    pub fn wait_for_any_ready(&self, pending_indices: &[usize]) -> Vec<usize> {
+        if pending_indices.is_empty() {
+            return Vec::new();
+        }
+        let mut sched = self.shared.state.lock().unwrap();
+        let is_slot_ready_or_done = |s: &RingSlot| -> bool {
+            !s.ready.is_empty() || s.eof || s.closed || s.error.is_some() || s.file.is_none()
+        };
+
+        let mut ready: Vec<usize> = pending_indices
+            .iter()
+            .copied()
+            .filter(|&idx| is_slot_ready_or_done(&sched.slots[idx]))
+            .collect();
+        if !ready.is_empty() || sched.shutdown {
+            return if sched.shutdown && ready.is_empty() {
+                pending_indices.to_vec()
+            } else {
+                ready
+            };
+        }
+
+        let mut newly_urgent = false;
+        for &idx in pending_indices {
+            sched.slots[idx].batch_watched = true;
+            if sched.is_slot_eligible(idx) {
+                let slot = &mut sched.slots[idx];
+                slot.urgent = true;
+                if !slot.in_urgent_queue {
+                    slot.in_urgent_queue = true;
+                    sched.urgent_queue.push_back(idx);
+                    newly_urgent = true;
+                }
+            }
+        }
+        if newly_urgent {
+            self.shared.reader_cv.notify_all();
+        }
+        sched.batch_waiters += 1;
+
+        loop {
+            if sched.shutdown {
+                ready = pending_indices.to_vec();
+                break;
+            }
+            ready.clear();
+            for &idx in pending_indices {
+                if is_slot_ready_or_done(&sched.slots[idx]) {
+                    ready.push(idx);
+                }
+            }
+            if !ready.is_empty() {
+                break;
+            }
+            sched = self.shared.batch_wait_cv.wait(sched).unwrap();
+        }
+
+        sched.batch_waiters -= 1;
+        for &idx in pending_indices {
+            sched.slots[idx].batch_watched = false;
+        }
+        ready
     }
 
     fn open_sample(&self, sample_idx: usize) -> RingSampleReader {
@@ -1894,9 +2324,13 @@ impl Drop for RingPrefetcher {
             let mut sched = self.shared.state.lock().unwrap();
             sched.shutdown = true;
             self.shared.reader_cv.notify_all();
-            self.shared.consumer_cv.notify_all();
+            for cv in &self.shared.consumer_cvs {
+                cv.notify_all();
+            }
+            self.shared.batch_wait_cv.notify_all();
         }
-        for handle in self.handles.drain(..) {
+        let handles: Vec<JoinHandle<()>> = self.handles.lock().unwrap().drain(..).collect();
+        for handle in handles {
             let _ = handle.join();
         }
     }
@@ -1921,7 +2355,17 @@ impl RingSampleReader {
     #[inline]
     fn buffered_bytes(&self) -> usize {
         self.cur_len.saturating_sub(self.cur_pos)
-            + self.shared.slot_ready_bytes[self.slot_idx].load(Ordering::Relaxed)
+            + self.shared.slot_ready_bytes[self.slot_idx].load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn cur_buf_remaining(&self) -> usize {
+        self.cur_len.saturating_sub(self.cur_pos)
+    }
+
+    #[inline]
+    fn pos(&self) -> u64 {
+        self.pos
     }
 
     fn refill_buf(&mut self) -> io::Result<bool> {
@@ -1939,33 +2383,45 @@ impl RingSampleReader {
             sched.recycle_buf(old_buf);
             loop {
                 if let Some(block) = sched.slots[self.slot_idx].ready.pop_front() {
+                    sched.slots[self.slot_idx].ready_bytes = sched.slots[self.slot_idx]
+                        .ready_bytes
+                        .saturating_sub(block.len);
+                    sched.slots[self.slot_idx].cur_rem_bytes = block.len;
                     self.shared.slot_ready_bytes[self.slot_idx]
-                        .fetch_sub(block.len, Ordering::Relaxed);
-                    let slot = &sched.slots[self.slot_idx];
-                    if !slot.closed
-                        && !slot.eof
-                        && !slot.inflight
-                        && slot.error.is_none()
-                        && slot.ready.len() < sched.max_blocks_per_slot
-                    {
+                        .fetch_sub(block.len, Ordering::Release);
+                    if sched.is_slot_eligible(self.slot_idx) {
+                        sched.enqueue_eligible(self.slot_idx);
                         self.shared.reader_cv.notify_one();
                     }
                     break Ok(Some(block));
                 }
+                sched.slots[self.slot_idx].cur_rem_bytes = 0;
                 if let Some(err) = sched.slots[self.slot_idx].error.take() {
                     sched.slots[self.slot_idx].closed = true;
+                    self.shared.slot_done[self.slot_idx].store(true, Ordering::Release);
                     break Err(err);
                 }
-                if sched.slots[self.slot_idx].eof || sched.slots[self.slot_idx].closed {
+                if sched.slots[self.slot_idx].eof
+                    || sched.slots[self.slot_idx].closed
+                    || sched.shutdown
+                {
                     break Ok(None);
                 }
                 if waited_start.is_none() {
                     waited_start = Some(Instant::now());
                 }
-                self.shared.reader_cv.notify_one();
                 sched.slots[self.slot_idx].waiting_consumer = true;
                 sched.waiting_consumers += 1;
-                sched = self.shared.consumer_cv.wait(sched).unwrap();
+                if sched.is_slot_eligible(self.slot_idx)
+                    && !sched.slots[self.slot_idx].in_waiting_queue
+                {
+                    sched.slots[self.slot_idx].in_waiting_queue = true;
+                    sched.waiting_queue.push_back(self.slot_idx);
+                    self.shared.reader_cv.notify_one();
+                }
+                sched = self.shared.consumer_cvs[self.slot_idx & (CONSUMER_CV_STRIPES - 1)]
+                    .wait(sched)
+                    .unwrap();
                 sched.waiting_consumers -= 1;
                 sched.slots[self.slot_idx].waiting_consumer = false;
             }
@@ -2042,14 +2498,24 @@ impl Drop for RingSampleReader {
         self.cur_pos = 0;
         self.cur_len = 0;
         let mut sched = self.shared.state.lock().unwrap();
-        sched.slots[self.slot_idx].waiting_consumer = false;
-        sched.slots[self.slot_idx].closed = true;
-        let mut drained = std::mem::take(&mut sched.slots[self.slot_idx].ready);
+        let slot = &mut sched.slots[self.slot_idx];
+        slot.waiting_consumer = false;
+        slot.urgent = false;
+        let was_watched = slot.batch_watched;
+        slot.batch_watched = false;
+        slot.closed = true;
+        slot.ready_bytes = 0;
+        slot.cur_rem_bytes = 0;
+        let mut drained = std::mem::take(&mut slot.ready);
         while let Some(block) = drained.pop_front() {
             sched.recycle_buf(block.buf);
         }
         sched.recycle_buf(old_buf);
-        self.shared.slot_ready_bytes[self.slot_idx].store(0, Ordering::Relaxed);
+        self.shared.slot_ready_bytes[self.slot_idx].store(0, Ordering::Release);
+        self.shared.slot_done[self.slot_idx].store(true, Ordering::Release);
+        if was_watched && sched.batch_waiters > 0 {
+            self.shared.batch_wait_cv.notify_all();
+        }
     }
 }
 
@@ -2072,6 +2538,22 @@ impl StreamByteReader<'_> {
         match self {
             Self::Sync(r) => r.buffered_bytes(),
             Self::AsyncRing(r) => r.buffered_bytes(),
+        }
+    }
+
+    #[inline]
+    fn cur_buf_remaining(&self) -> usize {
+        match self {
+            Self::Sync(r) => r.cur_buf_remaining(),
+            Self::AsyncRing(r) => r.cur_buf_remaining(),
+        }
+    }
+
+    #[inline]
+    fn pos(&self) -> u64 {
+        match self {
+            Self::Sync(r) => r.pos(),
+            Self::AsyncRing(r) => r.pos(),
         }
     }
 }
@@ -2703,6 +3185,7 @@ pub struct SampleStreamState<'a> {
     ring: Option<&'a RingPrefetcher>,
     bgzf_decoder: BgzfDecoder,
     reader: StreamReader<'a>,
+    last_consumed_pos: u64,
     pending: Option<PendingRecord>,
     carryover_ref_blocks: Vec<(String, RefBlock)>,
     carryover_variants: Vec<(String, VariantRecord)>,
@@ -2736,6 +3219,7 @@ impl<'a> SampleStreamState<'a> {
             ring,
             bgzf_decoder: BgzfDecoder::default(),
             reader: StreamReader::Unopened { next_vpos: None },
+            last_consumed_pos: 0,
             pending: None,
             carryover_ref_blocks: Vec::new(),
             carryover_variants: Vec::new(),
@@ -2749,6 +3233,42 @@ impl<'a> SampleStreamState<'a> {
     pub fn with_bgzf_decoder(mut self, decoder: BgzfDecoder) -> Self {
         self.bgzf_decoder = decoder;
         self
+    }
+
+    /// Returns true if this stream reads from the async ring prefetcher.
+    #[inline]
+    pub fn is_ring_backed(&self) -> bool {
+        match &self.reader {
+            StreamReader::Open(r) => matches!(r.get_ref(), StreamByteReader::AsyncRing(_)),
+            StreamReader::Unopened { next_vpos } => {
+                next_vpos.is_none() && self.sample.file.is_some() && self.ring.is_some()
+            }
+            StreamReader::Eof => false,
+        }
+    }
+
+    /// Returns true once the underlying compressed stream has reached EOF.
+    #[inline]
+    pub fn is_eof(&self) -> bool {
+        matches!(self.reader, StreamReader::Eof)
+    }
+
+    /// Returns remaining compressed bytes in the active `cur_buf` (excluding queued ring blocks).
+    #[inline]
+    pub fn cur_buf_remaining(&self) -> usize {
+        match &self.reader {
+            StreamReader::Open(r) => r.get_ref().cur_buf_remaining(),
+            StreamReader::Unopened { .. } | StreamReader::Eof => 0,
+        }
+    }
+
+    /// Returns the total compressed byte offset consumed across batches so far.
+    #[inline]
+    pub fn total_bytes_consumed(&self) -> u64 {
+        match &self.reader {
+            StreamReader::Open(r) => r.get_ref().pos(),
+            StreamReader::Unopened { .. } | StreamReader::Eof => self.last_consumed_pos,
+        }
     }
 
     /// Returns the compressed bytes currently buffered in memory without requiring an OS read.
@@ -3055,7 +3575,9 @@ impl<'a> SampleStreamState<'a> {
         }
 
         // Step E: Collect I/O counters and retire EOF streams or uncached file handles.
+        let consumed_pos = reader.get_ref().pos();
         let counters = reader.get_mut().take_counters();
+        self.last_consumed_pos = consumed_pos;
         if hit_eof {
             self.reader = StreamReader::Eof;
         } else if self.sample.file.is_none() {
@@ -3361,6 +3883,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                     active_contigs: Vec::new(),
                 },
                 file: Some(Arc::new(File::open(path)?)),
+                provenance: SampleCallerProvenance::default(),
             });
         }
 
@@ -3393,37 +3916,287 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         File::create(&dummy_path)?;
         let shared_file = Arc::new(File::open(&dummy_path)?);
 
-        let mk_slot = |waiting_consumer: bool| RingSlot {
+        let mk_slot = |waiting_consumer: bool, urgent: bool| RingSlot {
             file: Some(Arc::clone(&shared_file)),
             ready: VecDeque::new(),
+            ready_bytes: 0,
+            cur_rem_bytes: 0,
+            ewma_batch_bytes: 64 * 1024,
             next_offset: 0,
             last_dropped_offset: 0,
+            heap_gen: 0,
             inflight: false,
             waiting_consumer,
+            urgent,
+            in_waiting_queue: waiting_consumer,
+            in_urgent_queue: urgent,
+            batch_watched: false,
             eof: false,
             closed: false,
             error: None,
         };
 
         let mut sched = RingScheduler {
-            slots: vec![mk_slot(false), mk_slot(false), mk_slot(true)],
+            slots: vec![
+                mk_slot(false, false),
+                mk_slot(false, true),
+                mk_slot(true, false),
+            ],
             free_bufs: Vec::new(),
             max_free_bufs: 4,
             max_blocks_per_slot: 4,
             block_size: 4096,
-            scan_cursor: 0,
+            drop_interval: adaptive_input_drop_interval(4096),
+            waiting_queue: VecDeque::from([2]),
+            urgent_queue: VecDeque::from([1]),
+            prefetch_heap: BinaryHeap::new(),
             waiting_consumers: 1,
+            batch_waiters: 0,
+            inflight_reads: 0,
+            active_limit: 4,
+            max_limit: 4,
+            limit_epoch: 0,
+            epoch_pread_calls: 0,
+            epoch_pread_bytes: 0,
+            epoch_pread_ns: 0,
             shutdown: false,
         };
+        sched.rebuild_heap();
 
-        // Even though slots 0 and 1 are empty and come earlier in scan order,
-        // slot 2 has an actively waiting consumer and must be dispatched first.
+        // Tier 1: waiting_consumer (slot 2) beats urgent (slot 1) and heap (slot 0).
         assert_eq!(sched.pick_next_slot(), Some(2));
-
-        // Once no consumer is waiting, empty slot 0 at scan_cursor is picked immediately.
         sched.slots[2].waiting_consumer = false;
         sched.waiting_consumers = 0;
+
+        // Tier 2: urgent (slot 1) beats heap (slot 0).
+        assert_eq!(sched.pick_next_slot(), Some(1));
+        sched.slots[1].urgent = false;
+
+        // Tier 3: lowest-runway slot from heap (slot 0).
         assert_eq!(sched.pick_next_slot(), Some(0));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ring_scheduler_runway_prioritizes_dense_samples_over_shallow_samples() -> Result<()> {
+        let dir = tempdir()?;
+        let dummy_path = dir.path().join("dummy.bin");
+        File::create(&dummy_path)?;
+        let shared_file = Arc::new(File::open(&dummy_path)?);
+
+        // Slot 0: shallow sample (0 ready blocks, 512 KiB cur_buf, 64 KiB/batch => runway = 8 batches).
+        // Slot 1: dense sample (1 ready block of 1 MiB, 0 cur_buf, 1 MiB/batch => runway = 1 batch).
+        let slot0 = RingSlot {
+            file: Some(Arc::clone(&shared_file)),
+            ready: VecDeque::new(),
+            ready_bytes: 0,
+            cur_rem_bytes: 512 * 1024,
+            ewma_batch_bytes: 64 * 1024,
+            next_offset: 0,
+            last_dropped_offset: 0,
+            heap_gen: 0,
+            inflight: false,
+            waiting_consumer: false,
+            urgent: false,
+            in_waiting_queue: false,
+            in_urgent_queue: false,
+            batch_watched: false,
+            eof: false,
+            closed: false,
+            error: None,
+        };
+        let mut ready1 = VecDeque::new();
+        ready1.push_back(ReadyBlock {
+            buf: Vec::new(),
+            len: 1024 * 1024,
+            pread_ns: 0,
+        });
+        let slot1 = RingSlot {
+            file: Some(Arc::clone(&shared_file)),
+            ready: ready1,
+            ready_bytes: 1024 * 1024,
+            cur_rem_bytes: 0,
+            ewma_batch_bytes: 1024 * 1024,
+            next_offset: 1024 * 1024,
+            last_dropped_offset: 0,
+            heap_gen: 0,
+            inflight: false,
+            waiting_consumer: false,
+            urgent: false,
+            in_waiting_queue: false,
+            in_urgent_queue: false,
+            batch_watched: false,
+            eof: false,
+            closed: false,
+            error: None,
+        };
+
+        let mut sched = RingScheduler {
+            slots: vec![slot0, slot1],
+            free_bufs: Vec::new(),
+            max_free_bufs: 4,
+            max_blocks_per_slot: 2,
+            block_size: 1024 * 1024,
+            drop_interval: adaptive_input_drop_interval(1024 * 1024),
+            waiting_queue: VecDeque::new(),
+            urgent_queue: VecDeque::new(),
+            prefetch_heap: BinaryHeap::new(),
+            waiting_consumers: 0,
+            batch_waiters: 0,
+            inflight_reads: 0,
+            active_limit: 4,
+            max_limit: 4,
+            limit_epoch: 0,
+            epoch_pread_calls: 0,
+            epoch_pread_bytes: 0,
+            epoch_pread_ns: 0,
+            shutdown: false,
+        };
+        sched.rebuild_heap();
+
+        assert_eq!(sched.pick_next_slot(), Some(1));
+        assert_eq!(sched.pick_next_slot(), Some(0));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ring_prefetcher_hints_urgent_and_wait_for_any_ready() -> Result<()> {
+        use std::io::Write;
+
+        let dir = tempdir()?;
+        let specs = [
+            (0usize, dir.path().join("s0.bin"), 10 * 1024 + 19),
+            (1usize, dir.path().join("s1_empty.bin"), 0usize),
+            (2usize, dir.path().join("s2.bin"), 20 * 1024 + 57),
+        ];
+        let mut expected_bytes = Vec::new();
+        let mut samples = Vec::new();
+        for (idx, path, size) in &specs {
+            let payload: Vec<u8> = (0..*size)
+                .map(|j| (((j * 17) ^ (*idx * 53)) & 0xff) as u8)
+                .collect();
+            let mut f = File::create(path)?;
+            f.write_all(&payload)?;
+            f.sync_all()?;
+            drop(f);
+            expected_bytes.push(payload);
+            samples.push(SampleDataset {
+                sample_id: *idx as u32,
+                sample_name: format!("S{idx}"),
+                vcf_path: path.clone(),
+                index: LoadedIndex::MetadataOnly {
+                    all_contigs: Vec::new(),
+                    active_contigs: Vec::new(),
+                },
+                file: Some(Arc::new(File::open(path)?)),
+                provenance: SampleCallerProvenance::default(),
+            });
+        }
+
+        let ring = RingPrefetcher::new(&samples, 4096, 2, 1)?;
+        ring.update_batch_hints(&[(0, 0, 128 * 1024), (1, 0, 0), (2, 2048, 32 * 1024)]);
+        ring.mark_urgent(&[0, 1, 2]);
+
+        let mut remaining = vec![0usize, 1, 2];
+        while !remaining.is_empty() {
+            let ready = ring.wait_for_any_ready(&remaining);
+            assert!(!ready.is_empty());
+            for idx in &ready {
+                assert!(ring.slot_has_ready_or_done(*idx));
+            }
+            remaining.retain(|idx| !ready.contains(idx));
+        }
+
+        for (idx, expected) in expected_bytes.iter().enumerate() {
+            let mut reader = ring.open_sample(idx);
+            let mut actual = Vec::new();
+            reader.read_to_end(&mut actual)?;
+            assert_eq!(&actual, expected);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ring_prefetcher_dynamic_concurrency_scale_up_and_down() -> Result<()> {
+        use std::io::Write;
+
+        let dir = tempdir()?;
+        let mut expected_bytes = Vec::new();
+        let mut samples = Vec::new();
+        for idx in 0..4usize {
+            let path = dir.path().join(format!("s{idx}.bin"));
+            let size = 16 * 1024 + idx * 1337 + 77;
+            let payload: Vec<u8> = (0..size)
+                .map(|j| (((j * 29) ^ (idx * 71)) & 0xff) as u8)
+                .collect();
+            let mut f = File::create(&path)?;
+            f.write_all(&payload)?;
+            f.sync_all()?;
+            drop(f);
+            expected_bytes.push(payload);
+            samples.push(SampleDataset {
+                sample_id: idx as u32,
+                sample_name: format!("S{idx}"),
+                vcf_path: path.clone(),
+                index: LoadedIndex::MetadataOnly {
+                    all_contigs: Vec::new(),
+                    active_contigs: Vec::new(),
+                },
+                file: Some(Arc::new(File::open(path)?)),
+                provenance: SampleCallerProvenance::default(),
+            });
+        }
+
+        let ring = RingPrefetcher::new_with_concurrency(&samples, 4096, 2, 1, 3)?;
+        assert_eq!(ring.active_reader_limit(), 1);
+        assert_eq!(ring.spawned_reader_threads(), 1);
+        assert_eq!(ring.set_active_reader_limit(3), 3);
+        assert_eq!(ring.active_reader_limit(), 3);
+        assert_eq!(ring.spawned_reader_threads(), 3);
+        assert_eq!(ring.set_active_reader_limit(10), 3);
+        assert_eq!(ring.spawned_reader_threads(), 3);
+        assert_eq!(ring.set_active_reader_limit(0), 1);
+        assert_eq!(ring.spawned_reader_threads(), 3);
+        assert_eq!(ring.set_active_reader_limit(2), 2);
+        assert_eq!(ring.spawned_reader_threads(), 3);
+
+        let total_expected_bytes: u64 = expected_bytes.iter().map(|v| v.len() as u64).sum();
+
+        for (idx, expected) in expected_bytes.iter().enumerate() {
+            let mut reader = ring.open_sample(idx);
+            let mut actual = Vec::new();
+            reader.read_to_end(&mut actual)?;
+            assert_eq!(&actual, expected);
+        }
+
+        // Verify epoch-tagged reader stats snapshot & reset on take_reader_stats().
+        let ring_stats = RingPrefetcher::new_with_concurrency(&samples, 4096, 2, 2, 3)?;
+        for (idx, expected) in expected_bytes.iter().enumerate() {
+            let mut reader = ring_stats.open_sample(idx);
+            let mut actual = Vec::new();
+            reader.read_to_end(&mut actual)?;
+            assert_eq!(&actual, expected);
+        }
+        let s1 = ring_stats.take_reader_stats();
+        assert!(s1.pread_calls > 0);
+        assert_eq!(s1.pread_bytes, total_expected_bytes);
+        assert_eq!(ring_stats.take_reader_stats(), RingReaderStats::default());
+
+        // Verify changing set_active_reader_limit increments epoch and clears accumulated counters.
+        let ring_epoch = RingPrefetcher::new_with_concurrency(&samples, 4096, 2, 1, 2)?;
+        for (idx, expected) in expected_bytes.iter().enumerate() {
+            let mut reader = ring_epoch.open_sample(idx);
+            let mut actual = Vec::new();
+            reader.read_to_end(&mut actual)?;
+            assert_eq!(&actual, expected);
+        }
+        assert!(ring_epoch.shared.state.lock().unwrap().epoch_pread_bytes > 0);
+        assert_eq!(ring_epoch.set_active_reader_limit(2), 2);
+        assert_eq!(ring_epoch.shared.state.lock().unwrap().limit_epoch, 1);
+        assert_eq!(ring_epoch.take_reader_stats(), RingReaderStats::default());
 
         Ok(())
     }
@@ -3546,6 +4319,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                     active_contigs: Vec::new(),
                 },
                 file: Some(Arc::new(File::open(&bgzf_path)?)),
+                provenance: SampleCallerProvenance::default(),
             };
             let mut pread_bgzf = FastBgzfReader::new_with_decoder(
                 PreadFileReader::from_sample_with_options(&sample, 256 * 1024, None)?,

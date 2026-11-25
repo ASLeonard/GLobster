@@ -19,13 +19,13 @@ use noodles::tabix;
 use rayon::prelude::*;
 
 use crate::genotyper::{
-    FilterConfig, FormatAggregator, MergedSiteRecord, SOA_FT_MISSING, SampleColumns, SiteFilter,
-    for_each_genotyped_site_slice_indexed,
+    ExtraInfoFlags, FilterConfig, FormatAggregator, MergedSiteRecord, NoCallReason, SOA_FT_MISSING,
+    SampleColumns, SiteFilter, VariantIdMode, for_each_genotyped_site_slice_indexed,
 };
-use crate::index::{ContigInfo, TargetInterval};
+use crate::index::{ContigInfo, SampleCallerProvenance, TargetInterval};
 use crate::ploidy::ContigPloidyContext;
 use crate::schema::{FilterStatus, GenotypeAllele, PackedWindowBuffer};
-use crate::unifier::{UnifiedWindow, unify_window_sites_with_carriers};
+use crate::unifier::{UnifiedSite, UnifiedWindow, unify_window_sites_with_carriers};
 
 /// Output file format for the merged population dataset, auto-detected from the file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,11 +240,147 @@ pub const BGZF_EOF_BLOCK: [u8; 28] = [
     0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// Generates the complete population VCF v4.5 header bytes for the cohort.
+/// Optional header metadata controlling provenance lines, opt-in `INFO` definitions, and `FORMAT/RNC`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeaderMetadata {
+    pub extra_header_lines: Vec<String>,
+    pub extra_info: ExtraInfoFlags,
+    pub emit_rnc: bool,
+}
+
+fn escape_vcf_header_quoted(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds GLobster version/config and heterogeneity-safe caller provenance header lines
+/// from per-sample input gVCF provenance (`##DeepVariant_*`, `##reference`).
+pub fn build_cohort_provenance_lines(
+    samples: &[(String, SampleCallerProvenance)],
+    filter_config: &FilterConfig,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!("##GLobster_version={}", env!("CARGO_PKG_VERSION")));
+    lines.push(format!(
+        "##GLobster_config=min_qual={};min_aq={};min_dp={};min_call_rate={};max_homopolymer_alleles={};spanning_deletions={};min_sample_dp={};min_sample_gq={};rnc={};info={};id_mode={}",
+        filter_config.min_qual,
+        filter_config.min_aq,
+        filter_config.min_dp,
+        filter_config.min_call_rate,
+        filter_config.max_homopolymer_alleles,
+        filter_config.spanning_deletions,
+        filter_config.min_sample_dp,
+        filter_config.min_sample_gq,
+        filter_config.emit_rnc,
+        filter_config.extra_info.format_list(),
+        filter_config.id_mode.as_cli_str(),
+    ));
+
+    if samples.is_empty() {
+        return lines;
+    }
+
+    let mut profiles: Vec<&SampleCallerProvenance> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    let mut sample_profile_idx: Vec<usize> = Vec::with_capacity(samples.len());
+
+    for (_, prov) in samples {
+        if let Some(pos) = profiles.iter().position(|p| *p == prov) {
+            counts[pos] += 1;
+            sample_profile_idx.push(pos);
+        } else {
+            let idx = profiles.len();
+            profiles.push(prov);
+            counts.push(1);
+            sample_profile_idx.push(idx);
+        }
+    }
+
+    let mut distinct_refs: Vec<&str> = Vec::new();
+    for p in &profiles {
+        if let Some(r) = p.get("reference")
+            && !distinct_refs.contains(&r)
+        {
+            distinct_refs.push(r);
+        }
+    }
+    if distinct_refs.len() > 1 {
+        eprintln!(
+            "[globster] Warning: conflicting ##reference headers across input gVCFs ({})",
+            distinct_refs.join(" vs ")
+        );
+    }
+
+    if profiles.len() == 1 {
+        for (k, v) in &profiles[0].entries {
+            lines.push(format!("##{k}={v}"));
+        }
+        return lines;
+    }
+
+    let mut profile_ids = Vec::with_capacity(profiles.len());
+    for (idx, (prov, count)) in profiles.iter().zip(counts.iter()).enumerate() {
+        let pid = format!("P{}", idx + 1);
+        let mut line = format!("##GLobster_input_profile=<ID={pid},Count={count}");
+        if prov.is_empty() {
+            line.push_str(",Caller=\"unknown\"");
+        } else {
+            for (k, v) in &prov.entries {
+                line.push(',');
+                line.push_str(k);
+                line.push_str("=\"");
+                line.push_str(&escape_vcf_header_quoted(v));
+                line.push('"');
+            }
+        }
+        line.push('>');
+        lines.push(line);
+        profile_ids.push(pid);
+    }
+
+    lines.push(format!(
+        "##META=<ID=InputProfile,Type=String,Number=1,Values=[{}]>",
+        profile_ids.join(", ")
+    ));
+    for ((sample_name, _), &p_idx) in samples.iter().zip(sample_profile_idx.iter()) {
+        lines.push(format!(
+            "##SAMPLE=<ID={sample_name},InputProfile={}>",
+            profile_ids[p_idx]
+        ));
+    }
+
+    lines
+}
+
+/// Generates the complete population VCF v4.5 header bytes for the cohort using default metadata.
 pub fn format_vcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2048 + sample_names.len() * 16);
+    format_vcf_header_with_metadata(contigs, sample_names, &HeaderMetadata::default())
+}
+
+/// Generates the complete population VCF v4.5 header bytes for the cohort with provenance,
+/// opt-in `INFO`, and optional `FORMAT/RNC` declarations.
+pub fn format_vcf_header_with_metadata(
+    contigs: &[ContigInfo],
+    sample_names: &[String],
+    metadata: &HeaderMetadata,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2048 + sample_names.len() * 24 + metadata.extra_header_lines.len() * 64);
     out.extend_from_slice(b"##fileformat=VCFv4.5\n");
     out.extend_from_slice(b"##source=GLobster\n");
+    for line in &metadata.extra_header_lines {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if !trimmed.is_empty() {
+            out.extend_from_slice(trimmed.as_bytes());
+            out.push(b'\n');
+        }
+    }
     out.extend_from_slice(b"##FILTER=<ID=PASS,Description=\"All filters passed\">\n");
     out.extend_from_slice(
         b"##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference or no alternate alleles are called\">\n",
@@ -282,6 +418,56 @@ pub fn format_vcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec
     out.extend_from_slice(
         b"##INFO=<ID=UNCALLED,Number=.,Type=String,Description=\"Uncalled candidate alternate alleles pruned from ALT\">\n",
     );
+    if metadata.extra_info.contains(ExtraInfoFlags::MAF) {
+        out.extend_from_slice(
+            b"##INFO=<ID=MAF,Number=1,Type=Float,Description=\"Minor allele frequency across REF and ALT alleles\">\n",
+        );
+    }
+    if metadata.extra_info.contains(ExtraInfoFlags::F_MISSING) {
+        out.extend_from_slice(
+            b"##INFO=<ID=F_MISSING,Number=1,Type=Float,Description=\"Fraction of eligible samples with missing genotypes\">\n",
+        );
+    }
+    if metadata.extra_info.contains(ExtraInfoFlags::AC_HOM) {
+        out.extend_from_slice(
+            b"##INFO=<ID=AC_Hom,Number=A,Type=Integer,Description=\"Allele count in homozygous genotypes for each ALT allele\">\n",
+        );
+    }
+    if metadata.extra_info.contains(ExtraInfoFlags::AC_HET) {
+        out.extend_from_slice(
+            b"##INFO=<ID=AC_Het,Number=A,Type=Integer,Description=\"Allele count in heterozygous genotypes for each ALT allele\">\n",
+        );
+    }
+    if metadata.extra_info.contains(ExtraInfoFlags::AC_HEMI) {
+        out.extend_from_slice(
+            b"##INFO=<ID=AC_Hemi,Number=A,Type=Integer,Description=\"Allele count in hemizygous (haploid) genotypes for each ALT allele\">\n",
+        );
+    }
+    if metadata.extra_info.contains(ExtraInfoFlags::HWE) {
+        out.extend_from_slice(
+            b"##INFO=<ID=HWE,Number=1,Type=Float,Description=\"Exact Hardy-Weinberg equilibrium two-sided p-value\">\n",
+        );
+    }
+    if metadata.extra_info.contains(ExtraInfoFlags::EXC_HET) {
+        out.extend_from_slice(
+            b"##INFO=<ID=ExcHet,Number=1,Type=Float,Description=\"Exact test one-sided p-value for excess heterozygosity\">\n",
+        );
+    }
+    if metadata.extra_info.contains(ExtraInfoFlags::AB) {
+        out.extend_from_slice(
+            b"##INFO=<ID=AB,Number=A,Type=Float,Description=\"Mean allelic balance across diploid 0/ALT heterozygous carriers\">\n",
+        );
+    }
+    if metadata.extra_info.contains(ExtraInfoFlags::PASS_AC) {
+        out.extend_from_slice(
+            b"##INFO=<ID=PASS_AC,Number=A,Type=Integer,Description=\"Allele count in sample genotypes with FT=PASS for each ALT allele\">\n",
+        );
+    }
+    if metadata.extra_info.contains(ExtraInfoFlags::HP) {
+        out.extend_from_slice(
+            b"##INFO=<ID=HP,Number=1,Type=Integer,Description=\"Maximum number of same-motif 1-bp homopolymer indel alleles across ALT and UNCALLED\">\n",
+        );
+    }
     out.extend_from_slice(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
     out.extend_from_slice(
         b"##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Conditional genotype quality\">\n",
@@ -303,6 +489,11 @@ pub fn format_vcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec
         b"##FORMAT=<ID=FT,Number=1,Type=String,Description=\"Sample genotype filter\">\n",
     );
     out.extend_from_slice(b"##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set\">\n");
+    if metadata.emit_rnc {
+        out.extend_from_slice(
+            b"##FORMAT=<ID=RNC,Number=1,Type=String,Description=\"Reason for No Call per allele (. = called, I = input no-call, D = low/zero depth, Q = low GQ, M = missing gVCF data, P = partial span coverage, - = spanning deletion, L = lost/unrepresentable allele, C = conflict, Z = zero ploidy)\">\n",
+        );
+    }
 
     let mut itoa_buf = itoa::Buffer::new();
     for contig in contigs {
@@ -388,6 +579,31 @@ fn format_clean_float(val: f32, ryu_buf: &mut ryu::Buffer, out: &mut Vec<u8>) {
 }
 
 #[inline]
+fn format_pvalue_float(val: f32, ryu_buf: &mut ryu::Buffer, out: &mut Vec<u8>) {
+    if !val.is_finite() || val <= 0.0 {
+        out.push(b'0');
+        return;
+    }
+    if val >= 1.0 {
+        out.push(b'1');
+        return;
+    }
+    if val >= 0.001 {
+        format_clean_float(val, ryu_buf, out);
+        return;
+    }
+    let formatted = format!("{val:.3e}");
+    if let Some((mantissa, exp)) = formatted.split_once('e') {
+        let trimmed = mantissa.trim_end_matches('0').trim_end_matches('.');
+        out.extend_from_slice(trimmed.as_bytes());
+        out.push(b'e');
+        out.extend_from_slice(exp.as_bytes());
+    } else {
+        out.extend_from_slice(formatted.as_bytes());
+    }
+}
+
+#[inline]
 fn format_site_filter(filter: SiteFilter, out: &mut Vec<u8>) {
     if filter.is_pass() {
         out.extend_from_slice(b"PASS");
@@ -411,8 +627,126 @@ fn format_site_filter(filter: SiteFilter, out: &mut Vec<u8>) {
     }
 }
 
-/// Appends a single `MergedSiteRecord` in VCF 4.5 text format to `out`.
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_variant_site_128(contig_name: &str, site: &UnifiedSite) -> u128 {
+    let mut s0: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut s1: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            s0 ^= u64::from(b);
+            s0 = s0.wrapping_mul(0x100_0000_01b3);
+            s1 ^= u64::from(b).wrapping_add(0x51);
+            s1 = s1.wrapping_mul(0x9e37_79b1_85eb_ca87).rotate_left(13);
+        }
+    };
+
+    feed(contig_name.as_bytes());
+    feed(&[0x00]);
+    feed(&site.pos.to_le_bytes());
+    feed(&[0x00]);
+    feed(&site.ref_allele);
+    feed(&[0x00]);
+    for (i, alt) in site.alt_alleles.iter().enumerate() {
+        if i > 0 {
+            feed(&[0x1f]);
+        }
+        feed(alt);
+    }
+
+    let h0 = splitmix64(s0 ^ s1.rotate_left(17));
+    let h1 = splitmix64(s1 ^ s0.rotate_right(23));
+    (u128::from(h0) << 64) | u128::from(h1)
+}
+
+/// Formats the VCF/BCF `ID` field for `site` according to `id_mode`.
+pub fn format_variant_id(
+    contig_name: &str,
+    site: &UnifiedSite,
+    id_mode: VariantIdMode,
+    seq_id: u64,
+    out: &mut Vec<u8>,
+) {
+    match id_mode {
+        VariantIdMode::None => out.push(b'.'),
+        VariantIdMode::Allele => {
+            if site.alt_alleles.is_empty() {
+                out.push(b'.');
+                return;
+            }
+            let mut itoa_buf = itoa::Buffer::new();
+            let pos_bytes = itoa_buf.format(site.pos).as_bytes().to_vec();
+            for (i, alt) in site.alt_alleles.iter().enumerate() {
+                if i > 0 {
+                    out.push(b';');
+                }
+                let (trimmed_ref, trimmed_alt): (&[u8], &[u8]) =
+                    if alt.as_slice() == b"*" || alt.starts_with(b"<") {
+                        (&site.ref_allele, alt)
+                    } else {
+                        let min_len = site.ref_allele.len().min(alt.len());
+                        let mut trim = 0usize;
+                        while trim + 1 < min_len
+                            && site.ref_allele[site.ref_allele.len() - 1 - trim]
+                                == alt[alt.len() - 1 - trim]
+                        {
+                            trim += 1;
+                        }
+                        (
+                            &site.ref_allele[..site.ref_allele.len() - trim],
+                            &alt[..alt.len() - trim],
+                        )
+                    };
+                out.extend_from_slice(contig_name.as_bytes());
+                out.push(b'_');
+                out.extend_from_slice(&pos_bytes);
+                out.push(b'_');
+                out.extend_from_slice(trimmed_ref);
+                out.push(b'_');
+                out.extend_from_slice(trimmed_alt);
+            }
+        }
+        VariantIdMode::Hash => {
+            const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+            let mut digest = hash_variant_site_128(contig_name, site);
+            out.extend_from_slice(b"v_");
+            let mut chars = [b'0'; 20];
+            for slot in chars.iter_mut().rev() {
+                *slot = BASE36[(digest % 36) as usize];
+                digest /= 36;
+            }
+            out.extend_from_slice(&chars);
+        }
+        VariantIdMode::Sequential => {
+            if seq_id == 0 {
+                out.push(b'.');
+            } else {
+                let mut itoa_buf = itoa::Buffer::new();
+                out.extend_from_slice(itoa_buf.format(seq_id).as_bytes());
+            }
+        }
+    }
+}
+
+/// Appends a single `MergedSiteRecord` in VCF 4.5 text format to `out` (with `ID=.`).
 pub fn format_site_record(contig_name: &str, record: &MergedSiteRecord, out: &mut Vec<u8>) {
+    format_site_record_with_id(contig_name, record, VariantIdMode::None, 0, out);
+}
+
+/// Appends a single `MergedSiteRecord` in VCF 4.5 text format to `out` using `id_mode` and `seq_id`.
+pub fn format_site_record_with_id(
+    contig_name: &str,
+    record: &MergedSiteRecord,
+    id_mode: VariantIdMode,
+    seq_id: u64,
+    out: &mut Vec<u8>,
+) {
     let mut itoa_buf = itoa::Buffer::new();
 
     // CHROM
@@ -424,7 +758,8 @@ pub fn format_site_record(contig_name: &str, record: &MergedSiteRecord, out: &mu
     out.push(b'\t');
 
     // ID
-    out.extend_from_slice(b".\t");
+    format_variant_id(contig_name, &record.site, id_mode, seq_id, out);
+    out.push(b'\t');
 
     // REF
     out.extend_from_slice(&record.site.ref_allele);
@@ -498,20 +833,94 @@ pub fn format_site_record(contig_name: &str, record: &MergedSiteRecord, out: &mu
             out.extend_from_slice(alt);
         }
     }
+    if !record.rich_info.flags.is_empty() {
+        let rich = &record.rich_info;
+        let mut ryu_buf = ryu::Buffer::new();
+        if let Some(maf) = rich.maf {
+            out.extend_from_slice(b";MAF=");
+            format_clean_float(maf, &mut ryu_buf, out);
+        }
+        if let Some(f_miss) = rich.f_missing {
+            out.extend_from_slice(b";F_MISSING=");
+            format_clean_float(f_miss, &mut ryu_buf, out);
+        }
+        if !rich.ac_hom.is_empty() {
+            out.extend_from_slice(b";AC_Hom=");
+            for (i, &v) in rich.ac_hom.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(itoa_buf.format(v).as_bytes());
+            }
+        }
+        if !rich.ac_het.is_empty() {
+            out.extend_from_slice(b";AC_Het=");
+            for (i, &v) in rich.ac_het.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(itoa_buf.format(v).as_bytes());
+            }
+        }
+        if !rich.ac_hemi.is_empty() {
+            out.extend_from_slice(b";AC_Hemi=");
+            for (i, &v) in rich.ac_hemi.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(itoa_buf.format(v).as_bytes());
+            }
+        }
+        if let Some(hwe) = rich.hwe {
+            out.extend_from_slice(b";HWE=");
+            format_pvalue_float(hwe, &mut ryu_buf, out);
+        }
+        if let Some(exc_het) = rich.exc_het {
+            out.extend_from_slice(b";ExcHet=");
+            format_pvalue_float(exc_het, &mut ryu_buf, out);
+        }
+        if !rich.ab.is_empty() {
+            out.extend_from_slice(b";AB=");
+            for (i, &v_opt) in rich.ab.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                match v_opt {
+                    Some(v) => format_clean_float(v, &mut ryu_buf, out),
+                    None => out.push(b'.'),
+                }
+            }
+        }
+        if !rich.pass_ac.is_empty() {
+            out.extend_from_slice(b";PASS_AC=");
+            for (i, &v) in rich.pass_ac.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(itoa_buf.format(v).as_bytes());
+            }
+        }
+        if let Some(hp) = rich.hp {
+            out.extend_from_slice(b";HP=");
+            out.extend_from_slice(itoa_buf.format(hp).as_bytes());
+        }
+    }
     out.push(b'\t');
 
     // FORMAT
     let has_ps = record.samples.has_ps;
-    if has_ps {
-        out.extend_from_slice(b"GT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS");
-    } else {
-        out.extend_from_slice(b"GT:GQ:DP:MIN_DP:AD:VAF:PL:FT");
+    let has_rnc = record.samples.has_rnc;
+    match (has_ps, has_rnc) {
+        (false, false) => out.extend_from_slice(b"GT:GQ:DP:MIN_DP:AD:VAF:PL:FT"),
+        (true, false) => out.extend_from_slice(b"GT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS"),
+        (false, true) => out.extend_from_slice(b"GT:GQ:DP:MIN_DP:AD:VAF:PL:FT:RNC"),
+        (true, true) => out.extend_from_slice(b"GT:GQ:DP:MIN_DP:AD:VAF:PL:FT:PS:RNC"),
     }
 
     // Sample columns
     for idx in 0..record.samples.len() {
         out.push(b'\t');
-        format_sample_from_columns(&record.samples, idx, has_ps, out, &mut itoa_buf);
+        format_sample_from_columns(&record.samples, idx, has_ps, has_rnc, out, &mut itoa_buf);
     }
     out.push(b'\n');
 }
@@ -521,6 +930,7 @@ fn format_sample_from_columns(
     cols: &SampleColumns,
     idx: usize,
     has_ps: bool,
+    has_rnc: bool,
     out: &mut Vec<u8>,
     itoa_buf: &mut itoa::Buffer,
 ) {
@@ -563,6 +973,9 @@ fn format_sample_from_columns(
                 } else {
                     out.extend_from_slice(itoa_buf.format(ps as u32).as_bytes());
                 }
+            }
+            if has_rnc {
+                out.extend_from_slice(b":..");
             }
             return;
         }
@@ -686,6 +1099,16 @@ fn format_sample_from_columns(
             out.extend_from_slice(itoa_buf.format(ps as u32).as_bytes());
         }
     }
+
+    // RNC (included when at least one sample at this site carries a non-`.` reason)
+    if has_rnc {
+        out.push(b':');
+        let [r0, r1] = cols.rnc_pair(idx);
+        out.push(r0.as_byte());
+        if !cols.gt1[idx].is_none() {
+            out.push(r1.as_byte());
+        }
+    }
 }
 
 #[inline]
@@ -709,39 +1132,138 @@ pub fn format_window_records(contig_name: &str, records: &[MergedSiteRecord]) ->
     out
 }
 
-/// BCF v2.2 string map dictionary indices matching the deterministic header order in [`format_vcf_header`]:
-/// `0 = PASS`, `1 = RefCall`, `2 = LowQual`, `3 = LowDP`, `4 = LowCallRate`, `5 = Homopolymer`,
-/// `6 = DP`, `7 = NS`, `8 = AN`, `9 = AC`, `10 = AF`, `11 = AQ`, `12 = UNCALLED`,
-/// `13 = GT`, `14 = GQ`, `15 = MIN_DP`, `16 = AD`, `17 = VAF`, `18 = PL`, `19 = FT`, `20 = PS`.
-const BCF_STR_PASS: u8 = 0;
-const BCF_STR_REF_CALL: u8 = 1;
-const BCF_STR_LOW_QUAL: u8 = 2;
-const BCF_STR_LOW_DP: u8 = 3;
-const BCF_STR_LOW_CALL_RATE: u8 = 4;
-const BCF_STR_HOMOPOLYMER: u8 = 5;
-const BCF_STR_DP: u8 = 6;
-const BCF_STR_NS: u8 = 7;
-const BCF_STR_AN: u8 = 8;
-const BCF_STR_AC: u8 = 9;
-const BCF_STR_AF: u8 = 10;
-const BCF_STR_AQ: u8 = 11;
-const BCF_STR_UNCALLED: u8 = 12;
-const BCF_STR_GT: u8 = 13;
-const BCF_STR_GQ: u8 = 14;
-const BCF_STR_MIN_DP: u8 = 15;
-const BCF_STR_AD: u8 = 16;
-const BCF_STR_VAF: u8 = 17;
-const BCF_STR_PL: u8 = 18;
-const BCF_STR_FT: u8 = 19;
-const BCF_STR_PS: u8 = 20;
+/// BCF v2.2 string map dictionary indices matching the deterministic header order in
+/// [`format_vcf_header_with_metadata`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BcfStringMap {
+    pub pass: u8,
+    pub ref_call: u8,
+    pub low_qual: u8,
+    pub low_dp: u8,
+    pub low_call_rate: u8,
+    pub homopolymer: u8,
+    pub info_dp: u8,
+    pub info_ns: u8,
+    pub info_an: u8,
+    pub info_ac: u8,
+    pub info_af: u8,
+    pub info_aq: u8,
+    pub info_uncalled: u8,
+    pub info_maf: u8,
+    pub info_f_missing: u8,
+    pub info_ac_hom: u8,
+    pub info_ac_het: u8,
+    pub info_ac_hemi: u8,
+    pub info_hwe: u8,
+    pub info_exc_het: u8,
+    pub info_ab: u8,
+    pub info_pass_ac: u8,
+    pub info_hp: u8,
+    pub fmt_gt: u8,
+    pub fmt_gq: u8,
+    pub fmt_min_dp: u8,
+    pub fmt_ad: u8,
+    pub fmt_vaf: u8,
+    pub fmt_pl: u8,
+    pub fmt_ft: u8,
+    pub fmt_ps: u8,
+    pub fmt_rnc: u8,
+}
+
+impl Default for BcfStringMap {
+    fn default() -> Self {
+        Self::new(ExtraInfoFlags::NONE, false)
+    }
+}
+
+impl BcfStringMap {
+    pub fn new(extra_info: ExtraInfoFlags, emit_rnc: bool) -> Self {
+        let mut next = 13u8;
+        let mut alloc = |enabled: bool| -> u8 {
+            if enabled {
+                let id = next;
+                next += 1;
+                id
+            } else {
+                u8::MAX
+            }
+        };
+        let info_maf = alloc(extra_info.contains(ExtraInfoFlags::MAF));
+        let info_f_missing = alloc(extra_info.contains(ExtraInfoFlags::F_MISSING));
+        let info_ac_hom = alloc(extra_info.contains(ExtraInfoFlags::AC_HOM));
+        let info_ac_het = alloc(extra_info.contains(ExtraInfoFlags::AC_HET));
+        let info_ac_hemi = alloc(extra_info.contains(ExtraInfoFlags::AC_HEMI));
+        let info_hwe = alloc(extra_info.contains(ExtraInfoFlags::HWE));
+        let info_exc_het = alloc(extra_info.contains(ExtraInfoFlags::EXC_HET));
+        let info_ab = alloc(extra_info.contains(ExtraInfoFlags::AB));
+        let info_pass_ac = alloc(extra_info.contains(ExtraInfoFlags::PASS_AC));
+        let info_hp = alloc(extra_info.contains(ExtraInfoFlags::HP));
+
+        let fmt_gt = alloc(true);
+        let fmt_gq = alloc(true);
+        // FORMAT/DP reuses INFO/DP index 6.
+        let fmt_min_dp = alloc(true);
+        let fmt_ad = alloc(true);
+        let fmt_vaf = alloc(true);
+        let fmt_pl = alloc(true);
+        let fmt_ft = alloc(true);
+        let fmt_ps = alloc(true);
+        let fmt_rnc = alloc(emit_rnc);
+
+        Self {
+            pass: 0,
+            ref_call: 1,
+            low_qual: 2,
+            low_dp: 3,
+            low_call_rate: 4,
+            homopolymer: 5,
+            info_dp: 6,
+            info_ns: 7,
+            info_an: 8,
+            info_ac: 9,
+            info_af: 10,
+            info_aq: 11,
+            info_uncalled: 12,
+            info_maf,
+            info_f_missing,
+            info_ac_hom,
+            info_ac_het,
+            info_ac_hemi,
+            info_hwe,
+            info_exc_het,
+            info_ab,
+            info_pass_ac,
+            info_hp,
+            fmt_gt,
+            fmt_gq,
+            fmt_min_dp,
+            fmt_ad,
+            fmt_vaf,
+            fmt_pl,
+            fmt_ft,
+            fmt_ps,
+            fmt_rnc,
+        }
+    }
+}
 
 const BCF_FLOAT_MISSING_BITS: u32 = 0x7f80_0001;
 const BCF_FLOAT_EOV_BITS: u32 = 0x7f80_0002;
 
 /// Generates the uncompressed BCF v2.2 binary header bytes (`b"BCF\x02\x02"`, `u32` length,
-/// NUL-terminated ASCII VCF v4.5 header).
+/// NUL-terminated ASCII VCF v4.5 header) using default metadata.
 pub fn format_bcf_header(contigs: &[ContigInfo], sample_names: &[String]) -> Vec<u8> {
-    let vcf_header = format_vcf_header(contigs, sample_names);
+    format_bcf_header_with_metadata(contigs, sample_names, &HeaderMetadata::default())
+}
+
+/// Generates the uncompressed BCF v2.2 binary header bytes with provenance, opt-in `INFO`,
+/// and optional `FORMAT/RNC` declarations.
+pub fn format_bcf_header_with_metadata(
+    contigs: &[ContigInfo],
+    sample_names: &[String],
+    metadata: &HeaderMetadata,
+) -> Vec<u8> {
+    let vcf_header = format_vcf_header_with_metadata(contigs, sample_names, metadata);
     let l_text = (vcf_header.len() + 1) as u32;
     let mut out = Vec::with_capacity(9 + vcf_header.len() + 1);
     out.extend_from_slice(b"BCF\x02\x02");
@@ -902,8 +1424,32 @@ const FT_PADDED_LUT: [[u8; 8]; 6] = [
     *b".\0\0\0\0\0\0\0",
 ];
 
-/// Appends a single `MergedSiteRecord` in binary BCF v2.2 format to `out`.
+/// Appends a single `MergedSiteRecord` in binary BCF v2.2 format to `out` using the default dictionary.
 pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &mut Vec<u8>) {
+    format_bcf_site_record_with_dict(contig_id, record, BcfStringMap::default(), out);
+}
+
+/// Appends a single `MergedSiteRecord` in binary BCF v2.2 format to `out` using `dict`.
+pub fn format_bcf_site_record_with_dict(
+    contig_id: u16,
+    record: &MergedSiteRecord,
+    dict: BcfStringMap,
+    out: &mut Vec<u8>,
+) {
+    format_bcf_site_record_with_options(contig_id, "", record, dict, VariantIdMode::None, 0, out);
+}
+
+/// Appends a single `MergedSiteRecord` in binary BCF v2.2 format to `out` using `dict`,
+/// populating the `ID` field according to `id_mode` and `seq_id`.
+pub fn format_bcf_site_record_with_options(
+    contig_id: u16,
+    contig_name: &str,
+    record: &MergedSiteRecord,
+    dict: BcfStringMap,
+    id_mode: VariantIdMode,
+    seq_id: u64,
+    out: &mut Vec<u8>,
+) {
     let header_pos = out.len();
     out.extend_from_slice(&[0u8; 8]); // placeholder for l_shared: u32 and l_indiv: u32
 
@@ -925,11 +1471,23 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
     out.extend_from_slice(&qual_rounded.to_le_bytes());
 
     // 5. n_info (u16) and n_allele (u16)
+    let rich = &record.rich_info;
+    let rich_info_count: u16 = u16::from(rich.maf.is_some())
+        + u16::from(rich.f_missing.is_some())
+        + u16::from(!rich.ac_hom.is_empty())
+        + u16::from(!rich.ac_het.is_empty())
+        + u16::from(!rich.ac_hemi.is_empty())
+        + u16::from(rich.hwe.is_some())
+        + u16::from(rich.exc_het.is_some())
+        + u16::from(!rich.ab.is_empty())
+        + u16::from(!rich.pass_ac.is_empty())
+        + u16::from(rich.hp.is_some());
     let n_info: u16 = 3
         + u16::from(!record.info_ac.is_empty())
         + u16::from(!record.info_af.is_empty())
         + u16::from(!record.info_aq.is_empty())
-        + u16::from(!record.site.uncalled_alts.is_empty());
+        + u16::from(!record.site.uncalled_alts.is_empty())
+        + rich_info_count;
     let n_allele: u16 = (1 + record.site.alt_alleles.len()) as u16;
     out.extend_from_slice(&n_info.to_le_bytes());
     out.extend_from_slice(&n_allele.to_le_bytes());
@@ -937,16 +1495,27 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
     // 6. n_fmt_sample (u32: upper 8 bits = n_fmt, lower 24 bits = n_sample)
     let n_sample = record.samples.len() as u32;
     let has_ps = record.samples.has_ps;
+    let has_rnc = record.samples.has_rnc;
     let n_fmt: u32 = if n_sample > 0 {
-        8 + u32::from(has_ps)
+        8 + u32::from(has_ps) + u32::from(has_rnc)
     } else {
         0
     };
     let n_fmt_sample: u32 = (n_fmt << 24) | (n_sample & 0x00ff_ffff);
     out.extend_from_slice(&n_fmt_sample.to_le_bytes());
 
-    // 7. ID (missing String = Type::String(0) -> 0x07)
-    out.push(0x07);
+    // 7. ID (missing String = Type::String(0) -> 0x07, or populated typed String)
+    if id_mode == VariantIdMode::None {
+        out.push(0x07);
+    } else {
+        let mut id_buf = Vec::with_capacity(64);
+        format_variant_id(contig_name, &record.site, id_mode, seq_id, &mut id_buf);
+        if id_buf.is_empty() || id_buf == b"." {
+            out.push(0x07);
+        } else {
+            write_bcf_typed_bytes(out, &id_buf);
+        }
+    }
 
     // 8. REF and ALT alleles
     write_bcf_typed_bytes(out, &record.site.ref_allele);
@@ -956,16 +1525,16 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
 
     // 9. FILTER (`PASS` = index 0, or one or more failing filter indices)
     if record.filter.is_pass() {
-        out.extend_from_slice(&[0x11, BCF_STR_PASS]);
+        out.extend_from_slice(&[0x11, dict.pass]);
     } else {
         let mut filter_ids = [0u8; 5];
         let mut n_filters = 0usize;
         for (flag, bcf_idx) in [
-            (SiteFilter::REF_CALL, BCF_STR_REF_CALL),
-            (SiteFilter::LOW_QUAL, BCF_STR_LOW_QUAL),
-            (SiteFilter::LOW_DP, BCF_STR_LOW_DP),
-            (SiteFilter::LOW_CALL_RATE, BCF_STR_LOW_CALL_RATE),
-            (SiteFilter::HOMOPOLYMER, BCF_STR_HOMOPOLYMER),
+            (SiteFilter::REF_CALL, dict.ref_call),
+            (SiteFilter::LOW_QUAL, dict.low_qual),
+            (SiteFilter::LOW_DP, dict.low_dp),
+            (SiteFilter::LOW_CALL_RATE, dict.low_call_rate),
+            (SiteFilter::HOMOPOLYMER, dict.homopolymer),
         ] {
             if record.filter.contains(flag) {
                 filter_ids[n_filters] = bcf_idx;
@@ -976,23 +1545,23 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
         out.extend_from_slice(&filter_ids[..n_filters]);
     }
 
-    // 10. INFO fields (`DP`, `NS`, `AN`, `AC`, `AF`)
-    out.extend_from_slice(&[0x11, BCF_STR_DP]);
+    // 10. INFO fields (`DP`, `NS`, `AN`, `AC`, `AF`, `AQ`, `UNCALLED`, + opt-in rich INFO)
+    out.extend_from_slice(&[0x11, dict.info_dp]);
     write_bcf_scalar_int(out, record.info_dp as i32);
 
-    out.extend_from_slice(&[0x11, BCF_STR_NS]);
+    out.extend_from_slice(&[0x11, dict.info_ns]);
     write_bcf_scalar_int(out, record.info_ns as i32);
 
-    out.extend_from_slice(&[0x11, BCF_STR_AN]);
+    out.extend_from_slice(&[0x11, dict.info_an]);
     write_bcf_scalar_int(out, record.info_an as i32);
 
     if !record.info_ac.is_empty() {
-        out.extend_from_slice(&[0x11, BCF_STR_AC]);
+        out.extend_from_slice(&[0x11, dict.info_ac]);
         write_bcf_u32_array(out, &record.info_ac);
     }
 
     if !record.info_af.is_empty() {
-        out.extend_from_slice(&[0x11, BCF_STR_AF]);
+        out.extend_from_slice(&[0x11, dict.info_af]);
         write_bcf_type_descriptor(out, 5, record.info_af.len());
         for &af in &record.info_af {
             let rounded = round_clean_float(af);
@@ -1001,12 +1570,12 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
     }
 
     if !record.info_aq.is_empty() {
-        out.extend_from_slice(&[0x11, BCF_STR_AQ]);
+        out.extend_from_slice(&[0x11, dict.info_aq]);
         write_bcf_u32_array(out, &record.info_aq);
     }
 
     if !record.site.uncalled_alts.is_empty() {
-        out.extend_from_slice(&[0x11, BCF_STR_UNCALLED]);
+        out.extend_from_slice(&[0x11, dict.info_uncalled]);
         let total_len: usize = record
             .site
             .uncalled_alts
@@ -1023,10 +1592,59 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
         }
     }
 
+    if rich_info_count > 0 {
+        if let Some(maf) = rich.maf {
+            out.extend_from_slice(&[0x11, dict.info_maf, 0x15]);
+            out.extend_from_slice(&round_clean_float(maf).to_le_bytes());
+        }
+        if let Some(f_miss) = rich.f_missing {
+            out.extend_from_slice(&[0x11, dict.info_f_missing, 0x15]);
+            out.extend_from_slice(&round_clean_float(f_miss).to_le_bytes());
+        }
+        if !rich.ac_hom.is_empty() {
+            out.extend_from_slice(&[0x11, dict.info_ac_hom]);
+            write_bcf_u32_array(out, &rich.ac_hom);
+        }
+        if !rich.ac_het.is_empty() {
+            out.extend_from_slice(&[0x11, dict.info_ac_het]);
+            write_bcf_u32_array(out, &rich.ac_het);
+        }
+        if !rich.ac_hemi.is_empty() {
+            out.extend_from_slice(&[0x11, dict.info_ac_hemi]);
+            write_bcf_u32_array(out, &rich.ac_hemi);
+        }
+        if let Some(hwe) = rich.hwe {
+            out.extend_from_slice(&[0x11, dict.info_hwe, 0x15]);
+            out.extend_from_slice(&hwe.to_le_bytes());
+        }
+        if let Some(exc_het) = rich.exc_het {
+            out.extend_from_slice(&[0x11, dict.info_exc_het, 0x15]);
+            out.extend_from_slice(&exc_het.to_le_bytes());
+        }
+        if !rich.ab.is_empty() {
+            out.extend_from_slice(&[0x11, dict.info_ab]);
+            write_bcf_type_descriptor(out, 5, rich.ab.len());
+            for &v_opt in &rich.ab {
+                match v_opt {
+                    Some(v) => out.extend_from_slice(&round_clean_float(v).to_le_bytes()),
+                    None => out.extend_from_slice(&BCF_FLOAT_MISSING_BITS.to_le_bytes()),
+                }
+            }
+        }
+        if !rich.pass_ac.is_empty() {
+            out.extend_from_slice(&[0x11, dict.info_pass_ac]);
+            write_bcf_u32_array(out, &rich.pass_ac);
+        }
+        if let Some(hp) = rich.hp {
+            out.extend_from_slice(&[0x11, dict.info_hp]);
+            write_bcf_scalar_int(out, hp as i32);
+        }
+    }
+
     let site_end = out.len();
     let l_shared = (site_end - site_start) as u32;
 
-    // 11. Samples (FORMAT series: GT, GQ, DP, MIN_DP, AD, VAF, PL, FT[, PS])
+    // 11. Samples (FORMAT series: GT, GQ, DP, MIN_DP, AD, VAF, PL, FT[, PS][, RNC])
     if !record.samples.is_empty() {
         let cols = &record.samples;
 
@@ -1035,14 +1653,14 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
         // - Called haploid genotypes (`0`, `1`) carry bit 0 = 1; missing `.` is 0x00.
         // - Phased diploid genotypes (`a|b`) carry bit 0 = 1 on BOTH alleles (`a` and `b`).
         if cols.max_ploidy == 1 {
-            out.extend_from_slice(&[0x11, BCF_STR_GT, 0x11]);
+            out.extend_from_slice(&[0x11, dict.fmt_gt, 0x11]);
             out.reserve(cols.len());
             out.extend(cols.gt0.iter().map(|&g| match g.index() {
                 Some(idx) => (((idx as u8).saturating_add(1)) << 1) | 0x01,
                 None => 0,
             }));
         } else if cols.max_ploidy == 2 && !cols.any_haploid && !cols.any_phased {
-            out.extend_from_slice(&[0x11, BCF_STR_GT, 0x21]);
+            out.extend_from_slice(&[0x11, dict.fmt_gt, 0x21]);
             let start = out.len();
             out.resize(start + cols.len() * 2, 0);
             for ((&g0, &g1), dst) in cols
@@ -1061,7 +1679,7 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
                 };
             }
         } else {
-            out.extend_from_slice(&[0x11, BCF_STR_GT, 0x21]);
+            out.extend_from_slice(&[0x11, dict.fmt_gt, 0x21]);
             out.reserve(cols.len() * 2);
             for i in 0..cols.len() {
                 let g0 = cols.gt0[i];
@@ -1088,16 +1706,16 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
         }
 
         // GQ (Number=1, Integer)
-        write_bcf_soa_i16_scalars(out, BCF_STR_GQ, &cols.gq, cols.max_gq);
+        write_bcf_soa_i16_scalars(out, dict.fmt_gq, &cols.gq, cols.max_gq);
 
         // DP (Number=1, Integer)
-        write_bcf_soa_i32_scalars(out, BCF_STR_DP, &cols.dp, cols.max_dp);
+        write_bcf_soa_i32_scalars(out, dict.info_dp, &cols.dp, cols.max_dp);
 
         // MIN_DP (Number=1, Integer)
-        write_bcf_soa_i32_scalars(out, BCF_STR_MIN_DP, &cols.min_dp, cols.max_min_dp);
+        write_bcf_soa_i32_scalars(out, dict.fmt_min_dp, &cols.min_dp, cols.max_min_dp);
 
         // AD (Number=R, Integer)
-        out.extend_from_slice(&[0x11, BCF_STR_AD]);
+        out.extend_from_slice(&[0x11, dict.fmt_ad]);
         write_bcf_soa_u16_vectors(
             out,
             &cols.ad_data,
@@ -1108,7 +1726,7 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
         );
 
         // VAF (Number=A, Float)
-        out.extend_from_slice(&[0x11, BCF_STR_VAF]);
+        out.extend_from_slice(&[0x11, dict.fmt_vaf]);
         let max_vaf_len = cols.max_vaf_len;
         write_bcf_type_descriptor(out, 5, max_vaf_len);
         let float_missing = BCF_FLOAT_MISSING_BITS.to_le_bytes();
@@ -1164,7 +1782,7 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
         }
 
         // PL (Number=G, Integer)
-        out.extend_from_slice(&[0x11, BCF_STR_PL]);
+        out.extend_from_slice(&[0x11, dict.fmt_pl]);
         write_bcf_soa_u16_vectors(
             out,
             &cols.pl_data,
@@ -1175,7 +1793,7 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
         );
 
         // FT (Number=1, Type=String / raw_ty = 7)
-        out.extend_from_slice(&[0x11, BCF_STR_FT]);
+        out.extend_from_slice(&[0x11, dict.fmt_ft]);
         let max_ft_len = cols.max_ft_len;
         write_bcf_type_descriptor(out, 7, max_ft_len);
         if max_ft_len > 0 && max_ft_len <= 8 {
@@ -1205,7 +1823,30 @@ pub fn format_bcf_site_record(contig_id: u16, record: &MergedSiteRecord, out: &m
 
         // PS (Number=1, Integer; emitted when at least one sample at this site has a phase set)
         if has_ps {
-            write_bcf_soa_i32_scalars(out, BCF_STR_PS, &cols.ps, cols.max_ps);
+            write_bcf_soa_i32_scalars(out, dict.fmt_ps, &cols.ps, cols.max_ps);
+        }
+
+        // RNC (Number=1, Type=String; emitted when at least one sample at this site has a non-`.` reason)
+        if has_rnc {
+            out.extend_from_slice(&[0x11, dict.fmt_rnc]);
+            let max_rnc_len = usize::from(cols.max_ploidy).max(1);
+            write_bcf_type_descriptor(out, 7, max_rnc_len);
+            out.reserve(cols.len() * max_rnc_len);
+            if max_rnc_len == 1 {
+                for &packed in &cols.rnc {
+                    out.push(NoCallReason::from_u8(packed & 0x0f).as_byte());
+                }
+            } else {
+                for i in 0..cols.len() {
+                    let [r0, r1] = cols.rnc_pair(i);
+                    out.push(r0.as_byte());
+                    if cols.gt1[i].is_none() {
+                        out.push(0x00);
+                    } else {
+                        out.push(r1.as_byte());
+                    }
+                }
+            }
         }
     }
 
@@ -1335,13 +1976,58 @@ pub fn encode_indexed_window_records_for_format(
 }
 
 /// Encodes and (for `.vcf.gz` / `.bcf`) BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a
-/// worker thread at `compression_level`.
+/// worker thread at `compression_level` using the default BCF string-map dictionary.
 pub fn encode_indexed_window_records_for_format_with_level(
     contig_id: u16,
     contig_name: &str,
     records: &[MergedSiteRecord],
     output_format: OutputFormat,
     compression_level: u8,
+) -> Result<EncodedWindowChunk> {
+    encode_indexed_window_records_for_format_with_dict(
+        contig_id,
+        contig_name,
+        records,
+        output_format,
+        compression_level,
+        BcfStringMap::default(),
+    )
+}
+
+/// Encodes and (for `.vcf.gz` / `.bcf`) BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a
+/// worker thread at `compression_level` using `dict` for BCF2 string-map keys (with `ID=.`).
+pub fn encode_indexed_window_records_for_format_with_dict(
+    contig_id: u16,
+    contig_name: &str,
+    records: &[MergedSiteRecord],
+    output_format: OutputFormat,
+    compression_level: u8,
+    dict: BcfStringMap,
+) -> Result<EncodedWindowChunk> {
+    encode_indexed_window_records_for_format_with_options(
+        contig_id,
+        contig_name,
+        records,
+        output_format,
+        compression_level,
+        dict,
+        VariantIdMode::None,
+        0,
+    )
+}
+
+/// Encodes and (for `.vcf.gz` / `.bcf`) BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a
+/// worker thread at `compression_level` using `dict`, `id_mode`, and `base_seq_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_indexed_window_records_for_format_with_options(
+    contig_id: u16,
+    contig_name: &str,
+    records: &[MergedSiteRecord],
+    output_format: OutputFormat,
+    compression_level: u8,
+    dict: BcfStringMap,
+    id_mode: VariantIdMode,
+    base_seq_id: u64,
 ) -> Result<EncodedWindowChunk> {
     if records.is_empty() {
         let _ = bgzf_compression_level(compression_level)?;
@@ -1350,7 +2036,17 @@ pub fn encode_indexed_window_records_for_format_with_level(
 
     match output_format {
         OutputFormat::VcfText => {
-            let bytes = format_window_records(contig_name, records);
+            let approx_line_len = 64 + records[0].samples.len() * 28;
+            let mut bytes = Vec::with_capacity(records.len() * approx_line_len);
+            for (i, rec) in records.iter().enumerate() {
+                format_site_record_with_id(
+                    contig_name,
+                    rec,
+                    id_mode,
+                    base_seq_id.saturating_add(i as u64),
+                    &mut bytes,
+                );
+            }
             Ok(EncodedWindowChunk {
                 bytes,
                 index_entries: Vec::new(),
@@ -1363,13 +2059,22 @@ pub fn encode_indexed_window_records_for_format_with_level(
             let mut index_entries = Vec::with_capacity(records.len());
 
             with_direct_bgzf_encoder(compression_level, |enc| {
-                for rec in records {
+                for (i, rec) in records.iter().enumerate() {
+                    let seq_id = base_seq_id.saturating_add(i as u64);
                     let (local_start_vpos, local_end_vpos) =
                         enc.write_record_and_vpos(&mut out, |buf| {
                             if is_bcf {
-                                format_bcf_site_record(contig_id, rec, buf);
+                                format_bcf_site_record_with_options(
+                                    contig_id,
+                                    contig_name,
+                                    rec,
+                                    dict,
+                                    id_mode,
+                                    seq_id,
+                                    buf,
+                                );
                             } else {
-                                format_site_record(contig_name, rec, buf);
+                                format_site_record_with_id(contig_name, rec, id_mode, seq_id, buf);
                             }
                         })?;
                     index_entries.push(WindowIndexEntry {
@@ -1540,8 +2245,11 @@ pub(crate) fn encode_site_slice_indexed_for_format<A: FormatAggregator>(
     aggregator: &A,
     output_format: OutputFormat,
     compression_level: u8,
+    base_seq_id: u64,
 ) -> Result<(usize, EncodedWindowChunk)> {
     let slice_len = slice_end.saturating_sub(slice_start);
+    let id_mode = filter_config.id_mode;
+    let mut cur_seq_id = base_seq_id;
 
     match output_format {
         OutputFormat::VcfText => {
@@ -1557,7 +2265,8 @@ pub(crate) fn encode_site_slice_indexed_for_format<A: FormatAggregator>(
                 filter_config,
                 aggregator,
                 |rec| {
-                    format_site_record(contig_name, rec, &mut bytes);
+                    format_site_record_with_id(contig_name, rec, id_mode, cur_seq_id, &mut bytes);
+                    cur_seq_id = cur_seq_id.saturating_add(1);
                     Ok(())
                 },
             )?;
@@ -1574,6 +2283,7 @@ pub(crate) fn encode_site_slice_indexed_for_format<A: FormatAggregator>(
         }
         OutputFormat::VcfBgzf | OutputFormat::Bcf => {
             let is_bcf = output_format == OutputFormat::Bcf;
+            let dict = BcfStringMap::new(filter_config.extra_info, filter_config.emit_rnc);
             let approx_rec_len = 64 + sample_windows.len() * if is_bcf { 20 } else { 28 };
             let mut index_entries = Vec::with_capacity(slice_len);
             let mut bytes = Vec::with_capacity(slice_len.max(1) * approx_rec_len / 6 + 1024);
@@ -1588,12 +2298,28 @@ pub(crate) fn encode_site_slice_indexed_for_format<A: FormatAggregator>(
                     filter_config,
                     aggregator,
                     |rec| {
+                        let seq_id = cur_seq_id;
+                        cur_seq_id = cur_seq_id.saturating_add(1);
                         let (local_start_vpos, local_end_vpos) =
                             enc.write_record_and_vpos(&mut bytes, |buf| {
                                 if is_bcf {
-                                    format_bcf_site_record(contig_id, rec, buf);
+                                    format_bcf_site_record_with_options(
+                                        contig_id,
+                                        contig_name,
+                                        rec,
+                                        dict,
+                                        id_mode,
+                                        seq_id,
+                                        buf,
+                                    );
                                 } else {
-                                    format_site_record(contig_name, rec, buf);
+                                    format_site_record_with_id(
+                                        contig_name,
+                                        rec,
+                                        id_mode,
+                                        seq_id,
+                                        buf,
+                                    );
                                 }
                             })?;
                         index_entries.push(WindowIndexEntry {
@@ -1659,8 +2385,6 @@ pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
 
 /// Streams genotyping and VCF/BCF2 encoding (plus optional BGZF compression & index coordinates)
 /// for a single Micro-Window at `compression_level`.
-/// When a window contains many unified sites, parallelizes genotyping and BGZF encoding across
-/// site slices so large cohorts with small batches saturate all worker threads.
 #[allow(clippy::too_many_arguments)]
 pub fn genotype_and_encode_window_for_format_with_level<A: FormatAggregator>(
     contig_id: u16,
@@ -1674,6 +2398,41 @@ pub fn genotype_and_encode_window_for_format_with_level<A: FormatAggregator>(
     aggregator: &A,
     output_format: OutputFormat,
     compression_level: u8,
+) -> Result<(usize, EncodedWindowChunk)> {
+    genotype_and_encode_window_for_format_with_options(
+        contig_id,
+        contig_name,
+        sample_windows,
+        window_start,
+        window_end,
+        target_intervals,
+        contig_ploidy,
+        filter_config,
+        aggregator,
+        output_format,
+        compression_level,
+        1,
+    )
+}
+
+/// Streams genotyping and VCF/BCF2 encoding (plus optional BGZF compression & index coordinates)
+/// for a single Micro-Window at `compression_level` starting sequential IDs at `base_seq_id`.
+/// When a window contains many unified sites, parallelizes genotyping and BGZF encoding across
+/// site slices so large cohorts with small batches saturate all worker threads.
+#[allow(clippy::too_many_arguments)]
+pub fn genotype_and_encode_window_for_format_with_options<A: FormatAggregator>(
+    contig_id: u16,
+    contig_name: &str,
+    sample_windows: &[PackedWindowBuffer],
+    window_start: u32,
+    window_end: u32,
+    target_intervals: Option<&[TargetInterval]>,
+    contig_ploidy: Option<&ContigPloidyContext>,
+    filter_config: &FilterConfig,
+    aggregator: &A,
+    output_format: OutputFormat,
+    compression_level: u8,
+    base_seq_id: u64,
 ) -> Result<(usize, EncodedWindowChunk)> {
     let _ = bgzf_compression_level(compression_level)?;
     let unified = unify_window_sites_with_carriers(
@@ -1704,6 +2463,7 @@ pub fn genotype_and_encode_window_for_format_with_level<A: FormatAggregator>(
             aggregator,
             output_format,
             compression_level,
+            base_seq_id,
         );
     }
 
@@ -1726,6 +2486,7 @@ pub fn genotype_and_encode_window_for_format_with_level<A: FormatAggregator>(
                 aggregator,
                 output_format,
                 compression_level,
+                base_seq_id.saturating_add(start as u64),
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1886,6 +2647,25 @@ impl CohortVcfWriter {
         index_format: OutputIndexFormat,
         compression_level: u8,
     ) -> Result<Self> {
+        Self::create_with_metadata(
+            output_path,
+            contigs,
+            sample_names,
+            index_format,
+            compression_level,
+            &HeaderMetadata::default(),
+        )
+    }
+
+    /// Creates a new output VCF/BCF file with provenance, opt-in `INFO`, and `FORMAT/RNC` metadata.
+    pub fn create_with_metadata(
+        output_path: &Path,
+        contigs: &[ContigInfo],
+        sample_names: &[String],
+        index_format: OutputIndexFormat,
+        compression_level: u8,
+        metadata: &HeaderMetadata,
+    ) -> Result<Self> {
         let _ = bgzf_compression_level(compression_level)?;
         let output_format = OutputFormat::from_path(output_path);
 
@@ -1895,19 +2675,19 @@ impl CohortVcfWriter {
 
         let compressed_offset = match output_format {
             OutputFormat::VcfText => {
-                let header_bytes = format_vcf_header(contigs, sample_names);
+                let header_bytes = format_vcf_header_with_metadata(contigs, sample_names, metadata);
                 inner.write_all(&header_bytes)?;
                 header_bytes.len() as u64
             }
             OutputFormat::VcfBgzf => {
-                let header_bytes = format_vcf_header(contigs, sample_names);
+                let header_bytes = format_vcf_header_with_metadata(contigs, sample_names, metadata);
                 let compressed_header =
                     compress_bgzf_chunk_with_level(&header_bytes, compression_level)?;
                 inner.write_all(&compressed_header)?;
                 compressed_header.len() as u64
             }
             OutputFormat::Bcf => {
-                let bcf_header = format_bcf_header(contigs, sample_names);
+                let bcf_header = format_bcf_header_with_metadata(contigs, sample_names, metadata);
                 let compressed_header =
                     compress_bgzf_chunk_with_level(&bcf_header, compression_level)?;
                 inner.write_all(&compressed_header)?;
@@ -2120,7 +2900,7 @@ impl CohortVcfWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::genotyper::SampleGenotypeCall;
+    use crate::genotyper::{RichInfoFields, SampleGenotypeCall};
     use crate::index::LoadedIndex;
     use crate::schema::FilterStatus;
     use crate::unifier::UnifiedSite;
@@ -2167,6 +2947,7 @@ mod tests {
                             vaf: smallvec![0.5],
                             pl: smallvec![45, 0, 50],
                             ps: None,
+                            rnc: [NoCallReason::None; 2],
                         },
                         SampleGenotypeCall {
                             gt: [GenotypeAllele::REF, GenotypeAllele::REF],
@@ -2179,10 +2960,12 @@ mod tests {
                             vaf: smallvec![],
                             pl: smallvec![0, 60, 600],
                             ps: None,
+                            rnc: [NoCallReason::None; 2],
                         },
                     ],
                 ),
                 info_dp: 62,
+                rich_info: RichInfoFields::default(),
                 filter: SiteFilter::PASS,
                 info_ns: 2,
                 info_an: 4,
@@ -2213,6 +2996,7 @@ mod tests {
                             vaf: smallvec![],
                             pl: smallvec![],
                             ps: None,
+                            rnc: [NoCallReason::None; 2],
                         },
                         SampleGenotypeCall {
                             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
@@ -2225,10 +3009,12 @@ mod tests {
                             vaf: smallvec![1.0],
                             pl: smallvec![800, 120, 0],
                             ps: Some(50_000),
+                            rnc: [NoCallReason::None; 2],
                         },
                     ],
                 ),
                 info_dp: 40,
+                rich_info: RichInfoFields::default(),
                 filter: SiteFilter::LOW_QUAL.with(SiteFilter::LOW_CALL_RATE),
                 info_ns: 1,
                 info_an: 2,
@@ -2326,6 +3112,7 @@ mod tests {
                         vaf: smallvec![0.5],
                         pl: smallvec![45, 0, 50],
                         ps: None,
+                        rnc: [NoCallReason::None; 2],
                     },
                     SampleGenotypeCall {
                         gt: [GenotypeAllele::REF, GenotypeAllele::REF],
@@ -2338,10 +3125,12 @@ mod tests {
                         vaf: smallvec![],
                         pl: smallvec![0, 60, 600],
                         ps: None,
+                        rnc: [NoCallReason::None; 2],
                     },
                 ],
             ),
             info_dp: 62,
+            rich_info: RichInfoFields::default(),
             filter: SiteFilter::PASS,
             info_ns: 2,
             info_an: 4,
@@ -2372,6 +3161,7 @@ mod tests {
                         vaf: smallvec![],
                         pl: smallvec![],
                         ps: None,
+                        rnc: [NoCallReason::None; 2],
                     },
                     SampleGenotypeCall {
                         gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
@@ -2384,10 +3174,12 @@ mod tests {
                         vaf: smallvec![1.0],
                         pl: smallvec![800, 120, 0],
                         ps: Some(50_000),
+                        rnc: [NoCallReason::None; 2],
                     },
                 ],
             ),
             info_dp: 40,
+            rich_info: RichInfoFields::default(),
             filter: SiteFilter::LOW_QUAL.with(SiteFilter::LOW_CALL_RATE),
             info_ns: 1,
             info_an: 2,
@@ -2609,6 +3401,7 @@ mod tests {
             &aggregator,
             OutputFormat::Bcf,
             0,
+            1,
         )?;
         let (n1, c1) = encode_site_slice_indexed_for_format(
             0,
@@ -2623,6 +3416,7 @@ mod tests {
             &aggregator,
             OutputFormat::Bcf,
             4,
+            2,
         )?;
         let (n2, c2) = encode_site_slice_indexed_for_format(
             0,
@@ -2637,6 +3431,7 @@ mod tests {
             &aggregator,
             OutputFormat::Bcf,
             6,
+            3,
         )?;
         assert_eq!((n0, n1, n2), (1, 1, 1));
         assert_eq!(c0.index_entries[0].local_start_vpos.compressed(), 0);
@@ -2799,6 +3594,7 @@ mod tests {
                 },
                 samples: cols,
                 info_dp: (num_samples as u32) * 28,
+                rich_info: RichInfoFields::default(),
                 filter: SiteFilter::PASS,
                 info_ns: num_samples as u32,
                 info_an: (num_samples as u32) * 2,
@@ -2884,6 +3680,548 @@ mod tests {
                 }
             }
             assert!(found, "CSI seek missed pos {target_pos}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_build_cohort_provenance_lines_homogeneous_and_heterogeneous() {
+        use crate::index::SampleCallerProvenance;
+
+        let cfg = FilterConfig {
+            min_qual: 20.0,
+            min_sample_dp: 10,
+            emit_rnc: true,
+            extra_info: ExtraInfoFlags::MAF.with(ExtraInfoFlags::HWE),
+            ..FilterConfig::default()
+        };
+
+        // 1) Empty provenance
+        let lines_empty = build_cohort_provenance_lines(&[], &cfg);
+        assert!(lines_empty[0].starts_with("##GLobster_version="));
+        assert!(lines_empty[1].contains("min_sample_dp=10;min_sample_gq=0;rnc=true;info=MAF,HWE"));
+        assert_eq!(lines_empty.len(), 2);
+
+        // 2) Homogeneous provenance -> top-level ##DeepVariant_version and ##reference
+        let p_hom = SampleCallerProvenance {
+            entries: vec![
+                ("DeepVariant_version".to_string(), "1.10.0".to_string()),
+                ("reference".to_string(), "GRCh38.fa".to_string()),
+            ],
+        };
+        let lines_hom = build_cohort_provenance_lines(
+            &[
+                ("S1".to_string(), p_hom.clone()),
+                ("S2".to_string(), p_hom),
+            ],
+            &cfg,
+        );
+        assert!(lines_hom.iter().any(|l| l == "##DeepVariant_version=1.10.0"));
+        assert!(lines_hom.iter().any(|l| l == "##reference=GRCh38.fa"));
+        assert!(!lines_hom.iter().any(|l| l.starts_with("##GLobster_input_profile=")));
+
+        // 3) Heterogeneous provenance -> deduplicated profiles, ##META, ##SAMPLE, escaping
+        let p1 = SampleCallerProvenance {
+            entries: vec![
+                ("DeepVariant_version".to_string(), "1.9.0".to_string()),
+                ("reference".to_string(), "ref\"A\\B.fa".to_string()),
+            ],
+        };
+        let p2 = SampleCallerProvenance {
+            entries: vec![("DeepVariant_version".to_string(), "1.10.0".to_string())],
+        };
+        let p_empty = SampleCallerProvenance::default();
+        let lines_het = build_cohort_provenance_lines(
+            &[
+                ("S1".to_string(), p1.clone()),
+                ("S2".to_string(), p2),
+                ("S3".to_string(), p1),
+                ("S4".to_string(), p_empty),
+            ],
+            &cfg,
+        );
+        assert!(!lines_het.iter().any(|l| l.starts_with("##DeepVariant_version=")));
+        assert!(lines_het.iter().any(|l| {
+            l == "##GLobster_input_profile=<ID=P1,Count=2,DeepVariant_version=\"1.9.0\",reference=\"ref\\\"A\\\\B.fa\">"
+        }));
+        assert!(lines_het.iter().any(|l| {
+            l == "##GLobster_input_profile=<ID=P2,Count=1,DeepVariant_version=\"1.10.0\">"
+        }));
+        assert!(lines_het.iter().any(|l| {
+            l == "##GLobster_input_profile=<ID=P3,Count=1,Caller=\"unknown\">"
+        }));
+        assert!(lines_het.iter().any(|l| {
+            l == "##META=<ID=InputProfile,Type=String,Number=1,Values=[P1, P2, P3]>"
+        }));
+        assert!(lines_het.iter().any(|l| l == "##SAMPLE=<ID=S1,InputProfile=P1>"));
+        assert!(lines_het.iter().any(|l| l == "##SAMPLE=<ID=S2,InputProfile=P2>"));
+        assert!(lines_het.iter().any(|l| l == "##SAMPLE=<ID=S3,InputProfile=P1>"));
+        assert!(lines_het.iter().any(|l| l == "##SAMPLE=<ID=S4,InputProfile=P3>"));
+    }
+
+    #[test]
+    fn test_conditional_rnc_and_rich_info_vcf_and_bcf_roundtrip() -> Result<()> {
+        use crate::genotyper::{ExtraInfoFlags, NoCallReason, RichInfoFields};
+        use noodles::bcf;
+        use noodles::vcf;
+        use noodles::vcf::variant::RecordBuf;
+        use noodles::vcf::variant::record::Samples as _;
+        use noodles::vcf::variant::record::samples::Sample as _;
+        use noodles::vcf::variant::record::samples::series::Value as SampleVal;
+        use noodles::vcf::variant::record_buf::info::field::{Value as InfoVal, value::Array as InfoArr};
+
+        let dir = tempdir()?;
+        let vcf_path = dir.path().join("rich_rnc.vcf.gz");
+        let bcf_path = dir.path().join("rich_rnc.bcf");
+
+        let contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr1".to_string(),
+            length: Some(50_000),
+        }];
+        let sample_names = vec![
+            "S1".to_string(),
+            "S2".to_string(),
+            "S3".to_string(),
+            "S4".to_string(),
+        ];
+        let metadata = HeaderMetadata {
+            extra_header_lines: vec![
+                "##GLobster_version=0.7.0".to_string(),
+                "##DeepVariant_version=1.10.0".to_string(),
+            ],
+            extra_info: ExtraInfoFlags::ALL,
+            emit_rnc: true,
+        };
+
+        // Site 1: All samples called (no RNC emitted at this site), small HWE p-value & missing AB
+        let mut r1_samples = SampleColumns::with_capacity(4, 1);
+        r1_samples.set_rnc_enabled(true);
+        r1_samples.push_ref(&SampleGenotypeCall {
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            ft: Some(FilterStatus::Pass),
+            gq: Some(50),
+            dp: Some(30),
+            ad: smallvec![0, 30],
+            vaf: smallvec![1.0],
+            pl: smallvec![600, 60, 0],
+            ..SampleGenotypeCall::default()
+        });
+        r1_samples.push_ref(&SampleGenotypeCall {
+            gt: [GenotypeAllele::REF, GenotypeAllele::REF],
+            ft: Some(FilterStatus::Pass),
+            gq: Some(45),
+            dp: Some(25),
+            min_dp: Some(20),
+            pl: smallvec![0, 45, 450],
+            ..SampleGenotypeCall::default()
+        });
+        r1_samples.push_ref(&SampleGenotypeCall {
+            gt: [GenotypeAllele::REF, GenotypeAllele::REF],
+            ft: Some(FilterStatus::Pass),
+            gq: Some(42),
+            dp: Some(24),
+            min_dp: Some(18),
+            pl: smallvec![0, 42, 420],
+            ..SampleGenotypeCall::default()
+        });
+        r1_samples.push_ref(&SampleGenotypeCall {
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
+            ft: Some(FilterStatus::Pass),
+            gq: Some(40),
+            dp: Some(20),
+            ad: smallvec![0, 20],
+            vaf: smallvec![1.0],
+            pl: smallvec![400, 0],
+            ..SampleGenotypeCall::default()
+        });
+        let rec1 = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 100,
+                ref_allele: smallvec![b'A'],
+                alt_alleles: smallvec![smallvec![b'G']],
+                uncalled_alts: smallvec![],
+                qual: 60.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 4,
+            info_an: 7,
+            info_ac: smallvec![3],
+            info_af: smallvec![3.0 / 7.0],
+            info_aq: smallvec![600],
+            info_dp: 99,
+            rich_info: RichInfoFields {
+                flags: ExtraInfoFlags::ALL,
+                maf: Some(3.0 / 7.0),
+                f_missing: Some(0.0),
+                ac_hom: smallvec![2],
+                ac_het: smallvec![0],
+                ac_hemi: smallvec![1],
+                hwe: Some(1e-12),
+                exc_het: Some(1.0),
+                ab: smallvec![None],
+                pass_ac: smallvec![3],
+                hp: Some(0),
+            },
+            samples: r1_samples,
+        };
+
+        // Site 2: Conditional RNC emitted ("..", "DD", "QQ", "Z") on mixed diploid/haploid samples
+        let mut r2_samples = SampleColumns::with_capacity(4, 1);
+        r2_samples.set_rnc_enabled(true);
+        r2_samples.push_ref(&SampleGenotypeCall {
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            ft: Some(FilterStatus::Pass),
+            gq: Some(50),
+            dp: Some(30),
+            ad: smallvec![15, 15],
+            vaf: smallvec![0.5],
+            pl: smallvec![500, 0, 480],
+            rnc: [NoCallReason::None, NoCallReason::None],
+            ..SampleGenotypeCall::default()
+        });
+        r2_samples.push_ref(&SampleGenotypeCall {
+            gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+            ft: Some(FilterStatus::LowQual),
+            gq: Some(10),
+            dp: Some(4),
+            rnc: [NoCallReason::LowDepth, NoCallReason::LowDepth],
+            ..SampleGenotypeCall::default()
+        });
+        r2_samples.push_ref(&SampleGenotypeCall {
+            gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+            ft: Some(FilterStatus::LowQual),
+            gq: Some(15),
+            dp: Some(25),
+            rnc: [NoCallReason::LowGq, NoCallReason::LowGq],
+            ..SampleGenotypeCall::default()
+        });
+        r2_samples.push_ref(&SampleGenotypeCall {
+            gt: [GenotypeAllele::MISSING, GenotypeAllele::NONE],
+            rnc: [NoCallReason::ZeroPloidy, NoCallReason::None],
+            ..SampleGenotypeCall::default()
+        });
+        let rec2 = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 200,
+                ref_allele: smallvec![b'C'],
+                alt_alleles: smallvec![smallvec![b'T']],
+                uncalled_alts: smallvec![],
+                qual: 50.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 1,
+            info_an: 2,
+            info_ac: smallvec![1],
+            info_af: smallvec![0.5],
+            info_aq: smallvec![500],
+            info_dp: 59,
+            rich_info: RichInfoFields {
+                flags: ExtraInfoFlags::ALL,
+                maf: Some(0.5),
+                f_missing: Some(0.75),
+                ac_hom: smallvec![0],
+                ac_het: smallvec![1],
+                ac_hemi: smallvec![0],
+                hwe: Some(1.0),
+                exc_het: Some(0.5),
+                ab: smallvec![Some(0.5)],
+                pass_ac: smallvec![1],
+                hp: Some(2),
+            },
+            samples: r2_samples,
+        };
+
+        let records = vec![rec1, rec2];
+        let dict = BcfStringMap::new(ExtraInfoFlags::ALL, true);
+
+        for (out_path, fmt) in [
+            (&vcf_path, OutputFormat::VcfBgzf),
+            (&bcf_path, OutputFormat::Bcf),
+        ] {
+            let mut writer = CohortVcfWriter::create_with_metadata(
+                out_path,
+                &contigs,
+                &sample_names,
+                OutputIndexFormat::Csi,
+                4,
+                &metadata,
+            )?;
+            let chunk = encode_indexed_window_records_for_format_with_dict(
+                0,
+                "chr1",
+                &records,
+                fmt,
+                4,
+                dict,
+            )?;
+            writer.write_encoded_window("chr1", &chunk)?;
+            writer.finish()?;
+        }
+
+        // Verify VCF text formatting & noodles::vcf roundtrip
+        let vcf_file = File::open(&vcf_path)?;
+        let mut bgzf_reader = bgzf::io::Reader::new(vcf_file);
+        let mut vcf_text = String::new();
+        bgzf_reader.read_to_string(&mut vcf_text)?;
+        let data_lines: Vec<&str> = vcf_text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(data_lines.len(), 2);
+        let cols1: Vec<&str> = data_lines[0].split('\t').collect();
+        assert!(cols1[7].contains("HWE=1e-12"));
+        assert!(cols1[7].contains("AB=."));
+        assert_eq!(cols1[8], "GT:GQ:DP:MIN_DP:AD:VAF:PL:FT"); // no RNC at site 1
+        let cols2: Vec<&str> = data_lines[1].split('\t').collect();
+        assert_eq!(cols2[8], "GT:GQ:DP:MIN_DP:AD:VAF:PL:FT:RNC");
+        assert!(cols2[9].ends_with(":.."));
+        assert!(cols2[10].ends_with(":DD"));
+        assert!(cols2[11].ends_with(":QQ"));
+        assert!(cols2[12].ends_with(":Z"));
+
+        let mut vcf_reader = vcf::io::Reader::new(bgzf::io::Reader::new(File::open(&vcf_path)?));
+        let vcf_header = vcf_reader.read_header()?;
+        let vcf_recs: Vec<RecordBuf> = vcf_reader
+            .record_bufs(&vcf_header)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(vcf_recs.len(), 2);
+
+        // Verify BCF roundtrip via noodles::bcf
+        let mut bcf_reader = bcf::io::Reader::new(File::open(&bcf_path)?);
+        let bcf_header = bcf_reader.read_header()?;
+        assert!(bcf_header.infos().contains_key("MAF"));
+        assert!(bcf_header.infos().contains_key("HWE"));
+        assert!(bcf_header.infos().contains_key("HP"));
+        assert!(bcf_header.formats().contains_key("RNC"));
+
+        let mut bcf_recs = Vec::new();
+        for res in bcf_reader.records() {
+            let r = res?;
+            bcf_recs.push(RecordBuf::try_from_variant_record(&bcf_header, &r)?);
+        }
+        assert_eq!(bcf_recs.len(), 2);
+
+        let bcf_r1_hwe = bcf_recs[0].info().get("HWE");
+        match bcf_r1_hwe {
+            Some(Some(InfoVal::Float(v))) => assert!((*v - 1e-12).abs() < 1e-15),
+            other => panic!("unexpected BCF HWE={other:?}"),
+        }
+        let bcf_r1_ab = bcf_recs[0].info().get("AB");
+        match bcf_r1_ab {
+            Some(None) => {}
+            Some(Some(InfoVal::Array(InfoArr::Float(vals)))) if vals.as_slice() == [None] => {}
+            other => panic!("unexpected BCF AB={other:?}"),
+        }
+
+        // Site 1 has no RNC format value; Site 2 has "..", "DD", "QQ", "Z"
+        for s in bcf_recs[0].samples().iter() {
+            assert!(s.get(&bcf_header, "RNC").is_none());
+        }
+        let r2_rncs: Vec<Option<String>> = bcf_recs[1]
+            .samples()
+            .iter()
+            .map(|s| match s.get(&bcf_header, "RNC").and_then(|r| r.ok()).flatten() {
+                Some(SampleVal::String(st)) => Some(st.into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            r2_rncs,
+            vec![
+                Some("..".to_string()),
+                Some("DD".to_string()),
+                Some("QQ".to_string()),
+                Some("Z".to_string()),
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_format_variant_id_modes_and_roundtrip() -> Result<()> {
+        use noodles::bcf;
+        use noodles::vcf;
+        use noodles::vcf::variant::RecordBuf;
+        use noodles::vcf::variant::record::Ids as _;
+        use smallvec::smallvec;
+
+        let snp = UnifiedSite {
+            pos: 241,
+            ref_allele: smallvec![b'C'],
+            alt_alleles: smallvec![smallvec![b'G']],
+            uncalled_alts: smallvec![],
+            qual: 22.0,
+        };
+        let multi_snp = UnifiedSite {
+            pos: 25_798,
+            ref_allele: smallvec![b'T'],
+            alt_alleles: smallvec![smallvec![b'C'], smallvec![b'A']],
+            uncalled_alts: smallvec![],
+            qual: 27.0,
+        };
+        let multi_indel = UnifiedSite {
+            pos: 41_128,
+            ref_allele: b"CGAGAGA".as_slice().into(),
+            alt_alleles: smallvec![
+                smallvec![b'C'],
+                b"CGAGA".as_slice().into(),
+                b"CGAGAGAGA".as_slice().into(),
+            ],
+            uncalled_alts: smallvec![],
+            qual: 74.0,
+        };
+        let span_del = UnifiedSite {
+            pos: 3002,
+            ref_allele: smallvec![b'C'],
+            alt_alleles: smallvec![smallvec![b'A'], smallvec![b'*']],
+            uncalled_alts: smallvec![],
+            qual: 50.0,
+        };
+        let empty_alt = UnifiedSite {
+            pos: 10,
+            ref_allele: smallvec![b'A'],
+            alt_alleles: smallvec![],
+            uncalled_alts: smallvec![],
+            qual: 0.0,
+        };
+
+        let render = |contig: &str, site: &UnifiedSite, mode: VariantIdMode, seq: u64| {
+            let mut out = Vec::new();
+            format_variant_id(contig, site, mode, seq, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+
+        assert_eq!(render("25", &snp, VariantIdMode::None, 1), ".");
+        assert_eq!(render("25", &snp, VariantIdMode::Allele, 0), "25_241_C_G");
+        assert_eq!(
+            render("25", &multi_snp, VariantIdMode::Allele, 0),
+            "25_25798_T_C;25_25798_T_A"
+        );
+        assert_eq!(
+            render("25", &multi_indel, VariantIdMode::Allele, 0),
+            "25_41128_CGAGAGA_C;25_41128_CGA_C;25_41128_C_CGA"
+        );
+        assert_eq!(
+            render("chr1", &span_del, VariantIdMode::Allele, 0),
+            "chr1_3002_C_A;chr1_3002_C_*"
+        );
+        assert_eq!(render("25", &empty_alt, VariantIdMode::Allele, 0), ".");
+        assert_eq!(render("25", &snp, VariantIdMode::Sequential, 42), "42");
+        assert_eq!(render("25", &snp, VariantIdMode::Sequential, 0), ".");
+
+        let h_snp = render("25", &snp, VariantIdMode::Hash, 0);
+        let h_snp_2 = render("25", &snp, VariantIdMode::Hash, 99);
+        let h_multi = render("25", &multi_snp, VariantIdMode::Hash, 0);
+        assert_eq!(h_snp, h_snp_2);
+        assert_eq!(h_snp.len(), 22);
+        assert!(h_snp.starts_with("v_"));
+        assert!(h_snp[2..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+        assert_ne!(h_snp, h_multi);
+
+        // Roundtrip Allele, Hash, Sequential, and None through both VCF.gz and BCF
+        let dir = tempdir()?;
+        let contigs = vec![ContigInfo {
+            id: 0,
+            name: "25".to_string(),
+            length: Some(100_000),
+        }];
+        let samples = vec!["S1".to_string()];
+        let dict = BcfStringMap::default();
+        let make_rec = |site: UnifiedSite| MergedSiteRecord {
+            site,
+            filter: SiteFilter::PASS,
+            info_ns: 1,
+            info_an: 2,
+            info_ac: smallvec![1],
+            info_af: smallvec![0.5],
+            info_aq: smallvec![30],
+            info_dp: 20,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls(
+                1,
+                vec![SampleGenotypeCall {
+                    gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+                    phased: false,
+                    ft: Some(FilterStatus::Pass),
+                    gq: Some(30),
+                    dp: Some(20),
+                    min_dp: None,
+                    ad: smallvec![10, 10],
+                    vaf: smallvec![0.5],
+                    pl: smallvec![30, 0, 300],
+                    ps: None,
+                    rnc: [NoCallReason::None; 2],
+                }],
+            ),
+        };
+        let recs = vec![make_rec(snp), make_rec(multi_indel)];
+
+        for (mode, expected_ids) in [
+            (VariantIdMode::None, vec![Vec::<String>::new(), Vec::<String>::new()]),
+            (
+                VariantIdMode::Allele,
+                vec![
+                    vec!["25_241_C_G".to_string()],
+                    vec![
+                        "25_41128_CGAGAGA_C".to_string(),
+                        "25_41128_CGA_C".to_string(),
+                        "25_41128_C_CGA".to_string(),
+                    ],
+                ],
+            ),
+            (
+                VariantIdMode::Sequential,
+                vec![vec!["10".to_string()], vec!["11".to_string()]],
+            ),
+            (VariantIdMode::Hash, vec![vec![h_snp.clone()], vec![render(
+                "25",
+                &recs[1].site,
+                VariantIdMode::Hash,
+                0,
+            )]]),
+        ] {
+            let vcf_path = dir.path().join(format!("{}.vcf.gz", mode.as_cli_str()));
+            let bcf_path = dir.path().join(format!("{}.bcf", mode.as_cli_str()));
+            for (path, fmt) in [(&vcf_path, OutputFormat::VcfBgzf), (&bcf_path, OutputFormat::Bcf)] {
+                let mut writer = CohortVcfWriter::create_with_options(
+                    path,
+                    &contigs,
+                    &samples,
+                    OutputIndexFormat::None,
+                    4,
+                )?;
+                let chunk = encode_indexed_window_records_for_format_with_options(
+                    0,
+                    "25",
+                    &recs,
+                    fmt,
+                    4,
+                    dict,
+                    mode,
+                    10,
+                )?;
+                writer.write_encoded_window("25", &chunk)?;
+                writer.finish()?;
+            }
+
+            let mut v_reader = vcf::io::Reader::new(bgzf::io::Reader::new(File::open(&vcf_path)?));
+            let v_hdr = v_reader.read_header()?;
+            let v_ids: Vec<Vec<String>> = v_reader
+                .record_bufs(&v_hdr)
+                .map(|r| r.unwrap().ids().iter().map(str::to_string).collect())
+                .collect();
+            assert_eq!(v_ids, expected_ids);
+
+            let mut b_reader = bcf::io::Reader::new(File::open(&bcf_path)?);
+            let b_hdr = b_reader.read_header()?;
+            let b_ids: Vec<Vec<String>> = b_reader
+                .records()
+                .map(|r| {
+                    let rb = RecordBuf::try_from_variant_record(&b_hdr, &r.unwrap()).unwrap();
+                    rb.ids().iter().map(str::to_string).collect()
+                })
+                .collect();
+            assert_eq!(b_ids, expected_ids);
         }
 
         Ok(())

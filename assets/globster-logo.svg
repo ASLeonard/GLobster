@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 274" width="240" height="274" role="img" aria-label="GLobster">
+  <!-- Clean Swiss Light Card -->
+  <rect x="5" y="5" width="230" height="264" rx="32" fill="#FAFBFD" stroke="#D4DAE2" stroke-width="1.5"/>
+
+  <!-- Lobster Icon Emblem (exact match, centered horizontally with +10 X offset) -->
+  <g transform="translate(10, 2)">
+    <!-- Delicate Curved Antennae (ETH Red, behind arms & claws) -->
+    <g fill="none" stroke="#B7352D" stroke-width="1.7" stroke-linecap="round" stroke-opacity="0.72">
+      <path d="M 102 72 C 86 65, 52 66, 19 57"/>
+      <path d="M 118 72 C 134 65, 168 66, 201 57"/>
+    </g>
+
+    <!-- Walking Legs (4 pairs, behind carapace) -->
+    <g fill="none" stroke="#B7352D" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 88 102 L 64 95 L 49 85"/>
+      <path d="M 87 111 L 61 111 L 45 103"/>
+      <path d="M 88 120 L 63 126 L 49 137"/>
+      <path d="M 92 128 L 71 140 L 60 152"/>
+      <path d="M 132 102 L 156 95 L 171 85"/>
+      <path d="M 133 111 L 159 111 L 175 103"/>
+      <path d="M 132 120 L 157 126 L 171 137"/>
+      <path d="M 128 128 L 149 140 L 160 152"/>
+    </g>
+
+    <!-- Wide-Set Symmetrical Outline Claws Both Biting <*> -->
+    <g fill="#FAFBFD" stroke="#B7352D" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 88 96 C 72 93, 56 86, 50 77 C 48 72, 52 67, 58 70 C 66 74, 77 82, 88 89 Z"/>
+      <path d="M 47 75 C 40 68, 42 60, 49 58 C 55 57, 58 62, 55 68 Z"/>
+      <path d="M 44 62 C 20 53, 21 25, 45 20 C 55 18, 62 21, 65 26 C 56 26, 48 29, 44 37 C 43 40, 44 43, 47 44 C 53 43, 62 43, 68 45 C 66 53, 59 61, 49 62 C 47 62, 45 62, 44 62 Z"/>
+
+      <path d="M 132 96 C 148 93, 164 86, 170 77 C 172 72, 168 67, 162 70 C 154 74, 143 82, 132 89 Z"/>
+      <path d="M 173 75 C 180 68, 178 60, 171 58 C 165 57, 162 62, 165 68 Z"/>
+      <path d="M 176 62 C 200 53, 199 25, 175 20 C 165 18, 158 21, 155 26 C 164 26, 172 29, 176 37 C 177 40, 176 43, 173 44 C 167 43, 158 43, 152 45 C 154 53, 161 61, 171 62 C 173 62, 175 62, 176 62 Z"/>
+    </g>
+
+    <!-- Minimalist 5-Blade Tail Fan -->
+    <g fill="#FAFBFD" stroke="#B7352D" stroke-width="2.2" stroke-linejoin="round">
+      <ellipse cx="89" cy="182" rx="7.2" ry="14" transform="rotate(36 89 182)"/>
+      <ellipse cx="131" cy="182" rx="7.2" ry="14" transform="rotate(-36 131 182)"/>
+      <ellipse cx="99.5" cy="187" rx="6.8" ry="15" transform="rotate(16 99.5 187)"/>
+      <ellipse cx="120.5" cy="187" rx="6.8" ry="15" transform="rotate(-16 120.5 187)"/>
+      <path d="M 103 171 L 117 171 L 115 194 Q 110 202 105 194 Z"/>
+    </g>
+
+    <!-- Minimalist Segmented Abdomen Plates -->
+    <g fill="#FAFBFD" stroke="#B7352D" stroke-width="2.3" stroke-linejoin="round">
+      <path d="M 91 131 Q 110 136 129 131 L 132 140 Q 110 144 88 140 Z"/>
+      <path d="M 92 140 Q 110 145 128 140 L 130 149 Q 110 153 90 149 Z"/>
+      <path d="M 93 149 Q 110 154 127 149 L 128 158 Q 110 162 92 158 Z"/>
+      <path d="M 95 158 Q 110 163 125 158 L 125 167 Q 110 170 95 167 Z"/>
+      <path d="M 98 167 Q 110 171 122 167 L 120 174 Q 110 176 100 174 Z"/>
+    </g>
+
+    <!-- Clean Minimalist Carapace -->
+    <path d="M 110 65 L 118 74 C 130 80, 134 94, 133 112 C 132 122, 129 129, 126 132 Q 110 136 94 132 C 91 129, 88 122, 87 112 C 86 94, 90 80, 102 74 Z" fill="#FAFBFD" stroke="#B7352D" stroke-width="2.5" stroke-linejoin="round"/>
+    <path d="M 95 98 Q 110 105 125 98" fill="none" stroke="#B7352D" stroke-opacity="0.34" stroke-width="1.5" stroke-linecap="round"/>
+    <line x1="110" y1="103" x2="110" y2="128" stroke="#B7352D" stroke-opacity="0.22" stroke-width="1.4" stroke-linecap="round"/>
+
+    <!-- Subtle Dot Eyes -->
+    <circle cx="99" cy="77" r="2.1" fill="#1B2432"/>
+    <circle cx="121" cy="77" r="2.1" fill="#1B2432"/>
+
+    <!-- Left Claw Crunched <*> -->
+    <g transform="translate(58.5, 35.5) rotate(-10) scale(0.84)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M -6.5 -4.2 L -10.5 0 L -6.5 4.2" stroke="#6F6F6F" stroke-width="2.1"/>
+      <path d="M 6.5 -4.2 L 10.5 0 L 6.5 4.2" stroke="#6F6F6F" stroke-width="2.1"/>
+      <line x1="0" y1="-4.6" x2="0" y2="4.6" stroke="#215CAF" stroke-width="2.1"/>
+      <line x1="-4.0" y1="-2.3" x2="4.0" y2="2.3" stroke="#215CAF" stroke-width="2.1"/>
+      <line x1="-4.0" y1="2.3" x2="4.0" y2="-2.3" stroke="#215CAF" stroke-width="2.1"/>
+    </g>
+
+    <!-- Right Claw Crunched <*> -->
+    <g transform="translate(161.5, 35.5) rotate(10) scale(0.84)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M -6.5 -4.2 L -10.5 0 L -6.5 4.2" stroke="#6F6F6F" stroke-width="2.1"/>
+      <path d="M 6.5 -4.2 L 10.5 0 L 6.5 4.2" stroke="#6F6F6F" stroke-width="2.1"/>
+      <line x1="0" y1="-4.6" x2="0" y2="4.6" stroke="#007894" stroke-width="2.1"/>
+      <line x1="-4.0" y1="-2.3" x2="4.0" y2="2.3" stroke="#007894" stroke-width="2.1"/>
+      <line x1="-4.0" y1="2.3" x2="4.0" y2="-2.3" stroke="#007894" stroke-width="2.1"/>
+    </g>
+
+    <!-- Symmetric Radial Crunch Impact Sparks -->
+    <g fill="none" stroke-linecap="round" stroke-width="1.5">
+      <line x1="68" y1="23.5" x2="71.5" y2="19.5" stroke="#B7352D"/>
+      <line x1="70.5" y1="33" x2="74.5" y2="32" stroke="#215CAF"/>
+      <line x1="70.5" y1="43" x2="74" y2="45.5" stroke="#8E6713"/>
+      <line x1="152" y1="23.5" x2="148.5" y2="19.5" stroke="#B7352D"/>
+      <line x1="149.5" y1="33" x2="145.5" y2="32" stroke="#007894"/>
+      <line x1="149.5" y1="43" x2="146" y2="45.5" stroke="#A7117A"/>
+    </g>
+
+    <!-- Wide Central Scatter of ETH-Colored Genotypes & REF>ALT Calls -->
+    <g font-family="'SF Mono', 'DejaVu Sans Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-weight="700" font-size="8.2" text-anchor="middle">
+      <text x="88" y="21" transform="rotate(-12 88 18)" fill="#8E6713">T&gt;C</text>
+      <text x="110" y="18" transform="rotate(-2 110 15)" fill="#007894">A&gt;G</text>
+      <text x="132" y="21" transform="rotate(12 132 18)" fill="#215CAF">0|1</text>
+      <text x="94" y="34" transform="rotate(-7 94 31)" fill="#215CAF">0/1</text>
+      <text x="125" y="34" transform="rotate(7 125 31)" fill="#627313">CT&gt;C</text>
+      <text x="110" y="45" transform="rotate(3 110 42)" fill="#A7117A">1/2</text>
+      <text x="93" y="56" transform="rotate(-8 93 53)" fill="#B7352D">1/1</text>
+      <text x="127" y="56" transform="rotate(8 127 53)" fill="#6F6F6F">0/0</text>
+    </g>
+  </g>
+
+  <!-- Centered Wordmark Directly Below Icon -->
+  <text x="120" y="248" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="42" font-weight="800" letter-spacing="-1">
+    <tspan fill="#B7352D">GL</tspan><tspan fill="#1B2432">obster</tspan>
+  </text>
+</svg>
