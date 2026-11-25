@@ -20,10 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Incremental `N+M` Cohort Updates (`--pVCF` / `--pvcf`)**:
   - Added `--pVCF` support for exact sparse updates (querying existing sample gVCFs only at novel sites/alleles) and fast pVCF-only updates for rapid cohort expansion.
-- **High-Throughput Streaming I/O, BGZF Acceleration & Adaptive Concurrency**:
-  - Added streaming macro-region ingestion with runway/urgency-scheduled async `RingPrefetcher`, non-starving wave dispatch, and hysteretic `AdaptiveIoController` concurrency scaling (`--io-concurrency`, `--read-buffer-kb`, `--read-ahead-blocks`, `--prefetch-batches`, `--io-threads`, `--compute-threads`).
-  - Added `sirocco` BGZF decompression backend as default (`--bgzf-decoder`), decoupled async writer with direct `libdeflater` BGZF compression (`--compression-level`), Linux trailing `posix_fadvise(DONTNEED)` cache eviction, and Linux `memfd` auto-reexec on parallel/network filesystems.
+- **High-Throughput Streaming I/O, BGZF Acceleration & Opt-In Adaptive Concurrency**:
+  - Added streaming macro-region ingestion with runway/urgency-scheduled async `RingPrefetcher`, non-starving wave dispatch, shared `-t` Rayon execution pool, and opt-in hysteretic `AdaptiveIoController` concurrency scaling (`--adaptive-io` with lazy reader thread spawning, alongside `--read-buffer-kb` and `--read-ahead-blocks`).
+  - Added `sirocco` BGZF input decompression by default, decoupled async writer with direct `libdeflater` BGZF compression (`--compression-level`), Linux trailing `posix_fadvise(DONTNEED)` cache eviction, and Linux `memfd` auto-reexec on parallel/network filesystems.
   - Added throughput-first default sizing paired with opt-in `--memory-budget <SIZE|auto>`.
+- **Per-Sample Masking, `FORMAT/RNC`, Rich `INFO`, Variant `ID` Modes & Caller Provenance**:
+  - Added `--min-sample-dp` / `--min-sample-gq` genotype masking, conditional `FORMAT/RNC` no-call reason codes (`--rnc`), opt-in population `INFO` annotations (`--info`: `MAF`, `F_MISSING`, `AC_Hom`, `AC_Het`, `AC_Hemi`, `HWE`, `ExcHet`, `AB`, `PASS_AC`, `HP`), configurable `--id-mode` (`allele`, `none`, `hash`, `sequential`), and `##GLobster_*` / deduplicated `##DeepVariant_*` provenance headers (preserved across `--pVCF`).
+- **Documentation & CI**:
+  - Added modular guides under `docs/` (`installation.md`, `usage.md`, `cli-reference.md`, `memory-and-io.md`), a streamlined CLI surface, and GitHub Actions CI with synthetic CLI smoke/integration tests (`tests/cli_synthetic.rs`).
 - **Branding**:
   - Added vector project logo and icon (`assets/globster-logo.svg`, `assets/globster-icon.svg`).
 

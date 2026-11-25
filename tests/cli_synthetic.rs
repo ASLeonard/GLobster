@@ -11,6 +11,7 @@ use noodles::tabix;
 use noodles::vcf;
 use noodles::vcf::variant::RecordBuf;
 use noodles::vcf::variant::record::Filters as _;
+use noodles::vcf::variant::record::Ids as _;
 use noodles::vcf::variant::record::Samples as _;
 use tempfile::tempdir;
 
@@ -334,6 +335,285 @@ fn test_cli_synthetic_end_to_end_smoke() -> Result<()> {
         .map(|r| record_signature(&updated_header, r))
         .collect();
     assert_eq!(updated_sigs, vcf_sigs);
+
+    Ok(())
+}
+
+#[test]
+fn test_cli_rnc_masking_rich_info_and_provenance() -> Result<()> {
+    use noodles::vcf::variant::record::samples::series::Value as SampleVal;
+    use noodles::vcf::variant::record_buf::info::field::Value as InfoVal;
+    use std::io::Read;
+
+    let dir = tempdir()?;
+    let s1_path = dir.path().join("SYNTH_1.g.vcf.gz");
+    let s2_path = dir.path().join("SYNTH_2.g.vcf.gz");
+
+    let s1_with_dv = SYNTH_1_GVCF.replace(
+        "##fileformat=VCFv4.2\n",
+        "##fileformat=VCFv4.2\n##DeepVariant_version=1.9.0\n",
+    );
+    let s2_with_dv = SYNTH_2_GVCF.replace(
+        "##fileformat=VCFv4.2\n",
+        "##fileformat=VCFv4.2\n##DeepVariant_version=1.10.0\n",
+    );
+    write_indexed_gvcf_from_str(&s1_path, &s1_with_dv)?;
+    write_indexed_gvcf_from_str(&s2_path, &s2_with_dv)?;
+
+    let out_vcf = dir.path().join("rich.vcf.gz");
+    let out_bcf = dir.path().join("rich.bcf");
+    for out_path in [&out_vcf, &out_bcf] {
+        run_globster(&[
+            s1_path.to_str().unwrap(),
+            s2_path.to_str().unwrap(),
+            "--rnc",
+            "--min-sample-dp",
+            "30",
+            "--info",
+            "ALL",
+            "-t",
+            "2",
+            "-o",
+            out_path.to_str().unwrap(),
+        ]);
+    }
+
+    // Check raw VCF header provenance & conditional RNC / masked GT at chr1:2000 (SYNTH_1 DP=32, SYNTH_2 DP=29 < 30)
+    let mut vcf_raw = String::new();
+    bgzf::io::Reader::new(File::open(&out_vcf)?).read_to_string(&mut vcf_raw)?;
+    assert!(vcf_raw.contains("##GLobster_version="));
+    assert!(vcf_raw.contains("rnc=true;info=ALL"));
+    assert!(vcf_raw.contains("##GLobster_input_profile=<ID=P1,Count=1,DeepVariant_version=\"1.9.0\">"));
+    assert!(vcf_raw.contains("##GLobster_input_profile=<ID=P2,Count=1,DeepVariant_version=\"1.10.0\">"));
+    assert!(vcf_raw.contains("##META=<ID=InputProfile,Type=String,Number=1,Values=[P1, P2]>"));
+    assert!(vcf_raw.contains("##SAMPLE=<ID=SYNTH_1,InputProfile=P1>"));
+    assert!(vcf_raw.contains("##SAMPLE=<ID=SYNTH_2,InputProfile=P2>"));
+
+    let (vcf_header, vcf_records) = read_vcf_gz_records(&out_vcf)?;
+    let (bcf_header, bcf_records) = read_bcf_records(&out_bcf)?;
+    assert_eq!(vcf_records.len(), bcf_records.len());
+
+    // Find chr1:2000 (SYNTH_1 Variant DP=32 -> 0/1, SYNTH_2 RefBlock DP=29 < 30 -> masked ./. with RNC="DD")
+    let v_2000 = vcf_records
+        .iter()
+        .find(|r| usize::from(r.variant_start().unwrap()) == 2000)
+        .expect("missing chr1:2000 in VCF");
+    let b_2000 = bcf_records
+        .iter()
+        .find(|r| usize::from(r.variant_start().unwrap()) == 2000)
+        .expect("missing chr1:2000 in BCF");
+
+    assert_eq!(
+        record_gts(&vcf_header, v_2000),
+        vec![Some("0/1".to_string()), Some("./.".to_string())]
+    );
+    assert_eq!(
+        record_gts(&bcf_header, b_2000),
+        vec![Some("0/1".to_string()), Some("./.".to_string())]
+    );
+
+    for (hdr, rec) in [(&vcf_header, v_2000), (&bcf_header, b_2000)] {
+        let s2 = rec.samples().iter().nth(1).unwrap();
+        let rnc_s2 = s2.get(hdr, "RNC").and_then(|r| r.ok()).flatten();
+        assert!(matches!(rnc_s2, Some(SampleVal::String(ref st)) if st == "DD"));
+        assert!(matches!(
+            rec.info().get("F_MISSING"),
+            Some(Some(InfoVal::Float(f))) if (*f - 0.5).abs() < 1e-6
+        ));
+        assert!(rec.info().get("HP").is_some());
+    }
+
+    // chr1:1000 has SYNTH_1 DP=30, SYNTH_2 DP=35 (both pass -> RNC omitted from FORMAT!)
+    let b_1000 = bcf_records
+        .iter()
+        .find(|r| usize::from(r.variant_start().unwrap()) == 1000)
+        .expect("missing chr1:1000 in BCF");
+    for s in b_1000.samples().iter() {
+        assert!(s.get(&bcf_header, "RNC").is_none());
+    }
+    assert!(matches!(
+        b_1000.info().get("MAF"),
+        Some(Some(InfoVal::Float(m))) if (*m - 0.25).abs() < 1e-6
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn test_cli_variant_id_modes() -> Result<()> {
+    let dir = tempdir()?;
+    let s1_path = dir.path().join("SYNTH_1.g.vcf.gz");
+    let s2_path = dir.path().join("SYNTH_2.g.vcf.gz");
+    let s3_path = dir.path().join("SYNTH_3.g.vcf.gz");
+
+    write_indexed_gvcf_from_str(&s1_path, SYNTH_1_GVCF)?;
+    write_indexed_gvcf_from_str(&s2_path, SYNTH_2_GVCF)?;
+    write_indexed_gvcf_from_str(&s3_path, SYNTH_3_GVCF)?;
+
+    let list_path = dir.path().join("gvcfs.txt");
+    fs::write(
+        &list_path,
+        format!(
+            "{}\n{}\n{}\n",
+            s1_path.display(),
+            s2_path.display(),
+            s3_path.display()
+        ),
+    )?;
+
+    let collect_vcf_ids = |p: &Path| -> Result<Vec<Vec<String>>> {
+        let (_, recs) = read_vcf_gz_records(p)?;
+        Ok(recs
+            .iter()
+            .map(|r| r.ids().iter().map(str::to_string).collect())
+            .collect())
+    };
+    let collect_bcf_ids = |p: &Path| -> Result<Vec<Vec<String>>> {
+        let (_, recs) = read_bcf_records(p)?;
+        Ok(recs
+            .iter()
+            .map(|r| r.ids().iter().map(str::to_string).collect())
+            .collect())
+    };
+
+    // 1. Default (`allele`) in VCF.gz and BCF
+    let allele_vcf = dir.path().join("allele.vcf.gz");
+    let allele_bcf = dir.path().join("allele.bcf");
+    for out in [&allele_vcf, &allele_bcf] {
+        run_globster(&["-L", list_path.to_str().unwrap(), "-t", "2", "-o", out.to_str().unwrap()]);
+    }
+    let expected_allele = vec![
+        vec!["chr1_1000_A_G".to_string()],
+        vec!["chr1_2000_C_T".to_string()],
+        vec!["chr1_3000_GTC_G".to_string()],
+        vec!["chr1_3002_C_A".to_string(), "chr1_3002_C_*".to_string()],
+        vec!["chr2_500_T_C".to_string()],
+    ];
+    assert_eq!(collect_vcf_ids(&allele_vcf)?, expected_allele);
+    assert_eq!(collect_bcf_ids(&allele_bcf)?, expected_allele);
+
+    // 2. `--id-mode none`
+    let none_vcf = dir.path().join("none.vcf.gz");
+    let none_bcf = dir.path().join("none.bcf");
+    for out in [&none_vcf, &none_bcf] {
+        run_globster(&[
+            "-L",
+            list_path.to_str().unwrap(),
+            "--id-mode",
+            "none",
+            "-t",
+            "2",
+            "-o",
+            out.to_str().unwrap(),
+        ]);
+    }
+    let expected_none = vec![Vec::<String>::new(); 5];
+    assert_eq!(collect_vcf_ids(&none_vcf)?, expected_none);
+    assert_eq!(collect_bcf_ids(&none_bcf)?, expected_none);
+
+    // 3. `--id-mode hash` (identical across VCF, BCF, and incremental --pVCF)
+    let hash_vcf = dir.path().join("hash.vcf.gz");
+    let hash_bcf = dir.path().join("hash.bcf");
+    for out in [&hash_vcf, &hash_bcf] {
+        run_globster(&[
+            "-L",
+            list_path.to_str().unwrap(),
+            "--id-mode",
+            "hash",
+            "-t",
+            "2",
+            "-o",
+            out.to_str().unwrap(),
+        ]);
+    }
+    let hash_ids = collect_vcf_ids(&hash_vcf)?;
+    assert_eq!(hash_ids.len(), 5);
+    assert_eq!(collect_bcf_ids(&hash_bcf)?, hash_ids);
+    for id_list in &hash_ids {
+        assert_eq!(id_list.len(), 1);
+        assert_eq!(id_list[0].len(), 22);
+        assert!(id_list[0].starts_with("v_"));
+    }
+    let unique_hashes: std::collections::HashSet<&str> =
+        hash_ids.iter().map(|v| v[0].as_str()).collect();
+    assert_eq!(unique_hashes.len(), 5);
+
+    let base_bcf = dir.path().join("base.bcf");
+    run_globster(&[
+        s1_path.to_str().unwrap(),
+        s2_path.to_str().unwrap(),
+        "--id-mode",
+        "hash",
+        "-t",
+        "2",
+        "-o",
+        base_bcf.to_str().unwrap(),
+    ]);
+    let pvcf_hash_vcf = dir.path().join("pvcf_hash.vcf.gz");
+    run_globster(&[
+        "--pVCF",
+        base_bcf.to_str().unwrap(),
+        "-L",
+        list_path.to_str().unwrap(),
+        "--id-mode",
+        "hash",
+        "-t",
+        "2",
+        "-o",
+        pvcf_hash_vcf.to_str().unwrap(),
+    ]);
+    assert_eq!(collect_vcf_ids(&pvcf_hash_vcf)?, hash_ids);
+
+    // 4. `--id-mode sequential` across in-memory, SurrealKV (`--memtable-mb 0`), and `--pVCF`
+    let seq_vcf = dir.path().join("seq.vcf.gz");
+    let seq_bcf_spill = dir.path().join("seq_spill.bcf");
+    let seq_pvcf = dir.path().join("seq_pvcf.vcf.gz");
+    run_globster(&[
+        "-L",
+        list_path.to_str().unwrap(),
+        "--id-mode",
+        "sequential",
+        "-t",
+        "2",
+        "-o",
+        seq_vcf.to_str().unwrap(),
+    ]);
+    run_globster(&[
+        "-L",
+        list_path.to_str().unwrap(),
+        "--id-mode",
+        "sequential",
+        "--memtable-mb",
+        "0",
+        "--window-size",
+        "1000",
+        "-t",
+        "2",
+        "-o",
+        seq_bcf_spill.to_str().unwrap(),
+    ]);
+    run_globster(&[
+        "--pVCF",
+        base_bcf.to_str().unwrap(),
+        "-L",
+        list_path.to_str().unwrap(),
+        "--id-mode",
+        "sequential",
+        "-t",
+        "2",
+        "-o",
+        seq_pvcf.to_str().unwrap(),
+    ]);
+    let expected_seq = vec![
+        vec!["1".to_string()],
+        vec!["2".to_string()],
+        vec!["3".to_string()],
+        vec!["4".to_string()],
+        vec!["5".to_string()],
+    ];
+    assert_eq!(collect_vcf_ids(&seq_vcf)?, expected_seq);
+    assert_eq!(collect_bcf_ids(&seq_bcf_spill)?, expected_seq);
+    assert_eq!(collect_vcf_ids(&seq_pvcf)?, expected_seq);
 
     Ok(())
 }

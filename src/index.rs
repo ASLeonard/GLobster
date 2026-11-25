@@ -380,6 +380,37 @@ fn max_cached_sample_fds(needed_samples: usize) -> usize {
     DEFAULT_MAX_CACHED_SAMPLE_FDS
 }
 
+/// Caller provenance metadata extracted from a sample's input gVCF header
+/// (e.g., `##DeepVariant_version=...`, `##DeepVariant_*`, `##reference=...`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SampleCallerProvenance {
+    pub entries: Vec<(String, String)>,
+}
+
+impl SampleCallerProvenance {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn insert(&mut self, key: String, val: String) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            *existing = val;
+        } else {
+            self.entries.push((key, val));
+            self.entries.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 /// Metadata and in-memory index for a single input sample gVCF.
 #[derive(Debug, Clone)]
 pub struct SampleDataset {
@@ -389,6 +420,8 @@ pub struct SampleDataset {
     pub index: LoadedIndex,
     /// Cached open file handle for stateless concurrent `pread` (`read_at`) across worker threads.
     pub file: Option<Arc<File>>,
+    /// Caller provenance key-value pairs extracted from the sample's input gVCF header.
+    pub provenance: SampleCallerProvenance,
 }
 
 /// Unified metadata across the entire cohort of input gVCFs.
@@ -748,16 +781,35 @@ pub(crate) fn parse_contig_header_line(line: &str) -> Option<(String, Option<u32
     id.map(|name| (name, length))
 }
 
-/// Reads the header of an open BGZF-compressed `.g.vcf.gz` file to extract its sample name
-/// and `##contig` lines.
+/// Parses a caller-provenance `##key=value` VCF header line (`DeepVariant*` or `reference`).
+#[inline]
+pub(crate) fn parse_caller_provenance_line(line: &str) -> Option<(&str, &str)> {
+    let body = line.strip_prefix("##")?;
+    let (key, val) = body.split_once('=')?;
+    if key.is_empty() {
+        return None;
+    }
+    let is_dv = key.len() >= 11 && key[..11].eq_ignore_ascii_case("DeepVariant");
+    let is_ref = key.eq_ignore_ascii_case("reference");
+    if is_dv || is_ref {
+        Some((key, val))
+    } else {
+        None
+    }
+}
+
+/// Reads the header of an open BGZF-compressed `.g.vcf.gz` file to extract its sample name,
+/// `##contig` lines, and caller provenance metadata.
+#[allow(clippy::type_complexity)]
 fn inspect_gvcf_header_from_file(
     file: &File,
     vcf_path: &Path,
-) -> Result<(String, Vec<(String, Option<u32>)>)> {
+) -> Result<(String, Vec<(String, Option<u32>)>, SampleCallerProvenance)> {
     let mut reader = bgzf::io::Reader::new(BufReader::new(file));
     let mut line_buf = String::new();
     let mut contigs = Vec::new();
     let mut sample_name = None;
+    let mut provenance = SampleCallerProvenance::default();
 
     loop {
         line_buf.clear();
@@ -772,6 +824,8 @@ fn inspect_gvcf_header_from_file(
             if let Some(c) = parse_contig_header_line(line) {
                 contigs.push(c);
             }
+        } else if let Some((key, val)) = parse_caller_provenance_line(line) {
+            provenance.insert(key.to_string(), val.to_string());
         } else if line.starts_with("#CHROM\t") {
             let fields: Vec<&str> = line.split('\t').collect();
             if fields.len() < 10 {
@@ -800,7 +854,7 @@ fn inspect_gvcf_header_from_file(
             vcf_path.display()
         )
     })?;
-    Ok((sample_name, contigs))
+    Ok((sample_name, contigs, provenance))
 }
 
 /// Loads all sample `.tbi`/`.csi` indexes into memory and extracts sample names and contigs
@@ -830,22 +884,25 @@ pub fn load_cohort_metadata_with_options(
             };
             let file = File::open(path)
                 .with_context(|| format!("failed to open gVCF {}", path.display()))?;
-            let (sample_name, header_contigs) = inspect_gvcf_header_from_file(&file, path)?;
+            let (sample_name, header_contigs, provenance) =
+                inspect_gvcf_header_from_file(&file, path)?;
             let cached_file = if cache_fds {
                 Some(Arc::new(file))
             } else {
                 None
             };
-            Ok((sample_name, header_contigs, index, cached_file))
+            Ok((sample_name, header_contigs, provenance, index, cached_file))
         })
         .collect::<Result<Vec<_>>>()?;
 
     let mut samples = Vec::with_capacity(vcf_paths.len());
     let mut contig_order: Vec<String> = Vec::new();
     let mut contig_lengths: HashMap<String, Option<u32>> = HashMap::new();
+    let mut warned_contig_lens: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut seen_samples: HashMap<String, PathBuf> = HashMap::new();
 
-    for (idx, (path, (sample_name, header_contigs, index, cached_file))) in
+    for (idx, (path, (sample_name, header_contigs, provenance, index, cached_file))) in
         vcf_paths.iter().zip(loaded_per_sample).enumerate()
     {
         if let Some(prev_path) = seen_samples.insert(sample_name.clone(), path.clone()) {
@@ -863,6 +920,15 @@ pub fn load_cohort_metadata_with_options(
                 contig_lengths.insert(c_name, c_len);
             } else if let Some(len) = c_len {
                 let entry = contig_lengths.get_mut(&c_name).unwrap();
+                if let Some(prev) = *entry
+                    && prev != len
+                    && warned_contig_lens.insert(c_name.clone())
+                {
+                    eprintln!(
+                        "[globster] Warning: conflicting header lengths for contig '{}' ({} vs {}; using max)",
+                        c_name, prev, len
+                    );
+                }
                 *entry = Some(entry.map_or(len, |prev| prev.max(len)));
             }
         }
@@ -880,6 +946,7 @@ pub fn load_cohort_metadata_with_options(
             vcf_path: path.clone(),
             index,
             file: cached_file,
+            provenance,
         });
     }
 
@@ -1798,7 +1865,8 @@ struct RingPrefetcherShared {
 /// sequential OS reads in flight ahead of BGZF decompression so workers rarely stall on Lustre.
 pub struct RingPrefetcher {
     shared: Arc<RingPrefetcherShared>,
-    handles: Vec<JoinHandle<()>>,
+    max_limit: usize,
+    handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl RingPrefetcher {
@@ -1866,7 +1934,7 @@ impl RingPrefetcher {
             .collect();
         let max_ring_blocks = active_files.saturating_mul(max_blocks_per_slot).max(16);
         let byte_budget_bufs = (256 * 1024 * 1024 / block_size).clamp(16, 256);
-        let max_free_bufs = max_readers
+        let max_free_bufs = active_limit
             .saturating_mul(4)
             .max(active_files / 2)
             .min(byte_budget_bufs)
@@ -1905,8 +1973,8 @@ impl RingPrefetcher {
             batch_wait_cv: Condvar::new(),
         });
 
-        let mut handles = Vec::with_capacity(max_readers);
-        for i in 0..max_readers {
+        let mut handles = Vec::with_capacity(active_limit);
+        for i in 0..active_limit {
             let shared_ref = Arc::clone(&shared);
             let handle = std::thread::Builder::new()
                 .name(format!("globster-rd-{i}"))
@@ -1915,23 +1983,53 @@ impl RingPrefetcher {
             handles.push(handle);
         }
 
-        Ok(Self { shared, handles })
+        Ok(Self {
+            shared,
+            max_limit: max_readers,
+            handles: Mutex::new(handles),
+        })
     }
 
     pub fn active_reader_limit(&self) -> usize {
         self.shared.state.lock().unwrap().active_limit
     }
 
+    pub fn spawned_reader_threads(&self) -> usize {
+        self.handles.lock().unwrap().len()
+    }
+
     pub fn set_active_reader_limit(&self, new_limit: usize) -> usize {
-        let mut sched = self.shared.state.lock().unwrap();
-        let target = if sched.max_limit == 0 {
+        let mut target = if self.max_limit == 0 {
             0
         } else {
-            new_limit.clamp(1, sched.max_limit)
+            new_limit.clamp(1, self.max_limit)
         };
-        let changed = target != sched.active_limit;
-        let increased = target > sched.active_limit;
-        sched.active_limit = target;
+        if target > 0 {
+            let mut handles = self.handles.lock().unwrap();
+            while handles.len() < target {
+                let idx = handles.len();
+                let shared_ref = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name(format!("globster-rd-{idx}"))
+                    .spawn(move || Self::reader_loop(shared_ref))
+                {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => {
+                        target = handles.len();
+                        break;
+                    }
+                }
+            }
+        }
+        let mut sched = self.shared.state.lock().unwrap();
+        let final_target = if sched.max_limit == 0 {
+            0
+        } else {
+            target.clamp(1, sched.max_limit)
+        };
+        let changed = final_target != sched.active_limit;
+        let increased = final_target > sched.active_limit;
+        sched.active_limit = final_target;
         if changed {
             sched.limit_epoch = sched.limit_epoch.wrapping_add(1);
             sched.epoch_pread_calls = 0;
@@ -1941,7 +2039,7 @@ impl RingPrefetcher {
         if increased {
             self.shared.reader_cv.notify_all();
         }
-        target
+        final_target
     }
 
     pub fn take_reader_stats(&self) -> RingReaderStats {
@@ -2231,7 +2329,8 @@ impl Drop for RingPrefetcher {
             }
             self.shared.batch_wait_cv.notify_all();
         }
-        for handle in self.handles.drain(..) {
+        let handles: Vec<JoinHandle<()>> = self.handles.lock().unwrap().drain(..).collect();
+        for handle in handles {
             let _ = handle.join();
         }
     }
@@ -3784,6 +3883,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                     active_contigs: Vec::new(),
                 },
                 file: Some(Arc::new(File::open(path)?)),
+                provenance: SampleCallerProvenance::default(),
             });
         }
 
@@ -3991,6 +4091,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                     active_contigs: Vec::new(),
                 },
                 file: Some(Arc::new(File::open(path)?)),
+                provenance: SampleCallerProvenance::default(),
             });
         }
 
@@ -4045,16 +4146,22 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                     active_contigs: Vec::new(),
                 },
                 file: Some(Arc::new(File::open(path)?)),
+                provenance: SampleCallerProvenance::default(),
             });
         }
 
         let ring = RingPrefetcher::new_with_concurrency(&samples, 4096, 2, 1, 3)?;
         assert_eq!(ring.active_reader_limit(), 1);
+        assert_eq!(ring.spawned_reader_threads(), 1);
         assert_eq!(ring.set_active_reader_limit(3), 3);
         assert_eq!(ring.active_reader_limit(), 3);
+        assert_eq!(ring.spawned_reader_threads(), 3);
         assert_eq!(ring.set_active_reader_limit(10), 3);
+        assert_eq!(ring.spawned_reader_threads(), 3);
         assert_eq!(ring.set_active_reader_limit(0), 1);
+        assert_eq!(ring.spawned_reader_threads(), 3);
         assert_eq!(ring.set_active_reader_limit(2), 2);
+        assert_eq!(ring.spawned_reader_threads(), 3);
 
         let total_expected_bytes: u64 = expected_bytes.iter().map(|v| v.len() as u64).sum();
 
@@ -4212,6 +4319,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                     active_contigs: Vec::new(),
                 },
                 file: Some(Arc::new(File::open(&bgzf_path)?)),
+                provenance: SampleCallerProvenance::default(),
             };
             let mut pread_bgzf = FastBgzfReader::new_with_decoder(
                 PreadFileReader::from_sample_with_options(&sample, 256 * 1024, None)?,

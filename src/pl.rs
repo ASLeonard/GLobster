@@ -1,6 +1,6 @@
 use crate::schema::{
     AlleleBytes, FilterStatus, GenotypeAllele, REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ,
-    REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, VariantRecord,
+    REF_FLAG_MISSING_GT, REF_FLAG_PARTIAL_GAP, REF_FLAG_PHASED, RefBlock, VariantRecord,
 };
 use smallvec::SmallVec;
 
@@ -217,6 +217,9 @@ pub fn aggregate_ref_blocks(
         if any_missing_gt {
             flags |= REF_FLAG_MISSING_GT;
         }
+        if first.has_partial_gap() {
+            flags |= REF_FLAG_PARTIAL_GAP;
+        }
         if all_have_gq {
             flags |= REF_FLAG_HAS_GQ;
         }
@@ -342,7 +345,7 @@ pub fn aggregate_ref_blocks(
             0,
             0,
             0,
-            flags | REF_FLAG_MISSING_GT,
+            flags | REF_FLAG_MISSING_GT | REF_FLAG_PARTIAL_GAP,
             agg_filter,
             None,
         ))
@@ -942,6 +945,123 @@ pub fn project_spanning_variant_pl_with_ploidy(
     (remapped_gt, primary_del_local_idx)
 }
 
+/// Re-projects a diploid `PL` vector in place when combining a local variant call (`ALT` / `REF`)
+/// with an upstream spanning deletion (`span_var` deleting `target_pos`) into a compound
+/// heterozygote (`ALT/*`).
+///
+/// Combines the local allele likelihoods (`pl` before merging) with the upstream deletion's
+/// copy-number penalties (`0`, `1`, or `2` deleting haplotype copies) and re-normalizes so
+/// `min(PL) == 0`, clamping entries to `i16::MAX` (`32767`) for BCF `Int16` safety.
+pub fn reproject_compound_het_spanning_pl(
+    span_var: &VariantRecord,
+    target_pos: u32,
+    total_cohort_alleles: usize,
+    star_cohort_idx: usize,
+    pl: &mut SmallVec<[u16; 6]>,
+) {
+    if total_cohort_alleles < 2
+        || star_cohort_idx == 0
+        || star_cohort_idx >= total_cohort_alleles
+    {
+        return;
+    }
+    let expected_len = diploid_pl_count(total_cohort_alleles);
+    if pl.len() != expected_len || pl.iter().all(|&p| p == 0) {
+        return;
+    }
+
+    let m_s = span_var.alt_alleles.len();
+    let mut is_deleting: SmallVec<[bool; 4]> = SmallVec::with_capacity(m_s + 1);
+    is_deleting.push(false);
+    for s_alt in &span_var.alt_alleles {
+        is_deleting.push(allele_deletes_pos(
+            span_var.pos,
+            &span_var.ref_allele,
+            s_alt,
+            target_pos,
+        ));
+    }
+
+    let sample_total_gvcf_alleles = span_var.total_gvcf_alleles();
+    let expected_diploid = diploid_pl_count(sample_total_gvcf_alleles);
+    let expected_haploid = haploid_pl_count(sample_total_gvcf_alleles);
+
+    let (pl_span_0, pl_span_1, pl_span_2) = if span_var.pl.len() >= expected_diploid
+        && span_var.pl.iter().any(|&p| p > 0)
+    {
+        let mut p0 = u16::MAX;
+        let mut p1 = u16::MAX;
+        let mut p2 = u16::MAX;
+        for b in 0..=m_s {
+            for a in 0..=b {
+                let copies = usize::from(is_deleting[a]) + usize::from(is_deleting[b]);
+                let val = span_var.pl[diploid_pl_index(a, b)];
+                match copies {
+                    0 => p0 = p0.min(val),
+                    1 => p1 = p1.min(val),
+                    _ => p2 = p2.min(val),
+                }
+            }
+        }
+        let p0 = if p0 == u16::MAX { 0 } else { p0 };
+        let p1 = if p1 == u16::MAX { 0 } else { p1 };
+        let p2 = if p2 == u16::MAX { 0 } else { p2 };
+        let min_s = p0.min(p1).min(p2);
+        (p0 - min_s, p1 - min_s, p2 - min_s)
+    } else if span_var.pl.len() == expected_haploid && span_var.pl.iter().any(|&p| p > 0) {
+        let mut min_non_del = u16::MAX;
+        let mut min_del = u16::MAX;
+        for a in 0..=m_s {
+            let val = span_var.pl[a];
+            if is_deleting[a] {
+                min_del = min_del.min(val);
+            } else {
+                min_non_del = min_non_del.min(val);
+            }
+        }
+        let p0 = if min_non_del == u16::MAX { 0 } else { min_non_del };
+        let p2 = if min_del == u16::MAX { 0 } else { min_del };
+        let p1 = p0.min(p2);
+        let min_s = p0.min(p1).min(p2);
+        (p0 - min_s, p1 - min_s, p2 - min_s)
+    } else {
+        let gq = u16::from(span_var.gq);
+        (gq, 0, gq)
+    };
+
+    let old_pl = pl.clone();
+    let max_bcf_pl = i16::MAX as u16;
+    let mut min_out = u16::MAX;
+
+    for k in 0..total_cohort_alleles {
+        for j in 0..=k {
+            let idx = diploid_pl_index(j, k);
+            let raw = if j == star_cohort_idx && k == star_cohort_idx {
+                old_pl[0].saturating_add(pl_span_2)
+            } else if j == star_cohort_idx || k == star_cohort_idx {
+                let u = if j == star_cohort_idx { k } else { j };
+                let local_u = if u == 0 {
+                    old_pl[0]
+                } else {
+                    old_pl[diploid_pl_index(0, u)].min(old_pl[diploid_pl_index(u, u)])
+                };
+                local_u.saturating_add(pl_span_1)
+            } else {
+                old_pl[idx].saturating_add(pl_span_0)
+            };
+            let clamped = raw.min(max_bcf_pl);
+            pl[idx] = clamped;
+            min_out = min_out.min(clamped);
+        }
+    }
+
+    if min_out > 0 && min_out < u16::MAX {
+        for p in pl.iter_mut() {
+            *p -= min_out;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1123,5 +1243,57 @@ mod tests {
         );
         assert_eq!(gt_seen, [GenotypeAllele::MISSING, GenotypeAllele::MISSING]);
         assert_eq!(pl_out.as_slice(), &[0, 15, 13]);
+    }
+
+    #[test]
+    fn test_reproject_compound_het_spanning_pl() {
+        // Upstream het deletion ACGT -> A at pos=1000 overlapping pos=1002
+        let span_var = VariantRecord {
+            pos: 1000,
+            qual: 55.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"ACGT"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 42,
+            dp: 24,
+            min_dp: None,
+            ad: smallvec![12, 12, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![360, 0, 340, 390, 370, 800],
+            ps: None,
+        };
+
+        // 1. Biallelic + '*' (cohort alleles: [REF, T, *], star_idx = 2)
+        let mut pl = smallvec![300, 0, 280, 330, 310, 750];
+        reproject_compound_het_spanning_pl(&span_var, 1002, 3, 2, &mut pl);
+        assert_eq!(pl.as_slice(), &[660, 360, 640, 300, 0, 640]);
+        let min_idx = pl.iter().enumerate().min_by_key(|&(_, &v)| v).unwrap().0;
+        assert_eq!(min_idx, diploid_pl_index(1, 2)); // argmin == (T, *)
+
+        // 2. Multiallelic + '*' (cohort alleles: [REF, T, C, *], star_idx = 3)
+        // Suppose sample had local call on C (index 2): PL(0/2)=0, PL(2/2)=250, PL(0/0)=350
+        let mut multi_pl = smallvec![
+            350, // 0/0
+            400, 990, // 0/1, 1/1
+            0, 990, 250, // 0/2, 1/2, 2/2
+            450, 990, 420, 990, // 0/3, 1/3, 2/3, 3/3
+        ];
+        reproject_compound_het_spanning_pl(&span_var, 1002, 4, 3, &mut multi_pl);
+        assert_eq!(multi_pl[diploid_pl_index(2, 3)], 0); // argmin == (2, *)
+        assert_eq!(multi_pl[diploid_pl_index(0, 0)], 710); // 350 + 360
+        assert_eq!(multi_pl[diploid_pl_index(0, 2)], 360); // 0 + 360 (AQ(*) = 360!)
+        assert_eq!(multi_pl[diploid_pl_index(0, 3)], 350); // 350 + 0 (AQ(C) = 350!)
+        assert_eq!(multi_pl[diploid_pl_index(3, 3)], 690); // 350 + 340
+
+        // 3. Clamping at i16::MAX (32767) and all-zero PL no-op
+        let mut big_pl = smallvec![32700, 0, 32700, 32700, 32700, 32700];
+        reproject_compound_het_spanning_pl(&span_var, 1002, 3, 2, &mut big_pl);
+        assert!(big_pl.iter().all(|&p| p <= i16::MAX as u16));
+
+        let mut zero_pl = smallvec![0, 0, 0, 0, 0, 0];
+        reproject_compound_het_spanning_pl(&span_var, 1002, 3, 2, &mut zero_pl);
+        assert_eq!(zero_pl.as_slice(), &[0, 0, 0, 0, 0, 0]);
     }
 }

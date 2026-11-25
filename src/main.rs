@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
-use globster::genotyper::FilterConfig;
+use globster::genotyper::{ExtraInfoFlags, FilterConfig, VariantIdMode};
 use globster::index::TargetRegions;
 use globster::ploidy::PloidyConfig;
 use globster::writer::{DEFAULT_BGZF_COMPRESSION_LEVEL, OutputIndexFormat};
@@ -47,6 +47,25 @@ impl From<CliBgzfDecoder> for BgzfDecoder {
         match dec {
             CliBgzfDecoder::Libdeflate => BgzfDecoder::Libdeflate,
             CliBgzfDecoder::Sirocco => BgzfDecoder::Sirocco,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliVariantIdMode {
+    Allele,
+    None,
+    Hash,
+    Sequential,
+}
+
+impl From<CliVariantIdMode> for VariantIdMode {
+    fn from(mode: CliVariantIdMode) -> Self {
+        match mode {
+            CliVariantIdMode::Allele => VariantIdMode::Allele,
+            CliVariantIdMode::None => VariantIdMode::None,
+            CliVariantIdMode::Hash => VariantIdMode::Hash,
+            CliVariantIdMode::Sequential => VariantIdMode::Sequential,
         }
     }
 }
@@ -169,6 +188,26 @@ struct Cli {
     #[arg(long = "no-spanning-deletions")]
     no_spanning_deletions: bool,
 
+    /// Mask individual sample genotypes with sample DP below this threshold to missing (`./.` or `.`) (0 = disabled).
+    #[arg(long = "min-sample-dp", default_value_t = 0, value_name = "INT")]
+    min_sample_dp: u32,
+
+    /// Mask individual sample genotypes with sample GQ below this threshold to missing (`./.` or `.`) (0 = disabled).
+    #[arg(long = "min-sample-gq", default_value_t = 0, value_name = "INT")]
+    min_sample_gq: u32,
+
+    /// Emit conditional per-sample FORMAT/RNC reason-for-no-call codes on sites with at least one no-call reason.
+    #[arg(long = "rnc")]
+    rnc: bool,
+
+    /// Comma-separated optional site-level INFO annotations (`NONE`, `ALL`, `MAF`, `F_MISSING`, `AC_Hom`, `AC_Het`, `AC_Hemi`, `HWE`, `ExcHet`, `AB`, `PASS_AC`, `HP`).
+    #[arg(long = "info", default_value = "NONE", value_name = "FIELDS")]
+    info: String,
+
+    /// Variant ID format (`allele` = `<CHROM>_<POS>_<REF>_<ALT>` joined by `;` on multiallelics, `none` = `.`, `hash` = deterministic `v_<20 base36>`, `sequential` = `1,2,3,...`).
+    #[arg(long = "id-mode", value_enum, default_value_t = CliVariantIdMode::Allele)]
+    id_mode: CliVariantIdMode,
+
     /// Write a CSI (`.csi`) index instead of the default Tabix (`.tbi`) index for `.vcf.gz` output.
     #[arg(long = "csi", conflicts_with = "no_index")]
     csi: bool,
@@ -218,9 +257,9 @@ struct Cli {
     #[arg(long = "read-buffer-kb", value_name = "KIB")]
     read_buffer_kb: Option<usize>,
 
-    /// Maximum concurrent in-flight OS read syscalls (0 = unlimited; default: auto, starts at min(threads, 32) and adapts up to clamp(threads * 2, 32, 64) in ring stream mode, 16 in non-ring stream mode, unlimited in indexed mode).
-    #[arg(long = "io-concurrency", value_name = "N")]
-    io_concurrency: Option<usize>,
+    /// Enable opt-in adaptive streaming I/O concurrency (starts at `-t` readers and lazily scales up while throughput improves).
+    #[arg(long = "adaptive-io")]
+    adaptive_io: bool,
 
     /// Per-sample async read-ahead ring buffer depth in blocks (0 = disabled/synchronous; default: 2 blocks in stream mode, scaled down only if --memory-budget is set).
     #[arg(long = "read-ahead-blocks", value_name = "N")]
@@ -307,6 +346,7 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
             cli.min_call_rate
         );
     }
+    let extra_info = ExtraInfoFlags::from_cli_str(&cli.info)?;
     Ok(FilterConfig {
         min_qual: cli.min_qual,
         min_dp: cli.min_dp,
@@ -314,6 +354,11 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
         max_homopolymer_alleles: cli.max_homopolymer_alleles,
         min_aq: cli.min_aq,
         spanning_deletions: !cli.no_spanning_deletions,
+        min_sample_dp: cli.min_sample_dp,
+        min_sample_gq: cli.min_sample_gq,
+        emit_rnc: cli.rnc,
+        extra_info,
+        id_mode: cli.id_mode.into(),
     })
 }
 
@@ -491,9 +536,7 @@ fn main() -> Result<()> {
         io_config: IoConfig {
             mode: cli.io_mode.into(),
             read_buffer_kb: cli.read_buffer_kb,
-            io_concurrency: cli.io_concurrency,
-            io_threads: None,
-            compute_threads: None,
+            adaptive_io: cli.adaptive_io,
             read_ahead_blocks: cli.read_ahead_blocks,
             prefetch_batches: cli.prefetch_batches,
             async_writer: !cli.no_async_writer,
@@ -658,8 +701,41 @@ mod tests {
                 max_homopolymer_alleles: 3,
                 min_aq: 10,
                 spanning_deletions: true,
+                ..FilterConfig::default()
             }
         );
+
+        let cli_opts = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "--min-sample-dp",
+            "12",
+            "--min-sample-gq",
+            "20",
+            "--rnc",
+            "--info",
+            "MAF,HWE,HP",
+            "-o",
+            "out.vcf.gz",
+        ]);
+        let filter_opts = build_filter_config(&cli_opts)?;
+        assert_eq!(filter_opts.min_sample_dp, 12);
+        assert_eq!(filter_opts.min_sample_gq, 20);
+        assert!(filter_opts.emit_rnc);
+        assert!(filter_opts.extra_info.contains(ExtraInfoFlags::MAF));
+        assert!(filter_opts.extra_info.contains(ExtraInfoFlags::HWE));
+        assert!(filter_opts.extra_info.contains(ExtraInfoFlags::HP));
+        assert!(!filter_opts.extra_info.contains(ExtraInfoFlags::AB));
+
+        let cli_bad_info = Cli::parse_from([
+            "globster",
+            "/tmp/a.g.vcf.gz",
+            "--info",
+            "NO_SUCH_FIELD",
+            "-o",
+            "out.vcf.gz",
+        ]);
+        assert!(build_filter_config(&cli_bad_info).is_err());
 
         let cli_no_span = Cli::parse_from([
             "globster",
@@ -669,6 +745,28 @@ mod tests {
             "out.vcf.gz",
         ]);
         assert!(!build_filter_config(&cli_no_span)?.spanning_deletions);
+
+        let cli_default_id = Cli::parse_from(["globster", "/tmp/a.g.vcf.gz", "-o", "out.vcf.gz"]);
+        assert_eq!(
+            build_filter_config(&cli_default_id)?.id_mode,
+            VariantIdMode::Allele
+        );
+        for (arg, expected) in [
+            ("none", VariantIdMode::None),
+            ("allele", VariantIdMode::Allele),
+            ("hash", VariantIdMode::Hash),
+            ("sequential", VariantIdMode::Sequential),
+        ] {
+            let cli_id = Cli::parse_from([
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "--id-mode",
+                arg,
+                "-o",
+                "out.vcf.gz",
+            ]);
+            assert_eq!(build_filter_config(&cli_id)?.id_mode, expected);
+        }
         Ok(())
     }
 
@@ -723,7 +821,7 @@ mod tests {
         assert_eq!(cli_default.io_mode, CliIoMode::Auto);
         assert_eq!(cli_default.bgzf_decoder, CliBgzfDecoder::default());
         assert_eq!(cli_default.read_buffer_kb, None);
-        assert_eq!(cli_default.io_concurrency, None);
+        assert!(!cli_default.adaptive_io);
         assert_eq!(cli_default.read_ahead_blocks, None);
         assert_eq!(cli_default.prefetch_batches, 1);
         assert!(!cli_default.no_async_writer);
@@ -747,8 +845,7 @@ mod tests {
             "sirocco",
             "--read-buffer-kb",
             "2048",
-            "--io-concurrency",
-            "0",
+            "--adaptive-io",
             "--read-ahead-blocks",
             "8",
             "--prefetch-batches",
@@ -760,7 +857,7 @@ mod tests {
         assert_eq!(cli_custom.io_mode, CliIoMode::Indexed);
         assert_eq!(cli_custom.bgzf_decoder, CliBgzfDecoder::Sirocco);
         assert_eq!(cli_custom.read_buffer_kb, Some(2048));
-        assert_eq!(cli_custom.io_concurrency, Some(0));
+        assert!(cli_custom.adaptive_io);
         assert_eq!(cli_custom.read_ahead_blocks, Some(8));
         assert_eq!(cli_custom.prefetch_batches, 2);
         assert!(cli_custom.no_async_writer);
@@ -786,6 +883,14 @@ mod tests {
                 "-o",
                 "out.bcf",
                 "--compute-threads",
+                "8",
+            ],
+            vec![
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "-o",
+                "out.bcf",
+                "--io-concurrency",
                 "8",
             ],
             vec![

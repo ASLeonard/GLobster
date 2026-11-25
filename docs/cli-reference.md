@@ -27,6 +27,16 @@
 | `--max-homopolymer-alleles <N>` | Minimum 1-bp homopolymer indel alleles of the same motif across `ALT` + `UNCALLED` triggering `Homopolymer` (`0` = disabled) | `2` |
 | `--no-spanning-deletions` | Disable symbolic spanning deletion (`*`) allele emission at sites overlapped by upstream deletions | Enabled |
 
+## Per-Sample Masking, `RNC` & Rich `INFO` Annotations
+
+| Flag | Description | Default |
+| :--- | :--- | :--- |
+| `--min-sample-dp <INT>` | Mask individual sample genotypes with sample `DP` below this threshold to missing (`./.` or `.`; `0` = disabled) | `0` |
+| `--min-sample-gq <INT>` | Mask individual sample genotypes with sample `GQ` below this threshold to missing (`./.` or `.`; `0` = disabled) | `0` |
+| `--rnc` | Emit conditional per-sample `FORMAT/RNC` reason-for-no-call codes (`I`, `D`, `Q`, `M`, `P`, `-`, `L`, `C`, `Z`) on sites with at least one no-call reason | Off |
+| `--info <FIELDS>` | Comma-separated optional site-level `INFO` annotations (`NONE`, `ALL`, `MAF`, `F_MISSING`, `AC_Hom`, `AC_Het`, `AC_Hemi`, `HWE`, `ExcHet`, `AB`, `PASS_AC`, `HP`) | `NONE` |
+| `--id-mode <MODE>` | Variant `ID` format: `allele` (`<CHROM>_<POS>_<REF>_<ALT>`, `;`-separated on multiallelics), `none` (`.`), `hash` (`v_<20 base36>`), or `sequential` (`1,2,3,...`) | `allele` |
+
 ## Parallelism, Batching & Memory
 
 | Flag | Description | Default |
@@ -44,6 +54,6 @@
 | :--- | :--- | :--- |
 | `--io-mode <MODE>` | Input strategy: `auto` (sequential whole-genome stream if monotonic, else indexed), `stream`, or `indexed` | `auto` |
 | `--read-buffer-kb <KIB>` | Per-sample sequential read block size in KiB | `2048` in stream mode (unless `--memory-budget` scales down); `64` in indexed mode |
-| `--io-concurrency <N>` | Max concurrent OS `pread` calls/readers (`0` = unlimited) | Auto: `min(threads, 32)` adapting up to `clamp(threads * 2, 32, 64)` in ring stream mode; `16` in non-ring stream; unlimited in indexed |
+| `--adaptive-io` | Enable adaptive streaming I/O concurrency (starts at `min(threads, samples)` ring readers and lazily scales up while throughput improves) | Off (fixed `min(threads, samples)` readers) |
 | `--read-ahead-blocks <N>` | Per-sample async read-ahead ring buffer depth in blocks (`0` = disabled/synchronous) | `2` in stream mode (unless `--memory-budget` scales down) |
 | `--compression-level`, `--compress-level <LEVEL>` | BGZF output compression level (`0` = uncompressed, `1` = fastest, `4` = fast default, `6` = zlib default, up to `12`) | `4` |

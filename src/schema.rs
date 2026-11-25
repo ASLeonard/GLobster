@@ -9,6 +9,7 @@ pub const REF_FLAG_SPANNING_DEL: u8 = 1 << 2;
 pub const REF_FLAG_HAPLOID: u8 = 1 << 3;
 pub const REF_FLAG_HAS_PS: u8 = 1 << 4;
 pub const REF_FLAG_HAS_GQ: u8 = 1 << 5;
+pub const REF_FLAG_PARTIAL_GAP: u8 = 1 << 6;
 
 /// Compact 28-byte representation of a DeepVariant `<*>` reference-confidence block.
 ///
@@ -157,6 +158,11 @@ impl RefBlock {
     #[inline]
     pub const fn is_haploid(&self) -> bool {
         (self.flags & REF_FLAG_HAPLOID) != 0
+    }
+
+    #[inline]
+    pub const fn has_partial_gap(&self) -> bool {
+        (self.flags & REF_FLAG_PARTIAL_GAP) != 0
     }
 
     #[inline]
