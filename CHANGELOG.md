@@ -20,8 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Unified `sirocco` BGZF Input & Output (`src/index.rs`, `src/writer.rs`)**:
   - Replaced `libdeflater` (`libdeflate-sys`) and `noodles-bgzf` input/output paths with pure-Rust `sirocco` (`0.4.1`) DEFLATE compression/decompression and `crc32fast`, eliminating C compression build dependencies.
-- **Portable `x86-64-v3` Cross-Build & Lustre Staging Docs (`.cargo/config.toml`, `docs/installation.md`, `docs/memory-and-io.md`)**:
-  - Replaced `build-zen4` / `[profile.zen4]` with `cargo build-x86-v3` (portable AVX2/BMI2/FMA across Intel Haswell+ and AMD Zen 1+–Zen 4 compute nodes), clarified baseline vs. `target-cpu=native` source builds, and documented node-local `$TMPDIR`/`/tmp` binary staging for Lustre/GPFS/NFS jobs.
+- **`x86-64-v3` Default `x86_64` Build & Lustre Staging Docs (`.cargo/config.toml`, `docs/installation.md`, `docs/memory-and-io.md`)**:
+  - Replaced `build-zen4` / `[profile.zen4]` with default `x86-64-v3` (AVX2/BMI2/FMA) `rustflags` for `x86_64` targets in `.cargo/config.toml` plus a `cargo build-portable` fallback alias for pre-AVX2 CPUs, documented `target-cpu=native` local builds, and documented node-local `$TMPDIR`/`/tmp` binary staging for Lustre/GPFS/NFS jobs.
 
 ### Changed
 - **Adaptive Streaming I/O Enabled by Default (`src/lib.rs`, `src/main.rs`)**:

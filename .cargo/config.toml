@@ -1,9 +1,20 @@
 [alias]
-build-x86-v3 = [
+build-portable = [
     "build",
     "--release",
-    "--target",
-    "x86_64-unknown-linux-gnu",
     "--config",
-    "target.x86_64-unknown-linux-gnu.rustflags=['-C', 'target-cpu=x86-64-v3']",
+    "target.x86_64-unknown-linux-gnu.rustflags=[]",
+    "--config",
+    "target.x86_64-unknown-linux-musl.rustflags=[]",
+    "--config",
+    "target.x86_64-apple-darwin.rustflags=[]",
 ]
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
