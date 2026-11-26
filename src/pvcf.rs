@@ -365,8 +365,13 @@ impl PvcfMacroRegionData {
         };
         let last_span_w = ((end_pos.min(region.end) - region.start) / region.window_size) as usize;
         if first_span_w <= last_span_w {
-            for w_idx in first_span_w..=last_span_w.min(num_windows - 1) {
-                self.spanning_records[w_idx].push(rec.clone());
+            for dst in self
+                .spanning_records
+                .iter_mut()
+                .take(last_span_w.min(num_windows - 1) + 1)
+                .skip(first_span_w)
+            {
+                dst.push(rec.clone());
             }
         }
 
@@ -1093,10 +1098,10 @@ pub fn classify_window_dirty_intervals(
     new_ploidy_context: Option<&ContigPloidyContext>,
     spanning_deletions: bool,
 ) -> (Vec<TargetInterval>, Vec<TargetInterval>) {
-    if let Some(targets) = win_targets {
-        if targets.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
+    if let Some(targets) = win_targets
+        && targets.is_empty()
+    {
+        return (Vec::new(), Vec::new());
     }
 
     let mut window_dirty: Vec<TargetInterval> = Vec::new();
@@ -1234,10 +1239,10 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
     filter_config: &FilterConfig,
     aggregator: &A,
 ) -> Vec<MergedSiteRecord> {
-    if let Some(targets) = win_targets {
-        if targets.is_empty() {
-            return Vec::new();
-        }
+    if let Some(targets) = win_targets
+        && targets.is_empty()
+    {
+        return Vec::new();
     }
 
     let mut clean_records: Vec<MergedSiteRecord> = base_records
@@ -1893,7 +1898,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=5000\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,50,500
         let samples = vec!["S1".to_string(), "S2".to_string()];
         let metadata = HeaderMetadata {
             extra_header_lines: vec![
-                "##GLobster_version=0.7.0".to_string(),
+                "##GLobster_version=0.8.0".to_string(),
                 "##DeepVariant_version=1.9.0".to_string(),
             ],
             extra_info: ExtraInfoFlags::ALL,

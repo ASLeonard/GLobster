@@ -847,9 +847,7 @@ impl SampleColumns {
                 widened.push(BCF_U16_MISSING);
             }
             let start_fill = old_stride.max(usize::from(len == 0));
-            for _ in start_fill..new_stride {
-                widened.push(BCF_U16_EOV);
-            }
+            widened.resize(widened.len() + new_stride.saturating_sub(start_fill), BCF_U16_EOV);
         }
         widened.resize(total_samples * new_stride, BCF_U16_EOV);
         *data = widened;
@@ -935,7 +933,7 @@ impl SampleColumns {
             let ad_total = num_samples * self.ad_stride;
             self.ad_data.resize(ad_total, BCF_U16_EOV);
             if self.ad_stride == 2 {
-                for pair in self.ad_data.chunks_exact_mut(2) {
+                for pair in self.ad_data.as_chunks_mut::<2>().0 {
                     pair[0] = BCF_U16_MISSING;
                     pair[1] = BCF_U16_EOV;
                 }
@@ -1887,11 +1885,11 @@ pub(crate) fn reconcile_short_uncalled_span(
 
             if agg.pl_00 > call.pl[0] {
                 call.pl[0] = agg.pl_00;
-                if let Some(&min_pl) = call.pl.iter().min() {
-                    if min_pl > 0 {
-                        for p in &mut call.pl {
-                            *p -= min_pl;
-                        }
+                if let Some(&min_pl) = call.pl.iter().min()
+                    && min_pl > 0
+                {
+                    for p in &mut call.pl {
+                        *p -= min_pl;
                     }
                 }
             }
@@ -1940,15 +1938,17 @@ pub(crate) fn merge_compound_het_spanning_del(
     }
 
     if let Some(d_idx) = del_local_idx {
-        if !call.ad.is_empty() && star_idx < call.ad.len() {
-            if let Some(&del_ad) = span_var.ad.get(d_idx) {
-                call.ad[star_idx] = del_ad;
-            }
+        if !call.ad.is_empty()
+            && star_idx < call.ad.len()
+            && let Some(&del_ad) = span_var.ad.get(d_idx)
+        {
+            call.ad[star_idx] = del_ad;
         }
-        if !call.vaf.is_empty() && (star_idx - 1) < call.vaf.len() {
-            if let Some(&del_vaf) = span_var.vaf.get(d_idx - 1) {
-                call.vaf[star_idx - 1] = del_vaf;
-            }
+        if !call.vaf.is_empty()
+            && (star_idx - 1) < call.vaf.len()
+            && let Some(&del_vaf) = span_var.vaf.get(d_idx - 1)
+        {
+            call.vaf[star_idx - 1] = del_vaf;
         }
     }
     call.gq = call.gq.map(|g| g.min(span_var.gq));
@@ -2221,7 +2221,7 @@ fn ref_block_qualifies_fast(
 fn record_sample_call_into_merged(
     merged: &mut MergedSiteRecord,
     evidence: &mut (bool, bool, u32),
-    mut rich_accum: Option<&mut RichInfoAccum>,
+    rich_accum: Option<&mut RichInfoAccum>,
     call: &SampleGenotypeCall,
     ploidy: EffectivePloidy,
     k: usize,
@@ -2245,7 +2245,7 @@ fn record_sample_call_into_merged(
     if sample_has_called_allele {
         merged.info_ns += 1;
     }
-    if let Some(accum) = rich_accum.as_deref_mut() {
+    if let Some(accum) = rich_accum {
         accum.observe_call(call);
     }
     update_sample_allele_aq(call, k, &mut merged.info_aq);

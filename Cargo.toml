@@ -1,6 +1,6 @@
 [package]
 name = "globster"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 authors = ["Alexander S. Leonard"]
 description = "Fast, low-memory DeepVariant gVCF to population VCF merger"
@@ -16,10 +16,10 @@ crc32fast = "1.5"
 itoa = "1.0"
 memchr = "2"
 mimalloc = { version = "0.1", default-features = false }
-noodles = { version = "0.119.0", features = ["vcf", "bcf", "bgzf", "tabix", "csi", "core"] }
+noodles = { version = "0.120.0", features = ["vcf", "bcf", "bgzf", "tabix", "csi", "core"] }
 rayon = "1.10"
 ryu = "1.0"
-sirocco = "0.3"
+sirocco = "0.4"
 smallvec = { version = "1.13", features = ["union", "const_generics", "const_new"] }
 
 [dev-dependencies]

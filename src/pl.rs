@@ -641,8 +641,7 @@ fn project_pl_from_mapping(
         } else if var.pl.len() >= expected_diploid_sample_pl {
             // Diploid PL table coerced to haploid: extract homozygous diagonal PL(sk, sk)
             let mut min_pl = u16::MAX;
-            for k in 0..total_cohort_alleles {
-                let sk = cohort_to_sample[k];
+            for &sk in cohort_to_sample.iter().take(total_cohort_alleles) {
                 let p = var.pl[diploid_pl_index(sk, sk)];
                 min_pl = min_pl.min(p);
                 out_pl.push(p);
@@ -676,19 +675,15 @@ fn project_pl_from_mapping(
     }
 
     if var.pl.len() >= expected_diploid_sample_pl {
-        for k in 0..total_cohort_alleles {
-            let sk = cohort_to_sample[k];
-            for j in 0..=k {
-                let sj = cohort_to_sample[j];
+        for (k, &sk) in cohort_to_sample.iter().take(total_cohort_alleles).enumerate() {
+            for &sj in cohort_to_sample.iter().take(k + 1) {
                 out_pl.push(var.pl[diploid_pl_index(sj, sk)]);
             }
         }
     } else if var.pl.len() == expected_haploid_sample_pl {
         // Haploid PL table projected into diploid space
-        for k in 0..total_cohort_alleles {
-            let sk = cohort_to_sample[k];
-            for j in 0..=k {
-                let sj = cohort_to_sample[j];
+        for (k, &sk) in cohort_to_sample.iter().take(total_cohort_alleles).enumerate() {
+            for &sj in cohort_to_sample.iter().take(k + 1) {
                 if sj == sk {
                     out_pl.push(var.pl[sk]);
                 } else {

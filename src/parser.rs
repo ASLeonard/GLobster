@@ -1981,7 +1981,8 @@ mod tests {
         // 2) DV 1.10+ with MED_DP (`GT:GQ:MIN_DP:MED_DP:PL`): 0/0 and ./. (PL[0] != 0) both hit
         //    FastStreamParse::RefBlock and preserve distinct min_dp vs dp (MED_DP).
         let med_state = SampleParserState::default();
-        let med_cases: &[(&[u8], u16, u16, [u16; 3], bool)] = &[
+        type MedCase<'a> = (&'a [u8], u16, u16, [u16; 3], bool);
+        let med_cases: &[MedCase<'_>] = &[
             (
                 b"10002001\t.\tA\t<*>\t0\t.\tEND=10002020\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:19:22:0,57,569\n",
                 19,

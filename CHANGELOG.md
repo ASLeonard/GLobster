@@ -15,6 +15,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.8.0] - 2026-11-26
+
+### Added
+- **Unified `sirocco` BGZF Input & Output (`src/index.rs`, `src/writer.rs`)**:
+  - Replaced `libdeflater` (`libdeflate-sys`) and `noodles-bgzf` input/output paths with pure-Rust `sirocco` (`0.4.1`) DEFLATE compression/decompression and `crc32fast`, eliminating C compression build dependencies.
+- **Portable `x86-64-v3` Cross-Build & Lustre Staging Docs (`.cargo/config.toml`, `docs/installation.md`, `docs/memory-and-io.md`)**:
+  - Replaced `build-zen4` / `[profile.zen4]` with `cargo build-x86-v3` (portable AVX2/BMI2/FMA across Intel Haswell+ and AMD Zen 1+–Zen 4 compute nodes), clarified baseline vs. `target-cpu=native` source builds, and documented node-local `$TMPDIR`/`/tmp` binary staging for Lustre/GPFS/NFS jobs.
+
+### Changed
+- **Adaptive Streaming I/O Enabled by Default (`src/lib.rs`, `src/main.rs`)**:
+  - Enabled `AdaptiveIoController` (`adaptive_io: true`) by default and replaced `--adaptive-io` with the `--no-adaptive-io` opt-out flag.
+- **Streamlined Execution & Compaction (`-16.4%` Prod LOC, `-58.5%` Cargo Packages)**:
+  - Removed the unused `SurrealKV` + `tokio` disk-spill fallback (`src/store.rs`, `--memtable-mb`), keeping `--memory-budget <SIZE|auto>` window/batch/ring scaling; moved `--pVCF` dirty-window staging in-memory.
+  - Removed Linux `memfd` auto-reexec, plain-text `.vcf` output (`.vcf.gz --compression-level 0` or `.bcf` recommended), synchronous writer/non-prefetch fallbacks (`--no-async-writer`, `--prefetch-batches`), and `--bgzf-decoder`; updated `--compression-level` range to `0..=9`.
+  - Deduplicated and pruned dead paths across `ploidy.rs`, `pl.rs`, `unifier.rs`, `parser.rs`, `genotyper.rs`, `index.rs`, `writer.rs`, `pvcf.rs`, and `schema.rs`, and moved `tempfile` to `[dev-dependencies]`.
+
+---
+
 ## [0.7.0] - 2026-11-24
 
 ### Added

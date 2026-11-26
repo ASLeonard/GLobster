@@ -638,10 +638,10 @@ fn split_regions_for_batch_budget(
     out
 }
 
-fn build_macro_batches<'a>(
-    macro_regions: &'a [MacroRegion],
+fn build_macro_batches(
+    macro_regions: &[MacroRegion],
     max_batch_windows: usize,
-) -> Vec<&'a [MacroRegion]> {
+) -> Vec<&[MacroRegion]> {
     let mut batches = Vec::new();
     let mut start_idx = 0usize;
     let mut cur_windows = 0usize;
@@ -4150,7 +4150,6 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             adaptive_io: false,
             read_ahead_blocks: Some(0),
             compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
-            ..IoConfig::default()
         };
         let stream_ring_cfg = IoConfig {
             mode: IoMode::Stream,
@@ -4158,7 +4157,6 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             adaptive_io: false,
             read_ahead_blocks: Some(3),
             compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
-            ..IoConfig::default()
         };
         let stream_sync_cfg = IoConfig {
             mode: IoMode::Stream,
@@ -4166,7 +4164,6 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             adaptive_io: false,
             read_ahead_blocks: Some(0),
             compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
-            ..IoConfig::default()
         };
 
         let run_with_io = |out_name: &str, io_config: IoConfig| -> Result<(PathBuf, MergeStats)> {

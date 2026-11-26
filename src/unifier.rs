@@ -86,9 +86,7 @@ pub fn homopolymer_indel_base(ref_bytes: &[u8], alt_bytes: &[u8]) -> Option<u8> 
 
     let min_len = ref_bytes.len().min(alt_bytes.len());
     let mut prefix = 0usize;
-    while prefix < min_len
-        && ref_bytes[prefix].to_ascii_uppercase() == alt_bytes[prefix].to_ascii_uppercase()
-    {
+    while prefix < min_len && ref_bytes[prefix].eq_ignore_ascii_case(&alt_bytes[prefix]) {
         prefix += 1;
     }
     if prefix == 0 {
@@ -100,8 +98,8 @@ pub fn homopolymer_indel_base(ref_bytes: &[u8], alt_bytes: &[u8]) -> Option<u8> 
     let rem_min = ref_rem.len().min(alt_rem.len());
     let mut suffix = 0usize;
     while suffix < rem_min
-        && ref_rem[ref_rem.len() - 1 - suffix].to_ascii_uppercase()
-            == alt_rem[alt_rem.len() - 1 - suffix].to_ascii_uppercase()
+        && ref_rem[ref_rem.len() - 1 - suffix]
+            .eq_ignore_ascii_case(&alt_rem[alt_rem.len() - 1 - suffix])
     {
         suffix += 1;
     }

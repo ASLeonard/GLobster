@@ -314,8 +314,7 @@ fn max_cached_sample_fds(needed_samples: usize) -> usize {
                 .min(HARD_MAX_CACHED_SAMPLE_FDS as libc::rlim_t) as usize;
             return (soft * 3 / 4)
                 .min(soft.saturating_sub(128))
-                .max(DEFAULT_MAX_CACHED_SAMPLE_FDS)
-                .min(HARD_MAX_CACHED_SAMPLE_FDS);
+                .clamp(DEFAULT_MAX_CACHED_SAMPLE_FDS, HARD_MAX_CACHED_SAMPLE_FDS);
         }
     }
     let _ = needed_samples;
@@ -714,10 +713,10 @@ pub(crate) fn parse_contig_header_line(line: &str) -> Option<(String, Option<u32
     for part in inner.split(',') {
         if let Some(val) = part.strip_prefix("ID=") {
             id = Some(val.to_string());
-        } else if let Some(val) = part.strip_prefix("length=") {
-            if let Ok(len) = val.parse::<u32>() {
-                length = Some(len);
-            }
+        } else if let Some(val) = part.strip_prefix("length=")
+            && let Ok(len) = val.parse::<u32>()
+        {
+            length = Some(len);
         }
     }
     id.map(|name| (name, length))
@@ -857,28 +856,36 @@ pub fn load_cohort_metadata_with_options(
         }
 
         for (c_name, c_len) in header_contigs {
-            if !contig_lengths.contains_key(&c_name) {
-                contig_order.push(c_name.clone());
-                contig_lengths.insert(c_name, c_len);
-            } else if let Some(len) = c_len {
-                let entry = contig_lengths.get_mut(&c_name).unwrap();
-                if let Some(prev) = *entry
-                    && prev != len
-                    && warned_contig_lens.insert(c_name.clone())
-                {
-                    eprintln!(
-                        "[globster] Warning: conflicting header lengths for contig '{}' ({} vs {}; using max)",
-                        c_name, prev, len
-                    );
+            match contig_lengths.entry(c_name) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    contig_order.push(e.key().clone());
+                    e.insert(c_len);
                 }
-                *entry = Some(entry.map_or(len, |prev| prev.max(len)));
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if let Some(len) = c_len {
+                        let prev_opt = *e.get();
+                        if let Some(prev) = prev_opt
+                            && prev != len
+                            && warned_contig_lens.insert(e.key().clone())
+                        {
+                            eprintln!(
+                                "[globster] Warning: conflicting header lengths for contig '{}' ({} vs {}; using max)",
+                                e.key(),
+                                prev,
+                                len
+                            );
+                        }
+                        *e.get_mut() = Some(prev_opt.map_or(len, |prev| prev.max(len)));
+                    }
+                }
             }
         }
 
         for idx_contig in index.reference_sequence_names() {
-            if !contig_lengths.contains_key(&idx_contig) {
-                contig_order.push(idx_contig.clone());
-                contig_lengths.insert(idx_contig, None);
+            if let std::collections::hash_map::Entry::Vacant(e) = contig_lengths.entry(idx_contig)
+            {
+                contig_order.push(e.key().clone());
+                e.insert(None);
             }
         }
 
@@ -919,14 +926,14 @@ pub fn plan_macro_regions_with_targets(
     assert!(window_size > 0, "window_size must be > 0");
     // Ensure macro_region_size is an exact multiple of window_size
     let aligned_macro_size =
-        ((macro_region_size.max(window_size) + window_size - 1) / window_size) * window_size;
+        macro_region_size.max(window_size).div_ceil(window_size) * window_size;
 
     let mut regions = Vec::new();
     for contig in contigs {
-        if let Some(target_regions) = targets {
-            if !target_regions.contains_contig(&contig.name) {
-                continue;
-            }
+        if let Some(target_regions) = targets
+            && !target_regions.contains_contig(&contig.name)
+        {
+            continue;
         }
 
         // Default to 250 Mb if contig length was not declared in ##contig=<ID=...,length=...>
@@ -3457,7 +3464,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
 ";
         write_indexed_gvcf_from_str(&s1_path, s1_vcf)?;
 
-        let meta = load_cohort_metadata(&[s1_path.clone()])?;
+        let meta = load_cohort_metadata(std::slice::from_ref(&s1_path))?;
         assert_eq!(meta.samples.len(), 1);
         assert_eq!(meta.samples[0].sample_name, "HG001");
         assert_eq!(meta.contigs.len(), 2);

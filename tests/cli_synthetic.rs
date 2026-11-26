@@ -184,7 +184,9 @@ fn record_gts(header: &vcf::Header, rec: &RecordBuf) -> Vec<Option<String>> {
         .collect()
 }
 
-fn record_signature(header: &vcf::Header, rec: &RecordBuf) -> (String, usize, String, Vec<String>, Vec<String>, Vec<Option<String>>) {
+type RecordSignature = (String, usize, String, Vec<String>, Vec<String>, Vec<Option<String>>);
+
+fn record_signature(header: &vcf::Header, rec: &RecordBuf) -> RecordSignature {
     let chrom = rec.reference_sequence_name().to_string();
     let pos = usize::from(rec.variant_start().expect("expected variant position"));
     let ref_bases = rec.reference_bases().to_string();

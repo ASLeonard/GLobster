@@ -1322,7 +1322,7 @@ fn write_bcf_soa_i32_scalars(out: &mut Vec<u8>, key: u8, values: &[i32], max_val
         out.push(0x12);
         let start = out.len();
         out.resize(start + values.len() * 2, 0);
-        for (&v, dst) in values.iter().zip(out[start..].chunks_exact_mut(2)) {
+        for (&v, dst) in values.iter().zip(out[start..].as_chunks_mut::<2>().0) {
             dst.copy_from_slice(&(v.max(-32768) as i16).to_le_bytes());
         }
     } else {
@@ -1635,7 +1635,7 @@ pub fn format_bcf_site_record_with_options(
                 .gt0
                 .iter()
                 .zip(cols.gt1.iter())
-                .zip(out[start..].chunks_exact_mut(2))
+                .zip(out[start..].as_chunks_mut::<2>().0)
             {
                 dst[0] = match g0.index() {
                     Some(idx) => ((idx as u8).saturating_add(1)) << 1,
@@ -3375,7 +3375,7 @@ mod tests {
         ];
         let metadata = HeaderMetadata {
             extra_header_lines: vec![
-                "##GLobster_version=0.7.0".to_string(),
+                "##GLobster_version=0.8.0".to_string(),
                 "##DeepVariant_version=1.10.0".to_string(),
             ],
             extra_info: ExtraInfoFlags::ALL,

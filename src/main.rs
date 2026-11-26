@@ -320,14 +320,14 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    if let Some(threads) = cli.threads {
-        if threads > 0 {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .thread_name(|_| String::from("globster-wrk"))
-                .build_global()
-                .context("failed to initialize global Rayon thread pool")?;
-        }
+    if let Some(threads) = cli.threads
+        && threads > 0
+    {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|_| String::from("globster-wrk"))
+            .build_global()
+            .context("failed to initialize global Rayon thread pool")?;
     }
 
     let input_gvcfs = collect_input_paths(&cli)?;
