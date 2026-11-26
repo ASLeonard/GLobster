@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
-use noodles::bgzf;
+use noodles::bgzf::VirtualPosition;
 use noodles::core::Position;
 use noodles::core::region::Interval;
 use noodles::csi::{self, BinningIndex, binning_index::index::reference_sequence::bin::Chunk};
@@ -50,44 +50,6 @@ impl IoCounters {
     }
 }
 
-/// Bounds how many threads may execute blocking OS file reads simultaneously
-/// so high core counts do not oversaturate shared parallel filesystem (Lustre) OSTs.
-pub struct ReadLimiter {
-    max_concurrent: usize,
-    active: Mutex<usize>,
-    cv: Condvar,
-}
-
-/// RAII permit held across an individual OS read call and released on drop.
-pub struct ReadPermit<'a>(&'a ReadLimiter);
-
-impl Drop for ReadPermit<'_> {
-    fn drop(&mut self) {
-        let mut guard = self.0.active.lock().unwrap();
-        *guard -= 1;
-        self.0.cv.notify_one();
-    }
-}
-
-impl ReadLimiter {
-    pub fn new(max_concurrent: usize) -> Self {
-        Self {
-            max_concurrent: max_concurrent.max(1),
-            active: Mutex::new(0),
-            cv: Condvar::new(),
-        }
-    }
-
-    pub fn acquire(&self) -> ReadPermit<'_> {
-        let mut guard = self.active.lock().unwrap();
-        while *guard >= self.max_concurrent {
-            guard = self.cv.wait(guard).unwrap();
-        }
-        *guard += 1;
-        ReadPermit(self)
-    }
-}
-
 /// In-memory representation of a sample's `.tbi` or `.csi` index.
 /// Keeping the index in memory (~50-100 KB per sample) avoids opening index file descriptors
 /// during parallel macro-region sweeps, while `MetadataOnly` discards the bins after startup
@@ -114,26 +76,6 @@ fn drop_entire_file_page_cache(path: &Path) {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
-    }
-}
-
-/// Advises `POSIX_FADV_RANDOM` on all cached open sample file handles to suppress kernel
-/// read-ahead when userspace ring prefetching is active.
-pub fn advise_samples_random(samples: &[SampleDataset]) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        for sample in samples {
-            if let Some(file) = &sample.file {
-                unsafe {
-                    let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
-                }
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = samples;
     }
 }
 
@@ -805,7 +747,7 @@ fn inspect_gvcf_header_from_file(
     file: &File,
     vcf_path: &Path,
 ) -> Result<(String, Vec<(String, Option<u32>)>, SampleCallerProvenance)> {
-    let mut reader = bgzf::io::Reader::new(BufReader::new(file));
+    let mut reader = FastBgzfReader::new(PreadFileReader::from_borrowed_file(file, PREAD_BUF_CAP)?);
     let mut line_buf = String::new();
     let mut contigs = Vec::new();
     let mut sample_name = None;
@@ -966,16 +908,6 @@ pub fn load_cohort_metadata_with_options(
     Ok(CohortMetadata { samples, contigs })
 }
 
-/// Plans non-overlapping `MacroRegion`s across all contigs, aligning macro-region boundaries
-/// to multiples of `window_size`.
-pub fn plan_macro_regions(
-    contigs: &[ContigInfo],
-    macro_region_size: u32,
-    window_size: u32,
-) -> Vec<MacroRegion> {
-    plan_macro_regions_with_targets(contigs, macro_region_size, window_size, None)
-}
-
 /// Plans non-overlapping `MacroRegion`s across contigs, optionally restricting scheduled
 /// macro-regions to those overlapping `targets`.
 pub fn plan_macro_regions_with_targets(
@@ -1121,27 +1053,48 @@ fn maybe_drop_sequential_input_cache(
     }
 }
 
-/// BGZF file reader with a configurable read-ahead buffer, optional concurrency limiter, and I/O counters.
-/// Unix uses positional reads on cached handles; other platforms open a per-reader file handle.
-struct PreadFileReader<'a> {
+/// BGZF file reader with a configurable read-ahead buffer and I/O counters.
+/// Unix uses positional reads on cached handles; other platforms open/clone a per-reader file handle.
+pub(crate) struct PreadFileReader<'a> {
     source: PreadSource<'a>,
     pos: u64,
     buf: Vec<u8>,
     buf_pos: usize,
     buf_len: usize,
     buf_cap: usize,
-    drop_behind: bool,
-    last_dropped_offset: u64,
-    limiter: Option<&'a ReadLimiter>,
     counters: IoCounters,
 }
 
 impl<'a> PreadFileReader<'a> {
-    fn from_sample_with_options(
-        sample: &'a SampleDataset,
-        buf_cap: usize,
-        limiter: Option<&'a ReadLimiter>,
-    ) -> Result<Self> {
+    pub(crate) fn from_file(file: File, buf_cap: usize) -> Self {
+        Self {
+            source: PreadSource::Owned(file, PhantomData),
+            pos: 0,
+            buf: Vec::new(),
+            buf_pos: 0,
+            buf_len: 0,
+            buf_cap: buf_cap.max(4096),
+            counters: IoCounters::default(),
+        }
+    }
+
+    pub(crate) fn from_borrowed_file(file: &'a File, buf_cap: usize) -> io::Result<Self> {
+        #[cfg(unix)]
+        let source = PreadSource::Borrowed(file);
+        #[cfg(not(unix))]
+        let source = PreadSource::Owned(file.try_clone()?, PhantomData);
+        Ok(Self {
+            source,
+            pos: 0,
+            buf: Vec::new(),
+            buf_pos: 0,
+            buf_len: 0,
+            buf_cap: buf_cap.max(4096),
+            counters: IoCounters::default(),
+        })
+    }
+
+    fn from_sample_with_options(sample: &'a SampleDataset, buf_cap: usize) -> Result<Self> {
         #[cfg(unix)]
         let source = match &sample.file {
             Some(f) => PreadSource::Borrowed(f.as_ref()),
@@ -1164,16 +1117,8 @@ impl<'a> PreadFileReader<'a> {
             buf_pos: 0,
             buf_len: 0,
             buf_cap: buf_cap.max(4096),
-            drop_behind: false,
-            last_dropped_offset: 0,
-            limiter,
             counters: IoCounters::default(),
         })
-    }
-
-    #[inline]
-    fn enable_sequential_cache_drop(&mut self) {
-        self.drop_behind = true;
     }
 
     #[inline]
@@ -1181,33 +1126,10 @@ impl<'a> PreadFileReader<'a> {
         std::mem::take(&mut self.counters)
     }
 
-    #[inline]
-    fn buffered_bytes(&self) -> usize {
-        self.buf_len.saturating_sub(self.buf_pos)
-    }
-
-    #[inline]
-    fn cur_buf_remaining(&self) -> usize {
-        self.buf_len.saturating_sub(self.buf_pos)
-    }
-
-    #[inline]
-    fn pos(&self) -> u64 {
-        self.pos
-    }
-
     fn refill_buf(&mut self) -> io::Result<bool> {
         if self.buf_pos < self.buf_len {
             return Ok(true);
         }
-        let _permit = self.limiter.map(|l| {
-            let t_w = Instant::now();
-            let p = l.acquire();
-            let w = t_w.elapsed().as_nanos() as u64;
-            self.counters.wait_ns += w;
-            self.counters.io_stall_ns += w;
-            p
-        });
 
         if self.buf.len() != self.buf_cap {
             self.buf.resize(self.buf_cap, 0);
@@ -1231,16 +1153,6 @@ impl<'a> PreadFileReader<'a> {
         self.counters.io_stall_ns += dt;
         self.counters.pread_calls += 1;
         self.counters.pread_bytes += n as u64;
-        #[cfg(unix)]
-        if self.drop_behind {
-            maybe_drop_sequential_input_cache(
-                self.source.as_file(),
-                &mut self.last_dropped_offset,
-                read_start,
-                n,
-                adaptive_input_drop_interval(self.buf_cap),
-            );
-        }
         self.buf_pos = 0;
         self.buf_len = n;
         Ok(n > 0)
@@ -1263,14 +1175,6 @@ impl Read for PreadFileReader<'_> {
 
         #[cfg(unix)]
         if out.len() >= self.buf_cap {
-            let _permit = self.limiter.map(|l| {
-                let t_w = Instant::now();
-                let p = l.acquire();
-                let w = t_w.elapsed().as_nanos() as u64;
-                self.counters.wait_ns += w;
-                self.counters.io_stall_ns += w;
-                p
-            });
             let read_start = self.pos;
             let t_io = Instant::now();
             let n = pread_once(self.source.as_file(), out, read_start)?;
@@ -1279,15 +1183,6 @@ impl Read for PreadFileReader<'_> {
             self.counters.io_stall_ns += dt;
             self.counters.pread_calls += 1;
             self.counters.pread_bytes += n as u64;
-            if self.drop_behind {
-                maybe_drop_sequential_input_cache(
-                    self.source.as_file(),
-                    &mut self.last_dropped_offset,
-                    read_start,
-                    n,
-                    adaptive_input_drop_interval(self.buf_cap),
-                );
-            }
             self.pos += n as u64;
             return Ok(n);
         }
@@ -1335,9 +1230,6 @@ impl Seek for PreadFileReader<'_> {
                 })?
             }
         };
-        if target < self.pos {
-            self.drop_behind = false;
-        }
         let buf_start = self.pos - (self.buf_pos as u64);
         let buf_end = buf_start + (self.buf_len as u64);
         if self.buf_len > 0 && target >= buf_start && target <= buf_end {
@@ -1476,14 +1368,11 @@ pub fn read_sample_sub_region(
         window_size,
         target_intervals,
         PREAD_BUF_CAP,
-        None,
-        BgzfDecoder::default(),
     )?;
     Ok(windows)
 }
 
-/// Variant of [`read_sample_sub_region`] with configurable read-ahead buffer size,
-/// optional concurrency limiter, BGZF inflation backend, and returned [`IoCounters`].
+/// Variant of [`read_sample_sub_region`] with configurable read-ahead buffer size and returned [`IoCounters`].
 #[allow(clippy::too_many_arguments)]
 pub fn read_sample_sub_region_with_options(
     sample: &SampleDataset,
@@ -1493,8 +1382,6 @@ pub fn read_sample_sub_region_with_options(
     window_size: u32,
     target_intervals: Option<&[TargetInterval]>,
     buf_cap: usize,
-    limiter: Option<&ReadLimiter>,
-    bgzf_decoder: BgzfDecoder,
 ) -> Result<(Vec<(u32, PackedWindowBuffer)>, IoCounters)> {
     let target_intervals = target_intervals.map(|intervals| {
         let mut sorted = intervals.to_vec();
@@ -1532,8 +1419,8 @@ pub fn read_sample_sub_region_with_options(
         return Ok((Vec::new(), IoCounters::default()));
     }
 
-    let pread_reader = PreadFileReader::from_sample_with_options(sample, buf_cap, limiter)?;
-    let mut reader = FastBgzfReader::new_with_decoder(pread_reader, bgzf_decoder);
+    let pread_reader = PreadFileReader::from_sample_with_options(sample, buf_cap)?;
+    let mut reader = FastBgzfReader::new(pread_reader);
     let mut packer = RegionWindowPacker::new(sub_start, sub_end, window_size);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
     let contig_bytes = contig_name.as_bytes();
@@ -1544,7 +1431,7 @@ pub fn read_sample_sub_region_with_options(
 
     // Track the highest virtual position already consumed so coalesced or adjacent chunks
     // never re-parse a line that crossed a chunk boundary.
-    let mut highest_vpos: Option<bgzf::VirtualPosition> = None;
+    let mut highest_vpos: Option<VirtualPosition> = None;
     let mut saw_target_contig = false;
 
     'chunks: for chunk in chunks {
@@ -2353,12 +2240,6 @@ impl RingSampleReader {
     }
 
     #[inline]
-    fn buffered_bytes(&self) -> usize {
-        self.cur_len.saturating_sub(self.cur_pos)
-            + self.shared.slot_ready_bytes[self.slot_idx].load(Ordering::Acquire)
-    }
-
-    #[inline]
     fn cur_buf_remaining(&self) -> usize {
         self.cur_len.saturating_sub(self.cur_pos)
     }
@@ -2519,109 +2400,12 @@ impl Drop for RingSampleReader {
     }
 }
 
-enum StreamByteReader<'a> {
-    Sync(PreadFileReader<'a>),
-    AsyncRing(RingSampleReader),
-}
-
-impl StreamByteReader<'_> {
-    #[inline]
-    fn take_counters(&mut self) -> IoCounters {
-        match self {
-            Self::Sync(r) => r.take_counters(),
-            Self::AsyncRing(r) => r.take_counters(),
-        }
-    }
-
-    #[inline]
-    fn buffered_bytes(&self) -> usize {
-        match self {
-            Self::Sync(r) => r.buffered_bytes(),
-            Self::AsyncRing(r) => r.buffered_bytes(),
-        }
-    }
-
-    #[inline]
-    fn cur_buf_remaining(&self) -> usize {
-        match self {
-            Self::Sync(r) => r.cur_buf_remaining(),
-            Self::AsyncRing(r) => r.cur_buf_remaining(),
-        }
-    }
-
-    #[inline]
-    fn pos(&self) -> u64 {
-        match self {
-            Self::Sync(r) => r.pos(),
-            Self::AsyncRing(r) => r.pos(),
-        }
-    }
-}
-
-impl Read for StreamByteReader<'_> {
-    #[inline]
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Sync(r) => r.read(out),
-            Self::AsyncRing(r) => r.read(out),
-        }
-    }
-}
-
-impl Seek for StreamByteReader<'_> {
-    #[inline]
-    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
-        match self {
-            Self::Sync(r) => r.seek(style),
-            Self::AsyncRing(r) => r.seek(style),
-        }
-    }
-}
-
-impl BufferedByteSource for StreamByteReader<'_> {
-    #[inline]
-    fn fill_compressed_buf(&mut self) -> io::Result<&[u8]> {
-        match self {
-            Self::Sync(r) => r.fill_compressed_buf(),
-            Self::AsyncRing(r) => r.fill_compressed_buf(),
-        }
-    }
-
-    #[inline]
-    fn consume_compressed(&mut self, amt: usize) {
-        match self {
-            Self::Sync(r) => r.consume_compressed(amt),
-            Self::AsyncRing(r) => r.consume_compressed(amt),
-        }
-    }
-}
-
-trait BufferedByteSource: Read + Seek {
+pub(crate) trait BufferedByteSource: Read + Seek {
     fn fill_compressed_buf(&mut self) -> io::Result<&[u8]>;
     fn consume_compressed(&mut self, amt: usize);
 }
 
-/// Backend implementation used to inflate raw DEFLATE payloads inside BGZF frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BgzfDecoder {
-    Libdeflate,
-    #[default]
-    Sirocco,
-}
-
-impl BgzfDecoder {
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Libdeflate => "libdeflate",
-            Self::Sirocco => "sirocco",
-        }
-    }
-}
-
 thread_local! {
-    static BGZF_DECOMPRESSOR: RefCell<libdeflater::Decompressor> =
-        RefCell::new(libdeflater::Decompressor::new());
     static SIROCCO_DECOMPRESSOR: RefCell<Box<sirocco::inflate::Decoder>> =
         RefCell::new(Box::new(sirocco::inflate::Decoder::new(
             sirocco::Format::Deflate,
@@ -2669,7 +2453,6 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool
 fn decode_bgzf_frame_slice(
     frame: &[u8],
     dst_full: &mut [u8; FAST_BGZF_MAX_ISIZE],
-    decoder: BgzfDecoder,
 ) -> io::Result<usize> {
     if frame.len() < FAST_BGZF_MIN_FRAME_SIZE {
         return Err(io::Error::new(
@@ -2688,36 +2471,31 @@ fn decode_bgzf_frame_slice(
         ));
     }
     let dst = &mut dst_full[..isize];
-    let decoded = match decoder {
-        BgzfDecoder::Libdeflate => BGZF_DECOMPRESSOR
-            .with(|cell| cell.borrow_mut().deflate_decompress(cdata, dst))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-        BgzfDecoder::Sirocco => SIROCCO_DECOMPRESSOR.with(|cell| -> io::Result<usize> {
-            let mut dec = cell.borrow_mut();
-            let progress = match dec.decompress(cdata, dst, true) {
-                Ok(p) => p,
-                Err(e) => {
-                    dec.reset();
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, e));
-                }
-            };
-            if !progress.done || progress.consumed != cdata.len() {
+    let decoded = SIROCCO_DECOMPRESSOR.with(|cell| -> io::Result<usize> {
+        let mut dec = cell.borrow_mut();
+        let progress = match dec.decompress(cdata, dst, true) {
+            Ok(p) => p,
+            Err(e) => {
                 dec.reset();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "incomplete or trailing data in BGZF DEFLATE stream",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, e));
             }
-            Ok(progress.output.len())
-        })?,
-    };
+        };
+        if !progress.done || progress.consumed != cdata.len() {
+            dec.reset();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete or trailing data in BGZF DEFLATE stream",
+            ));
+        }
+        Ok(progress.output.len())
+    })?;
     if decoded != isize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "decompressed BGZF block size mismatch",
         ));
     }
-    if libdeflater::crc32(dst) != expected_crc {
+    if crc32fast::hash(dst) != expected_crc {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "BGZF block data checksum mismatch",
@@ -2727,10 +2505,9 @@ fn decode_bgzf_frame_slice(
 }
 
 /// High-throughput BGZF reader using a zero-copy compressed buffer fast path when a full frame
-/// fits inside the source buffer and reusing a single thread-local decompressor (`libdeflater` or `sirocco`).
-struct FastBgzfReader<R> {
+/// fits inside the source buffer and reusing a single thread-local `sirocco` decompressor.
+pub(crate) struct FastBgzfReader<R> {
     inner: R,
-    decoder: BgzfDecoder,
     frame_buf: Vec<u8>,
     uncompressed: Box<[u8; FAST_BGZF_MAX_ISIZE]>,
     uncompressed_pos: usize,
@@ -2740,15 +2517,9 @@ struct FastBgzfReader<R> {
 }
 
 impl<R: BufferedByteSource> FastBgzfReader<R> {
-    #[allow(dead_code)]
-    fn new(inner: R) -> Self {
-        Self::new_with_decoder(inner, BgzfDecoder::default())
-    }
-
-    fn new_with_decoder(inner: R, decoder: BgzfDecoder) -> Self {
+    pub(crate) fn new(inner: R) -> Self {
         Self {
             inner,
-            decoder,
             frame_buf: Vec::with_capacity(65_536),
             uncompressed: Box::new([0u8; FAST_BGZF_MAX_ISIZE]),
             uncompressed_pos: 0,
@@ -2764,17 +2535,17 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
     }
 
     #[inline]
-    fn get_mut(&mut self) -> &mut R {
+    pub(crate) fn get_mut(&mut self) -> &mut R {
         &mut self.inner
     }
 
     #[inline]
-    fn virtual_position(&self) -> bgzf::VirtualPosition {
+    pub(crate) fn virtual_position(&self) -> VirtualPosition {
         if self.uncompressed_pos < self.uncompressed_len {
-            bgzf::VirtualPosition::try_from((self.block_cpos, self.uncompressed_pos as u16))
+            VirtualPosition::try_from((self.block_cpos, self.uncompressed_pos as u16))
                 .expect("BGZF compressed virtual position overflow")
         } else {
-            bgzf::VirtualPosition::try_from((self.next_cpos, 0))
+            VirtualPosition::try_from((self.next_cpos, 0))
                 .expect("BGZF next virtual position overflow")
         }
     }
@@ -2805,11 +2576,8 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
                         ));
                     }
                     if avail.len() >= block_size {
-                        let isize = decode_bgzf_frame_slice(
-                            &avail[..block_size],
-                            &mut self.uncompressed,
-                            self.decoder,
-                        )?;
+                        let isize =
+                            decode_bgzf_frame_slice(&avail[..block_size], &mut self.uncompressed)?;
                         Some((block_size, isize))
                     } else {
                         None
@@ -2846,12 +2614,9 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
                     ));
                 }
                 self.frame_buf.resize(bs, 0);
-                self.inner.read_exact(&mut self.frame_buf[FAST_BGZF_HEADER_SIZE..bs])?;
-                let isz = decode_bgzf_frame_slice(
-                    &self.frame_buf[..bs],
-                    &mut self.uncompressed,
-                    self.decoder,
-                )?;
+                self.inner
+                    .read_exact(&mut self.frame_buf[FAST_BGZF_HEADER_SIZE..bs])?;
+                let isz = decode_bgzf_frame_slice(&self.frame_buf[..bs], &mut self.uncompressed)?;
                 (bs, isz)
             };
 
@@ -2866,7 +2631,7 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
     }
 
     #[inline]
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+    pub(crate) fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.uncompressed_pos >= self.uncompressed_len {
             self.read_next_nonempty_block()?;
         }
@@ -2874,7 +2639,7 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
     }
 
     #[inline]
-    fn fill_buf_with_vpos(&mut self) -> io::Result<(&[u8], bgzf::VirtualPosition)> {
+    fn fill_buf_with_vpos(&mut self) -> io::Result<(&[u8], VirtualPosition)> {
         if self.uncompressed_pos >= self.uncompressed_len {
             self.read_next_nonempty_block()?;
         }
@@ -2886,11 +2651,11 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
     }
 
     #[inline]
-    fn consume(&mut self, amt: usize) {
+    pub(crate) fn consume(&mut self, amt: usize) {
         self.uncompressed_pos = (self.uncompressed_pos + amt).min(self.uncompressed_len);
     }
 
-    fn seek(&mut self, pos: bgzf::VirtualPosition) -> io::Result<bgzf::VirtualPosition> {
+    pub(crate) fn seek(&mut self, pos: VirtualPosition) -> io::Result<VirtualPosition> {
         let (cpos, upos) = pos.into();
         self.inner.seek(SeekFrom::Start(cpos))?;
         self.block_cpos = cpos;
@@ -2937,11 +2702,9 @@ impl<R: BufferedByteSource> BufRead for FastBgzfReader<R> {
     }
 }
 
-enum StreamReader<'a> {
-    Unopened {
-        next_vpos: Option<bgzf::VirtualPosition>,
-    },
-    Open(FastBgzfReader<StreamByteReader<'a>>),
+enum StreamReader {
+    Unopened,
+    Open(FastBgzfReader<RingSampleReader>),
     Eof,
 }
 
@@ -3178,13 +2941,9 @@ fn dispatch_line_with_eol(
 /// Persistent sequential BGZF stream cursor per sample for whole-genome passes,
 /// avoiding per-batch backward seeks and keeping large stripe-aligned reads forward-only.
 pub struct SampleStreamState<'a> {
-    sample: &'a SampleDataset,
     sample_idx: usize,
-    buf_cap: usize,
-    limiter: Option<&'a ReadLimiter>,
-    ring: Option<&'a RingPrefetcher>,
-    bgzf_decoder: BgzfDecoder,
-    reader: StreamReader<'a>,
+    ring: &'a RingPrefetcher,
+    reader: StreamReader,
     last_consumed_pos: u64,
     pending: Option<PendingRecord>,
     carryover_ref_blocks: Vec<(String, RefBlock)>,
@@ -3196,29 +2955,11 @@ pub struct SampleStreamState<'a> {
 }
 
 impl<'a> SampleStreamState<'a> {
-    pub fn new(
-        sample: &'a SampleDataset,
-        buf_cap: usize,
-        limiter: Option<&'a ReadLimiter>,
-    ) -> Self {
-        Self::new_with_ring(sample, sample.sample_id as usize, buf_cap, limiter, None)
-    }
-
-    pub fn new_with_ring(
-        sample: &'a SampleDataset,
-        sample_idx: usize,
-        buf_cap: usize,
-        limiter: Option<&'a ReadLimiter>,
-        ring: Option<&'a RingPrefetcher>,
-    ) -> Self {
+    pub fn new(sample_idx: usize, ring: &'a RingPrefetcher) -> Self {
         Self {
-            sample,
             sample_idx,
-            buf_cap,
-            limiter,
             ring,
-            bgzf_decoder: BgzfDecoder::default(),
-            reader: StreamReader::Unopened { next_vpos: None },
+            reader: StreamReader::Unopened,
             last_consumed_pos: 0,
             pending: None,
             carryover_ref_blocks: Vec::new(),
@@ -3227,23 +2968,6 @@ impl<'a> SampleStreamState<'a> {
             parser_state: SampleParserState::default(),
             ref_block_cap_hint: 0,
             variant_cap_hint: 0,
-        }
-    }
-
-    pub fn with_bgzf_decoder(mut self, decoder: BgzfDecoder) -> Self {
-        self.bgzf_decoder = decoder;
-        self
-    }
-
-    /// Returns true if this stream reads from the async ring prefetcher.
-    #[inline]
-    pub fn is_ring_backed(&self) -> bool {
-        match &self.reader {
-            StreamReader::Open(r) => matches!(r.get_ref(), StreamByteReader::AsyncRing(_)),
-            StreamReader::Unopened { next_vpos } => {
-                next_vpos.is_none() && self.sample.file.is_some() && self.ring.is_some()
-            }
-            StreamReader::Eof => false,
         }
     }
 
@@ -3258,7 +2982,7 @@ impl<'a> SampleStreamState<'a> {
     pub fn cur_buf_remaining(&self) -> usize {
         match &self.reader {
             StreamReader::Open(r) => r.get_ref().cur_buf_remaining(),
-            StreamReader::Unopened { .. } | StreamReader::Eof => 0,
+            StreamReader::Unopened | StreamReader::Eof => 0,
         }
     }
 
@@ -3267,27 +2991,7 @@ impl<'a> SampleStreamState<'a> {
     pub fn total_bytes_consumed(&self) -> u64 {
         match &self.reader {
             StreamReader::Open(r) => r.get_ref().pos(),
-            StreamReader::Unopened { .. } | StreamReader::Eof => self.last_consumed_pos,
-        }
-    }
-
-    /// Returns the compressed bytes currently buffered in memory without requiring an OS read.
-    /// Returns `usize::MAX` for EOF streams so they are scheduled last.
-    #[inline]
-    pub fn buffered_bytes(&self) -> usize {
-        match &self.reader {
-            StreamReader::Open(reader) => reader.get_ref().buffered_bytes(),
-            StreamReader::Unopened { next_vpos } => {
-                if next_vpos.is_none()
-                    && self.sample.file.is_some()
-                    && let Some(ring) = self.ring
-                {
-                    ring.slot_buffered_bytes(self.sample_idx)
-                } else {
-                    0
-                }
-            }
-            StreamReader::Eof => usize::MAX,
+            StreamReader::Unopened | StreamReader::Eof => self.last_consumed_pos,
         }
     }
 
@@ -3389,28 +3093,8 @@ impl<'a> SampleStreamState<'a> {
             StreamReader::Eof => {
                 return Ok((packer.into_non_empty_windows(), IoCounters::default()));
             }
-            StreamReader::Unopened { next_vpos } => {
-                let vpos = *next_vpos;
-                let byte_reader = if vpos.is_none()
-                    && self.sample.file.is_some()
-                    && let Some(ring) = self.ring
-                {
-                    StreamByteReader::AsyncRing(ring.open_sample(self.sample_idx))
-                } else {
-                    let mut pread = PreadFileReader::from_sample_with_options(
-                        self.sample,
-                        self.buf_cap,
-                        self.limiter,
-                    )?;
-                    if vpos.is_none() {
-                        pread.enable_sequential_cache_drop();
-                    }
-                    StreamByteReader::Sync(pread)
-                };
-                let mut reader = FastBgzfReader::new_with_decoder(byte_reader, self.bgzf_decoder);
-                if let Some(pos) = vpos {
-                    reader.seek(pos)?;
-                }
+            StreamReader::Unopened => {
+                let reader = FastBgzfReader::new(self.ring.open_sample(self.sample_idx));
                 self.reader = StreamReader::Open(reader);
             }
             StreamReader::Open(_) => {}
@@ -3574,17 +3258,12 @@ impl<'a> SampleStreamState<'a> {
             reader.consume(avail_len);
         }
 
-        // Step E: Collect I/O counters and retire EOF streams or uncached file handles.
+        // Step E: Collect I/O counters and retire EOF streams.
         let consumed_pos = reader.get_ref().pos();
         let counters = reader.get_mut().take_counters();
         self.last_consumed_pos = consumed_pos;
         if hit_eof {
             self.reader = StreamReader::Eof;
-        } else if self.sample.file.is_none() {
-            let vpos = reader.virtual_position();
-            self.reader = StreamReader::Unopened {
-                next_vpos: Some(vpos),
-            };
         }
 
         let windows = packer.into_non_empty_windows();
@@ -3679,28 +3358,47 @@ pub fn read_sample_macro_region(
     )
 }
 
-/// Utility helper to write a BGZF-compressed `.g.vcf.gz` file and its `.tbi` Tabix index
-/// from raw VCF text. Used for testing and self-contained fixture creation.
-pub fn write_indexed_gvcf_from_str(vcf_gz_path: &Path, vcf_text: &str) -> Result<()> {
+#[cfg(test)]
+pub(crate) fn write_indexed_gvcf_from_str(vcf_gz_path: &Path, vcf_text: &str) -> Result<()> {
+    use crate::writer::{
+        BGZF_EOF_BLOCK, DEFAULT_BGZF_COMPRESSION_LEVEL, compress_bgzf_chunk_with_level,
+    };
     use std::io::Write;
 
-    let file = File::create(vcf_gz_path)
+    let mut file = File::create(vcf_gz_path)
         .with_context(|| format!("failed to create {}", vcf_gz_path.display()))?;
-    let mut writer = bgzf::io::Writer::new(file);
     let mut indexer = tabix::index::Indexer::default();
     indexer.set_header(csi::binning_index::index::header::Builder::vcf().build());
+
+    let mut cpos = 0u64;
+    let mut block_buf = Vec::with_capacity(32 * 1024);
+    let flush_block = |file: &mut File, buf: &mut Vec<u8>, cpos: &mut u64| -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let gz = compress_bgzf_chunk_with_level(buf, DEFAULT_BGZF_COMPRESSION_LEVEL)?;
+        file.write_all(&gz)?;
+        *cpos += gz.len() as u64;
+        buf.clear();
+        Ok(())
+    };
 
     for raw_line in vcf_text.lines() {
         let line = raw_line.trim_end_matches('\r');
         if line.is_empty() {
             continue;
         }
-        let start_vpos = writer.virtual_position();
-        writer.write_all(line.as_bytes())?;
-        writer.write_all(b"\n")?;
-        let end_vpos = writer.virtual_position();
+        if block_buf.len() + line.len() + 1 > 32 * 1024 {
+            flush_block(&mut file, &mut block_buf, &mut cpos)?;
+        }
+        let start_upos = block_buf.len() as u16;
+        block_buf.extend_from_slice(line.as_bytes());
+        block_buf.push(b'\n');
+        let end_upos = block_buf.len() as u16;
 
         if !line.starts_with('#') {
+            let start_vpos = VirtualPosition::try_from((cpos, start_upos))?;
+            let end_vpos = VirtualPosition::try_from((cpos, end_upos))?;
             let fields: Vec<&str> = line.split('\t').collect();
             if fields.len() >= 8 {
                 let chrom = fields[0];
@@ -3710,10 +3408,10 @@ pub fn write_indexed_gvcf_from_str(vcf_gz_path: &Path, vcf_text: &str) -> Result
 
                 let mut end_pos = pos + ref_len.saturating_sub(1);
                 for token in info.split(';') {
-                    if let Some(end_str) = token.strip_prefix("END=") {
-                        if let Ok(parsed_end) = end_str.parse::<usize>() {
-                            end_pos = parsed_end.max(pos);
-                        }
+                    if let Some(end_str) = token.strip_prefix("END=")
+                        && let Ok(parsed_end) = end_str.parse::<usize>()
+                    {
+                        end_pos = parsed_end.max(pos);
                     }
                 }
 
@@ -3724,7 +3422,9 @@ pub fn write_indexed_gvcf_from_str(vcf_gz_path: &Path, vcf_text: &str) -> Result
         }
     }
 
-    writer.finish()?;
+    flush_block(&mut file, &mut block_buf, &mut cpos)?;
+    file.write_all(&BGZF_EOF_BLOCK)?;
+    file.flush()?;
 
     let index = indexer.build();
     let mut tbi_os = vcf_gz_path.as_os_str().to_os_string();
@@ -3738,6 +3438,7 @@ pub fn write_indexed_gvcf_from_str(vcf_gz_path: &Path, vcf_text: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noodles::bgzf;
     use tempfile::tempdir;
 
     #[test]
@@ -3764,7 +3465,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         assert_eq!(meta.contigs[0].length, Some(250_000));
 
         // Plan macro-regions with 200kb macro-region and 100kb micro-windows
-        let regions = plan_macro_regions(&meta.contigs, 200_000, 100_000);
+        let regions = plan_macro_regions_with_targets(&meta.contigs, 200_000, 100_000, None);
         assert_eq!(regions.len(), 3); // chr1: 1..=200000, chr1: 200001..=250000, chr2: 1..=100000
 
         // Query first macro-region on chr1 (1..=200000), which has two 100kb windows (win 0 and win 1)
@@ -4287,15 +3988,12 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
             }
         }
 
-        for decoder in [BgzfDecoder::Libdeflate, BgzfDecoder::Sirocco] {
-            let mut straddle_reader = FastBgzfReader::new_with_decoder(
-                SmallChunkSource {
-                    data: raw_bgzf.clone(),
-                    pos: 0,
-                    max_chunk: 25,
-                },
-                decoder,
-            );
+        {
+            let mut straddle_reader = FastBgzfReader::new(SmallChunkSource {
+                data: raw_bgzf.clone(),
+                pos: 0,
+                max_chunk: 25,
+            });
             let mut straddle_vpos = Vec::new();
             let mut straddle_out = Vec::new();
             loop {
@@ -4321,10 +4019,10 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                 file: Some(Arc::new(File::open(&bgzf_path)?)),
                 provenance: SampleCallerProvenance::default(),
             };
-            let mut pread_bgzf = FastBgzfReader::new_with_decoder(
-                PreadFileReader::from_sample_with_options(&sample, 256 * 1024, None)?,
-                decoder,
-            );
+            let mut pread_bgzf = FastBgzfReader::new(PreadFileReader::from_sample_with_options(
+                &sample,
+                256 * 1024,
+            )?);
             let mut pread_out = Vec::new();
             pread_bgzf.read_to_end(&mut pread_out)?;
             assert_eq!(pread_out, payload);
@@ -4352,7 +4050,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
 
             // RingPrefetcher + FastBgzfReader path
             let ring = RingPrefetcher::new(std::slice::from_ref(&sample), 64 * 1024, 2, 1)?;
-            let mut ring_bgzf = FastBgzfReader::new_with_decoder(ring.open_sample(0), decoder);
+            let mut ring_bgzf = FastBgzfReader::new(ring.open_sample(0));
             let mut ring_out = Vec::new();
             ring_bgzf.read_to_end(&mut ring_out)?;
             assert_eq!(ring_out, payload);
@@ -4360,27 +4058,21 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
             // CRC32 corruption detection + reusable thread-local recovery
             let mut corrupt = raw_bgzf.clone();
             corrupt[30] ^= 0xff;
-            let mut bad_reader = FastBgzfReader::new_with_decoder(
-                SmallChunkSource {
-                    data: corrupt,
-                    pos: 0,
-                    max_chunk: 1024 * 1024,
-                },
-                decoder,
-            );
+            let mut bad_reader = FastBgzfReader::new(SmallChunkSource {
+                data: corrupt,
+                pos: 0,
+                max_chunk: 1024 * 1024,
+            });
             let mut sink = Vec::new();
             let err = bad_reader.read_to_end(&mut sink).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
             // Verify valid decode immediately after an error still succeeds on same thread
-            let mut ok_after_err = FastBgzfReader::new_with_decoder(
-                SmallChunkSource {
-                    data: raw_bgzf.clone(),
-                    pos: 0,
-                    max_chunk: 1024 * 1024,
-                },
-                decoder,
-            );
+            let mut ok_after_err = FastBgzfReader::new(SmallChunkSource {
+                data: raw_bgzf.clone(),
+                pos: 0,
+                max_chunk: 1024 * 1024,
+            });
             let mut recovered = Vec::new();
             ok_after_err.read_to_end(&mut recovered)?;
             assert_eq!(recovered, payload);
