@@ -510,6 +510,40 @@ impl MemLogCache {
     }
 }
 
+struct VerboseLogGate {
+    last_log: Option<Instant>,
+    last_bucket_5pct: i16,
+}
+
+impl VerboseLogGate {
+    fn new() -> Self {
+        Self {
+            last_log: None,
+            last_bucket_5pct: -1,
+        }
+    }
+
+    fn should_log_at(&mut self, idx: usize, total: usize, pct: f64, now: Instant) -> bool {
+        let bucket = (pct / 5.0).floor() as i16;
+        let emit = idx == 0
+            || idx + 1 >= total
+            || total <= 20
+            || bucket > self.last_bucket_5pct
+            || self
+                .last_log
+                .is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_secs(10));
+        if emit {
+            self.last_log = Some(now);
+            self.last_bucket_5pct = self.last_bucket_5pct.max(bucket);
+        }
+        emit
+    }
+
+    fn should_log(&mut self, idx: usize, total: usize, pct: f64) -> bool {
+        self.should_log_at(idx, total, pct, Instant::now())
+    }
+}
+
 fn describe_batch_regions(batch_regions: &[MacroRegion]) -> String {
     let Some(first) = batch_regions.first() else {
         return "(empty)".to_string();
@@ -2038,11 +2072,13 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         };
 
         let mut mem_log = MemLogCache::new();
+        let mut verbose_gate = VerboseLogGate::new();
         let process_in_memory_batch = |ingested: IngestedBatch,
                                        ingest_wait_secs: f64,
                                        batch_writer: &mut BatchWriter<'_, '_>,
                                        acc: &mut PipelineAccumulators,
-                                       mem_log: &mut MemLogCache|
+                                       mem_log: &mut MemLogCache,
+                                       verbose_gate: &mut VerboseLogGate|
          -> Result<bool> {
             let IngestedBatch {
                 batch_idx,
@@ -2064,7 +2100,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 0.0
             };
 
-            if config.verbose {
+            if config.verbose && (batch_idx == 0 || total_batches <= 20) {
                 let active_windows = (0..num_slots)
                     .filter(|&i| slot_has_variants[i] && slots[i].overlaps_targets)
                     .count();
@@ -2320,27 +2356,32 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 } else {
                     100.0
                 };
-                eprintln!(
-                    "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Completed {}: geno={:.2}s (unify_max={:.0}ms, slices={}), write_wait={:.2}s (q={}/{}, prev_writer={:.1}ms (idx={:.1} write={:.1} reclaim={:.1})) | +{} sites (total: {} sites){}",
-                    batch_idx + 1,
-                    total_batches,
-                    pct_after,
-                    pipeline_start.elapsed().as_secs_f64(),
-                    batch_desc,
-                    batch_geno_secs,
-                    unify_max_ms,
-                    total_slices,
-                    write_wait_secs,
-                    writer_q,
-                    ASYNC_WRITER_QUEUE_DEPTH,
-                    last_writer_timing.total_us() as f64 / 1000.0,
-                    last_writer_timing.idx_us as f64 / 1000.0,
-                    last_writer_timing.write_us as f64 / 1000.0,
-                    last_writer_timing.reclaim_us as f64 / 1000.0,
-                    batch_sites,
-                    acc.total_variant_sites,
-                    mem_log.get(batch_idx + 1 == total_batches),
-                );
+                if verbose_gate.should_log(batch_idx, total_batches, pct_after) {
+                    eprintln!(
+                        "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Completed {}: ingest={:.2}s (wait={:.2}s, {}), geno={:.2}s (unify_max={:.0}ms, slices={}), write_wait={:.2}s (q={}/{}, prev_writer={:.1}ms (idx={:.1} write={:.1} reclaim={:.1})) | +{} sites (total: {} sites){}",
+                        batch_idx + 1,
+                        total_batches,
+                        pct_after,
+                        pipeline_start.elapsed().as_secs_f64(),
+                        batch_desc,
+                        ingest_stats.ingest_wall_secs,
+                        ingest_wait_secs,
+                        format_ingest_diagnostics(&ingest_stats),
+                        batch_geno_secs,
+                        unify_max_ms,
+                        total_slices,
+                        write_wait_secs,
+                        writer_q,
+                        ASYNC_WRITER_QUEUE_DEPTH,
+                        last_writer_timing.total_us() as f64 / 1000.0,
+                        last_writer_timing.idx_us as f64 / 1000.0,
+                        last_writer_timing.write_us as f64 / 1000.0,
+                        last_writer_timing.reclaim_us as f64 / 1000.0,
+                        batch_sites,
+                        acc.total_variant_sites,
+                        mem_log.get(batch_idx + 1 == total_batches),
+                    );
+                }
             }
             Ok(true)
         };
@@ -2417,6 +2458,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 &mut batch_writer,
                 &mut acc,
                 &mut mem_log,
+                &mut verbose_gate,
             ) {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -2663,6 +2705,7 @@ fn run_pvcf_update_pipeline(
     let has_any_existing_gvcf = existing_gvcfs.iter().any(|g| g.is_some());
     let mut cached_contig_ploidy: Option<(u16, ContigPloidyContext, ContigPloidyContext)> = None;
     let total_regions = macro_regions.len();
+    let mut verbose_gate = VerboseLogGate::new();
 
     if config.verbose {
         eprintln!(
@@ -2681,7 +2724,7 @@ fn run_pvcf_update_pipeline(
         } else {
             0.0
         };
-        if config.verbose {
+        if config.verbose && (reg_idx == 0 || total_regions <= 20) {
             eprintln!(
                 "[globster] [region {}/{} | {:.1}% | +{:.1}s] {}:{}..{} — reading pVCF & new samples...",
                 reg_idx + 1,
@@ -2831,7 +2874,7 @@ fn run_pvcf_update_pipeline(
         }
         ingest_parse_secs += t_sparse.elapsed().as_secs_f64();
 
-        if config.verbose {
+        if config.verbose && (reg_idx == 0 || total_regions <= 20) {
             eprintln!(
                 "[globster] [region {}/{} | {:.1}% | +{:.1}s] {}:{}..{} — {} dirty interval(s); genotyping & encoding...",
                 reg_idx + 1,
@@ -2985,18 +3028,21 @@ fn run_pvcf_update_pipeline(
             } else {
                 100.0
             };
-            eprintln!(
-                "[globster] [region {}/{} | {:.1}% | +{:.1}s] Completed {}:{}..{} | +{} sites (total: {} sites)",
-                reg_idx + 1,
-                total_regions,
-                pct_after,
-                pvcf_start.elapsed().as_secs_f64(),
-                region.contig_name,
-                region.start,
-                region.end,
-                region_sites,
-                total_variant_sites
-            );
+            if verbose_gate.should_log(reg_idx, total_regions, pct_after) {
+                eprintln!(
+                    "[globster] [region {}/{} | {:.1}% | +{:.1}s] Completed {}:{}..{} (dirty={}) | +{} sites (total: {} sites)",
+                    reg_idx + 1,
+                    total_regions,
+                    pct_after,
+                    pvcf_start.elapsed().as_secs_f64(),
+                    region.contig_name,
+                    region.start,
+                    region.end,
+                    macro_dirty_intervals.len(),
+                    region_sites,
+                    total_variant_sites
+                );
+            }
         }
     }
 
@@ -5231,5 +5277,21 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn test_verbose_log_gate_throttles_large_batches_and_keeps_small_runs_full() {
+        let t0 = Instant::now();
+        let mut small = VerboseLogGate::new();
+        assert!((0..10).all(|i| small.should_log_at(i, 10, (i + 1) as f64 * 10.0, t0)));
+
+        let mut large = VerboseLogGate::new();
+        assert!(large.should_log_at(0, 1000, 0.1, t0));
+        assert!(!large.should_log_at(1, 1000, 0.2, t0 + std::time::Duration::from_secs(1)));
+        assert!(!large.should_log_at(48, 1000, 4.9, t0 + std::time::Duration::from_secs(9)));
+        assert!(large.should_log_at(49, 1000, 5.0, t0 + std::time::Duration::from_secs(9)));
+        assert!(!large.should_log_at(50, 1000, 5.1, t0 + std::time::Duration::from_secs(11)));
+        assert!(large.should_log_at(51, 1000, 5.2, t0 + std::time::Duration::from_secs(19)));
+        assert!(large.should_log_at(999, 1000, 100.0, t0 + std::time::Duration::from_secs(20)));
     }
 }
