@@ -1880,34 +1880,55 @@ fn shrink_excess_bgzf_capacity(bytes: &mut Vec<u8>) {
     }
 }
 
+struct RecordBgzfSink<'a> {
+    enc: &'a mut DirectBgzfEncoder,
+    bytes: &'a mut Vec<u8>,
+    index_entries: &'a mut Vec<WindowIndexEntry>,
+}
+
+impl RecordBgzfSink<'_> {
+    #[inline(always)]
+    fn emit(
+        &mut self,
+        start_pos: u32,
+        end_pos: u32,
+        format_fn: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<()> {
+        let (local_start_vpos, local_end_vpos) =
+            self.enc.write_record_and_vpos(self.bytes, format_fn)?;
+        self.index_entries.push(WindowIndexEntry {
+            start_pos,
+            end_pos,
+            local_start_vpos,
+            local_end_vpos,
+        });
+        Ok(())
+    }
+}
+
+#[inline]
 fn encode_bgzf_record_stream(
     output_format: OutputFormat,
     compression_level: u8,
     site_cap: usize,
     num_samples: usize,
-    drive: impl FnOnce(&mut dyn FnMut(&mut dyn FnMut(&mut Vec<u8>), u32, u32) -> Result<()>) -> Result<usize>,
+    drive: impl FnOnce(&mut RecordBgzfSink<'_>) -> Result<usize>,
 ) -> Result<(usize, EncodedWindowChunk)> {
     let is_bcf = output_format == OutputFormat::Bcf;
     let approx_rec_len = 64 + num_samples * if is_bcf { 20 } else { 28 };
     let mut index_entries = Vec::with_capacity(site_cap);
     let mut bytes = Vec::with_capacity(site_cap.max(1) * approx_rec_len / 6 + 1024);
     let site_count = with_direct_bgzf_encoder(compression_level, |enc| {
-        let mut sink = |format_fn: &mut dyn FnMut(&mut Vec<u8>), start_pos: u32, end_pos: u32| {
-            let (local_start_vpos, local_end_vpos) =
-                enc.write_record_and_vpos(&mut bytes, format_fn)?;
-            index_entries.push(WindowIndexEntry {
-                start_pos,
-                end_pos,
-                local_start_vpos,
-                local_end_vpos,
-            });
-            Ok(())
+        let mut sink = RecordBgzfSink {
+            enc,
+            bytes: &mut bytes,
+            index_entries: &mut index_entries,
         };
         let count = drive(&mut sink)?;
         if count == 0 {
             return Ok(0);
         }
-        enc.finish_chunk(&mut bytes)?;
+        sink.enc.finish_chunk(sink.bytes)?;
         Ok(count)
     })?;
     if site_count == 0 {
@@ -1948,7 +1969,7 @@ pub fn encode_indexed_window_records_for_format_with_options(
         |sink| {
             for (i, rec) in records.iter().enumerate() {
                 let seq_id = base_seq_id.saturating_add(i as u64);
-                let mut format_fn = |buf: &mut Vec<u8>| {
+                sink.emit(rec.site.pos, rec.site.end_pos(), |buf| {
                     if output_format == OutputFormat::Bcf {
                         format_bcf_site_record_with_options(
                             contig_id,
@@ -1962,8 +1983,7 @@ pub fn encode_indexed_window_records_for_format_with_options(
                     } else {
                         format_site_record_with_id(contig_name, rec, id_mode, seq_id, buf);
                     }
-                };
-                sink(&mut format_fn, rec.site.pos, rec.site.end_pos())?;
+                })?;
             }
             Ok(records.len())
         },
@@ -2130,7 +2150,7 @@ pub(crate) fn encode_site_slice_indexed_for_format<A: FormatAggregator>(
                 |rec| {
                     let seq_id = cur_seq_id;
                     cur_seq_id = cur_seq_id.saturating_add(1);
-                    let mut format_fn = |buf: &mut Vec<u8>| {
+                    sink.emit(rec.site.pos, rec.site.end_pos(), |buf| {
                         if output_format == OutputFormat::Bcf {
                             format_bcf_site_record_with_options(
                                 contig_id,
@@ -2144,8 +2164,7 @@ pub(crate) fn encode_site_slice_indexed_for_format<A: FormatAggregator>(
                         } else {
                             format_site_record_with_id(contig_name, rec, id_mode, seq_id, buf);
                         }
-                    };
-                    sink(&mut format_fn, rec.site.pos, rec.site.end_pos())
+                    })
                 },
             )
         },

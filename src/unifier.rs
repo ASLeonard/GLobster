@@ -412,7 +412,7 @@ pub fn unify_window_sites_with_carriers(
             });
         }
 
-        flat_records.sort_by_key(|r| r.rel_pos);
+        flat_records.sort_unstable_by_key(|r| (r.rel_pos, r.s_idx, r.v_idx));
 
         let est_sites = flat_records.len().min(4096);
         let mut unified_sites = Vec::with_capacity(est_sites);
