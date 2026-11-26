@@ -52,7 +52,7 @@
 | Flag | Description | Default |
 | :--- | :--- | :--- |
 | `--io-mode <MODE>` | Input strategy: `auto` (sequential whole-genome stream if monotonic, else indexed), `stream`, or `indexed` | `auto` |
-| `--read-buffer-kb <KIB>` | Per-sample sequential read block size in KiB | `2048` in stream mode (unless `--memory-budget` scales down); `64` in indexed mode |
+| `--read-buffer-kb <KIB>` | Per-sample sequential read block size in KiB | `4096` in stream mode (unless `--memory-budget` scales down); `64` in indexed mode |
 | `--no-adaptive-io` | Disable adaptive streaming I/O concurrency (pins ring readers to `min(threads, samples)`) | Adaptive enabled |
-| `--read-ahead-blocks <N>` | Per-sample async read-ahead ring buffer depth in blocks (`0` = disabled/synchronous) | `2` in stream mode (unless `--memory-budget` scales down) |
+| `--read-ahead-blocks <N>` | Per-sample async read-ahead ring buffer depth in blocks (`0` = disabled/synchronous) | `1` in stream mode (unless `--memory-budget` scales down) |
 | `--compression-level`, `--compress-level <LEVEL>` | BGZF output compression level (`0` = uncompressed BGZF, `1` = fastest, `4` = fast default, `6` = zlib default, up to `9` via `sirocco` DEFLATE) | `4` |

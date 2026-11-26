@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Replaced `build-zen4` / `[profile.zen4]` with default `x86-64-v3` (AVX2/BMI2/FMA) `rustflags` for `x86_64` targets in `.cargo/config.toml` plus a `cargo build-portable` fallback alias for pre-AVX2 CPUs, documented `target-cpu=native` local builds, and documented node-local `$TMPDIR`/`/tmp` binary staging for Lustre/GPFS/NFS jobs.
 
 ### Changed
+- **Default `4096 KiB × 1` Streaming Ring Buffer (`src/lib.rs`, `src/main.rs`)**:
+  - Updated default streaming ring parameters from `2048 KiB × 2` (`6 MiB/sample`) to `4096 KiB × 1` (`8 MiB/sample`) and raised the budgeted `buf_cap` ceiling to `4096 KiB`, reducing Lustre/storage RPC counts and pread latency while keeping per-sample ring memory bounded.
+- **Throttled `-v` Batch & Region Logging (`src/lib.rs`)**:
+  - Added `VerboseLogGate` so large `-v` runs (`> 20` batches/regions) log progress at the first/last items, 5% milestones, and `>= 10 s` intervals instead of emitting thousands of lines.
 - **Adaptive Streaming I/O Enabled by Default (`src/lib.rs`, `src/main.rs`)**:
   - Enabled `AdaptiveIoController` (`adaptive_io: true`) by default and replaced `--adaptive-io` with the `--no-adaptive-io` opt-out flag.
 - **Streamlined Execution & Compaction (`-16.4%` Prod LOC, `-58.5%` Cargo Packages)**:

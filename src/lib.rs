@@ -67,14 +67,14 @@ pub enum IoMode {
 pub struct IoConfig {
     /// Input reading strategy (`Auto`, `Stream`, or `Indexed`).
     pub mode: IoMode,
-    /// Per-sample sequential read buffer size in KiB (`None` = auto: 2048 KiB in stream mode,
-    /// or stripe-aligned power-of-two in `64..=2048 KiB` when `memory_budget_bytes` is set; `64 KiB` in indexed mode).
+    /// Per-sample sequential read buffer size in KiB (`None` = auto: 4096 KiB in stream mode,
+    /// or stripe-aligned power-of-two in `64..=4096 KiB` when `memory_budget_bytes` is set; `64 KiB` in indexed mode).
     pub read_buffer_kb: Option<usize>,
     /// Adaptive streaming I/O concurrency (`true` = start at `min(threads, samples)` and lazily spawn
     /// additional readers up to `samples` while throughput improves; `false` = fixed `min(threads, samples)`).
     pub adaptive_io: bool,
     /// Per-sample asynchronous read-ahead ring buffer depth in blocks of `read_buffer_kb`
-    /// (`None` = auto: `2` blocks in stream mode, or scaled within `memory_budget_bytes` when set; `Some(0)` = indexed path).
+    /// (`None` = auto: `1` block in stream mode, or scaled within `memory_budget_bytes` when set; `Some(0)` = indexed path).
     pub read_ahead_blocks: Option<usize>,
     /// BGZF output compression level (`0` = uncompressed BGZF, `1` = fastest, `4` = fast default, up to `9`).
     pub compression_level: u8,
@@ -274,8 +274,8 @@ const fn floor_pow2(v: usize) -> usize {
     }
 }
 
-/// Pure helper computing stripe-aligned `buf_cap` (`2048 KiB` default, or power-of-two in
-/// `64 KiB..=2048 KiB` under a `--memory-budget`) and `read_ahead_blocks` (`0..=4`).
+/// Pure helper computing stripe-aligned `buf_cap` (`4096 KiB` default, or power-of-two in
+/// `64 KiB..=4096 KiB` under a `--memory-budget`) and `read_ahead_blocks` (`0..=4`).
 #[inline]
 pub fn auto_stream_io_params_with_budget(
     num_samples: usize,
@@ -294,11 +294,11 @@ pub fn auto_stream_io_params_with_budget(
 
     let Some(budget) = memory_budget_bytes else {
         return AutoStreamIoParams {
-            buf_cap: override_buf_kb.map_or(2 * 1024 * 1024, |kb| kb.max(4) * 1024),
+            buf_cap: override_buf_kb.map_or(4 * 1024 * 1024, |kb| kb.max(4) * 1024),
             read_ahead_blocks: if !has_cached_fds {
                 0
             } else {
-                override_read_ahead.unwrap_or(2)
+                override_read_ahead.unwrap_or(1)
             },
         };
     };
@@ -316,10 +316,10 @@ pub fn auto_stream_io_params_with_budget(
         if per_sample_budget < 128 * 1024 {
             64 * 1024
         } else {
-            floor_pow2((per_sample_budget / 2).clamp(64 * 1024, 2 * 1024 * 1024))
+            floor_pow2((per_sample_budget / 2).clamp(64 * 1024, 4 * 1024 * 1024))
         }
     } else {
-        floor_pow2(per_sample_budget.clamp(64 * 1024, 2 * 1024 * 1024))
+        floor_pow2(per_sample_budget.clamp(64 * 1024, 4 * 1024 * 1024))
     };
 
     let read_ahead_blocks = if !has_cached_fds {
@@ -330,7 +330,7 @@ pub fn auto_stream_io_params_with_budget(
         0
     } else {
         let fit_ra = (per_sample_budget / buf_cap).saturating_sub(1);
-        let max_ra = (4 * 1024 * 1024 / buf_cap).clamp(2, 4);
+        let max_ra = (4 * 1024 * 1024 / buf_cap).clamp(1, 4);
         fit_ra.clamp(1, max_ra)
     };
 
@@ -4453,13 +4453,13 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
             Some(256 * GIB),
         ];
 
-        // Unthrottled default (budget = None) always picks stripe-aligned 2 MiB x ra=2 across cohorts
+        // Unthrottled default (budget = None) always picks stripe-aligned 4 MiB x ra=1 across cohorts
         for &n in &cohorts {
             assert_eq!(
                 auto_stream_io_params_with_budget(n, true, true, None, None, None),
                 AutoStreamIoParams {
-                    buf_cap: 2 * MIB,
-                    read_ahead_blocks: 2,
+                    buf_cap: 4 * MIB,
+                    read_ahead_blocks: 1,
                 }
             );
         }
@@ -4474,7 +4474,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
                     params.buf_cap
                 );
                 assert!(
-                    (64 * 1024..=2 * MIB).contains(&params.buf_cap),
+                    (64 * 1024..=4 * MIB).contains(&params.buf_cap),
                     "N={n}, budget={budget:?}: buf_cap {} out of bounds",
                     params.buf_cap
                 );
@@ -4497,8 +4497,8 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
         assert_eq!(
             auto_stream_io_params_with_budget(1087, true, true, Some(64 * GIB), None, None),
             AutoStreamIoParams {
-                buf_cap: 2 * MIB,
-                read_ahead_blocks: 2,
+                buf_cap: 4 * MIB,
+                read_ahead_blocks: 1,
             }
         );
         assert_eq!(

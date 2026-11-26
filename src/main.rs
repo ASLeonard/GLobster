@@ -216,7 +216,7 @@ struct Cli {
     #[arg(long = "io-mode", value_enum, default_value_t = CliIoMode::Auto)]
     io_mode: CliIoMode,
 
-    /// Per-sample sequential read buffer size in KiB (default: 2048 KiB in stream mode, scaled down only if --memory-budget is set, or 64 KiB in indexed mode).
+    /// Per-sample sequential read buffer size in KiB (default: 4096 KiB in stream mode, scaled down only if --memory-budget is set, or 64 KiB in indexed mode).
     #[arg(long = "read-buffer-kb", value_name = "KIB")]
     read_buffer_kb: Option<usize>,
 
@@ -224,7 +224,7 @@ struct Cli {
     #[arg(long = "no-adaptive-io")]
     no_adaptive_io: bool,
 
-    /// Per-sample async read-ahead ring buffer depth in blocks (0 = fallback to indexed mode; default: 2 blocks in stream mode, scaled down only if --memory-budget is set).
+    /// Per-sample async read-ahead ring buffer depth in blocks (0 = fallback to indexed mode; default: 1 block in stream mode, scaled down only if --memory-budget is set).
     #[arg(long = "read-ahead-blocks", value_name = "N")]
     read_ahead_blocks: Option<usize>,
 

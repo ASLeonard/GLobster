@@ -23,7 +23,7 @@ By default, GLobster uses **throughput-first defaults** rather than silently shr
 
 - **Micro-Window size:** stays at `100,000 bp` across cohort sizes.
 - **Batch width (auto):** targets `(num_threads / 2).clamp(12, 32)` windows per batch (`16` windows = `1.6 Mb` per batch on 32 cores) so Rayon workers stay well fed.
-- **Streaming ring buffer:** uses `2 MiB` read blocks (`--read-buffer-kb 2048`) with `2` blocks of async lookahead (`--read-ahead-blocks 2`).
+- **Streaming ring buffer:** uses `4 MiB` read blocks (`--read-buffer-kb 4096`) with `1` block of async lookahead (`--read-ahead-blocks 1`).
 
 To constrain memory on tighter nodes or containers, pass **`--memory-budget <SIZE|auto>`** (for example `--memory-budget 48G` or `--memory-budget auto`).
 
@@ -56,15 +56,15 @@ To constrain memory on tighter nodes or containers, pass **`--memory-budget <SIZ
 5. **Step 3 — Streaming Read Ring (`--read-buffer-kb` & `--read-ahead-blocks`):**
    - For whole-genome streaming with cached FDs, GLobster assigns `ring_budget = clamp(B / 4, 64 MiB, 16 GiB)` and `per_sample = ring_budget / N`:
      - If `per_sample < 128 KiB`, async ring lookahead disables automatically (`--read-buffer-kb 64 --read-ahead-blocks 0`, synchronous streaming).
-     - Otherwise, GLobster picks a stripe-aligned power-of-two read block `buf_cap = floor_pow2(clamp(per_sample / 2, 64 KiB, 2 MiB))` and lookahead depth `read_ahead_blocks = clamp(per_sample / buf_cap - 1, 1, clamp(4 MiB / buf_cap, 2, 4))`.
+     - Otherwise, GLobster picks a stripe-aligned power-of-two read block `buf_cap = floor_pow2(clamp(per_sample / 2, 64 KiB, 4 MiB))` and lookahead depth `read_ahead_blocks = clamp(per_sample / buf_cap - 1, 1, clamp(4 MiB / buf_cap, 1, 4))`.
    - Together, `1` active `cur_buf` plus `read_ahead_blocks` queued ring blocks per sample always obey `N * (read_ahead_blocks + 1) * buf_cap <= ring_budget`. (Non-stream / `--io-mode indexed` runs always use `64 KiB` buffers and `read_ahead_blocks = 0`.)
 
 #### Worked Examples (32 Worker Threads, Streaming Mode)
 
 | Cohort (`N`) | `--memory-budget` | `--window-size` | Batch Cap (batch width) | Read Block × Lookahead (ring + active) |
 | :--- | :--- | :--- | :--- | :--- |
-| `1,087` | *(none / default)* | `100,000 bp` | `4,352 MiB` (`16` win = `1.6 Mb`) | `2048 KiB × 2` (`6.37 GiB`) |
-| `1,087` | `64G` | `100,000 bp` | `3,264 MiB` (`12` win = `1.2 Mb`) | `2048 KiB × 2` (`6.37 GiB`) |
+| `1,087` | *(none / default)* | `100,000 bp` | `4,352 MiB` (`16` win = `1.6 Mb`) | `4096 KiB × 1` (`8.49 GiB`) |
+| `1,087` | `64G` | `100,000 bp` | `3,264 MiB` (`12` win = `1.2 Mb`) | `4096 KiB × 1` (`8.49 GiB`) |
 | `1,087` | `16G` | `50,000 bp` | `768 MiB` (`5` win = `250 kb`) | `1024 KiB × 2` (`3.18 GiB`) |
 | `4,000` | `64G` | `50,000 bp` | `3,264 MiB` (`6` win = `300 kb`) | `2048 KiB × 1` (`15.63 GiB`) |
 | `4,000` | `16G` | `12,500 bp` | `768 MiB` (`6` win = `75 kb`) | `512 KiB × 1` (`3.91 GiB`) |
@@ -94,6 +94,6 @@ For whole-genome merges without out-of-order `-r` targets, `--io-mode auto` sele
 - **Bounded Input/Output Page-Cache Eviction:** On Linux, GLobster issues trailing `posix_fadvise(POSIX_FADV_DONTNEED)` strictly behind sequential input cursors (every `clamp(block_size, 1 MiB, 4 MiB)`) and behind a bounded lagging window on the output file so multi-terabyte cohorts do not flood the cgroup page cache.
 - **HPC / Lustre Binary Staging:** Under multi-terabyte I/O and heavy cgroup page-cache pressure on network or parallel filesystems (Lustre, GPFS, NFS), the kernel can evict executable `.text` pages of a binary running directly from the shared filesystem and stall worker threads on metadata/read faults. In batch scripts, copy `globster` onto node-local storage before launching (for example, `cp /path/to/globster "$TMPDIR/globster" && "$TMPDIR/globster" ...`).
 - **Tuning for 1 MiB Lustre Stripes:**
-  - On clusters where Lustre gives similar per-RPC latency for `4 MiB` vs `2 MiB` reads (e.g. Euler's `1 MiB` progressive stripes), `--read-buffer-kb 4096` can substantially boost I/O bandwidth per reader.
-  - On tight `64 GiB` compute nodes across 1,000+ samples, `--read-buffer-kb 4096 --read-ahead-blocks 1` keeps the `4 MiB` read size while cutting ring memory by ~`4 MiB/sample` (~`4.3 GiB` saved at 1,087 samples).
+  - On clusters with `1 MiB` progressive Lustre stripes, the default `4 MiB` sequential read block (`--read-buffer-kb 4096 --read-ahead-blocks 1`) captures high per-RPC bandwidth while keeping ring memory bounded (`8 MiB/sample`, `~8.5 GiB` at 1,087 samples).
+  - On tighter `<= 32–48 GiB` nodes or multi-thousand sample cohorts, pass `--memory-budget <SIZE|auto>` (or `--read-buffer-kb 2048 --read-ahead-blocks 1`) to step ring allocations down automatically.
   - For dedicated future input gVCF directories on Lustre, flat single-stripe `4 MiB` (`lfs setstripe -c 1 -S 4M`) avoids splitting `4 MiB` reads across 2 OSTs past `1 GiB`; keep output directories on default progressive PFL striping so large cohort `.bcf`/`.vcf.gz` files widen across multiple OSTs automatically.

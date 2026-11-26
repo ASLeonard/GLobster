@@ -14,7 +14,7 @@ Fast, clean-room Rust merger for indexed **DeepVariant gVCFs** (`.g.vcf.gz`) int
 
 - **Exact `<*>` `PL` Projection & Normalization:** Colexicographical diploid/haploid `PL` projection, `INFO/UNCALLED` pruning, spanning deletions (`*`), and FASTA-free allele normalization (`DeepVariant 1.10+` and legacy gVCFs).
 - **Streaming I/O & Adaptive Concurrency:** Zero-seek ring prefetching, `sirocco` BGZF compression & decompression, single-pass SWAR parsing, columnar genotyping, and adaptive Lustre concurrency enabled by default (`--no-adaptive-io` opt-out).
-- **Throughput-First with Opt-In Memory Budgets:** Uses fast `100 kb` windows and `2 MiB` read rings by default, or scales windows, batch width, and read rings to fit `--memory-budget <SIZE|auto>`.
+- **Throughput-First with Opt-In Memory Budgets:** Uses fast `100 kb` windows and `4 MiB × 1` read rings by default, or scales windows, batch width, and read rings to fit `--memory-budget <SIZE|auto>`.
 - **Incremental `N+M` Updates (`--pVCF`):** Updates existing cohorts in $O(M)$ time via sparse index lookups or fast pVCF-only merging.
 - **Strict Explicit Ploidy:** Supports `--sex-map`/`--ped`, `--par-bed`, and `--haploid-contigs` without hidden genome-build or `chrM` assumptions.
 - **Masking, Provenance & Rich Annotations:** Opt-in `--min-sample-dp`/`--min-sample-gq` genotype masking, conditional `FORMAT/RNC` no-call reason codes (`--rnc`), opt-in population `INFO` annotations (`--info`), and heterogeneity-safe DeepVariant caller provenance headers.
