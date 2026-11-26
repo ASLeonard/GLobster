@@ -5,7 +5,6 @@ pub mod pl;
 pub mod ploidy;
 pub mod pvcf;
 pub mod schema;
-pub mod store;
 pub mod unifier;
 pub mod writer;
 
@@ -26,7 +25,6 @@ use crate::genotyper::{
     DefaultDeepVariantAggregator, FilterConfig, MergedSiteRecord, VariantIdMode,
     genotype_window_with_config,
 };
-pub use crate::index::BgzfDecoder;
 use crate::index::MacroRegion;
 use crate::index::{
     ContigInfo, IoCounters, RingPrefetcher, RingReaderStats, SampleDataset, SampleStreamState,
@@ -40,14 +38,11 @@ use crate::pvcf::{
     synthesize_existing_sample_window_buffer, update_clean_sites_with_new_samples,
 };
 use crate::schema::PackedWindowBuffer;
-use crate::store::RegionStore;
 use crate::unifier::{UnifiedWindow, unify_window_sites_with_carriers};
 use crate::writer::{
     CohortVcfWriter, DEFAULT_BGZF_COMPRESSION_LEVEL, EncodedWindowChunk, OutputIndexFormat,
     WriterBatchTiming, adaptive_site_par_chunk_size, bgzf_compression_level,
     encode_indexed_window_records_for_format_with_options, encode_site_slice_indexed_for_format,
-    genotype_and_encode_window_for_format_with_level,
-    genotype_and_encode_window_for_format_with_options,
 };
 
 /// Maximum coordinate supported by the Tabix (`.tbi`) linear/binning index ($2^{29}$ bp).
@@ -67,7 +62,7 @@ pub enum IoMode {
     Indexed,
 }
 
-/// Configurable I/O, buffering, concurrency, and pipeline-overlap parameters.
+/// Configurable I/O, buffering, and concurrency parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IoConfig {
     /// Input reading strategy (`Auto`, `Stream`, or `Indexed`).
@@ -75,24 +70,14 @@ pub struct IoConfig {
     /// Per-sample sequential read buffer size in KiB (`None` = auto: 2048 KiB in stream mode,
     /// or stripe-aligned power-of-two in `64..=2048 KiB` when `memory_budget_bytes` is set; `64 KiB` in indexed mode).
     pub read_buffer_kb: Option<usize>,
-    /// Opt-in adaptive streaming I/O concurrency (`false` = fixed `min(threads, samples)` ring readers;
-    /// `true` = start at `min(threads, samples)` and lazily spawn additional readers up to `samples` while throughput improves).
+    /// Adaptive streaming I/O concurrency (`true` = start at `min(threads, samples)` and lazily spawn
+    /// additional readers up to `samples` while throughput improves; `false` = fixed `min(threads, samples)`).
     pub adaptive_io: bool,
     /// Per-sample asynchronous read-ahead ring buffer depth in blocks of `read_buffer_kb`
-    /// (`None` = auto: `2` blocks in stream mode, or scaled within `memory_budget_bytes` when set; `Some(0)` = disabled).
+    /// (`None` = auto: `2` blocks in stream mode, or scaled within `memory_budget_bytes` when set; `Some(0)` = indexed path).
     pub read_ahead_blocks: Option<usize>,
-    /// Number of batches to prefetch concurrently in Stage 1 (`0` = inline/synchronous, `1` = double-buffered).
-    pub prefetch_batches: usize,
-    /// Whether to offload Phase 3 output writing and indexing onto a background writer thread.
-    pub async_writer: bool,
-    /// BGZF output compression level (`0` = uncompressed, `1` = fastest, `4` = fast default, `6` = zlib default, up to `12`).
+    /// BGZF output compression level (`0` = uncompressed BGZF, `1` = fastest, `4` = fast default, up to `9`).
     pub compression_level: u8,
-    /// Whether the output writer initiates `sync_file_range(SYNC_FILE_RANGE_WRITE)` every 32 MiB on Linux.
-    pub output_sync_file_range: bool,
-    /// Whether to advise `POSIX_FADV_RANDOM` on cached streaming input file handles on Linux.
-    pub input_fadvise_random: bool,
-    /// BGZF input decompression backend (`Libdeflate` or `Sirocco`).
-    pub bgzf_decoder: BgzfDecoder,
 }
 
 impl Default for IoConfig {
@@ -100,14 +85,9 @@ impl Default for IoConfig {
         Self {
             mode: IoMode::Auto,
             read_buffer_kb: None,
-            adaptive_io: false,
+            adaptive_io: true,
             read_ahead_blocks: None,
-            prefetch_batches: 1,
-            async_writer: true,
             compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
-            output_sync_file_range: false,
-            input_fadvise_random: false,
-            bgzf_decoder: BgzfDecoder::default(),
         }
     }
 }
@@ -117,7 +97,7 @@ impl Default for IoConfig {
 pub struct MergeConfig {
     /// Paths to indexed single-sample DeepVariant `.g.vcf.gz` files.
     pub input_gvcfs: Vec<PathBuf>,
-    /// Output population VCF path (`.vcf.gz` / `.bgz` for BGZF-compressed, or `.vcf` for plain text).
+    /// Output population VCF/BCF path (`.vcf.gz` / `.bgz` or `.bcf`).
     pub output_vcf: PathBuf,
     /// Optional path to an existing indexed population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`)
     /// for incremental `N+M` cohort updates.
@@ -134,13 +114,11 @@ pub struct MergeConfig {
     pub macro_region_size: u32,
     /// Genomic Micro-Window size in base pairs (default: 100,000 bp).
     pub window_size: u32,
-    /// Maximum `SurrealKV` in-memory `vart` memtable size in MiB per Macro-Region (default: 256 MiB).
-    pub max_memtable_mb: usize,
     /// Optional total process memory budget in bytes (`None` = unthrottled throughput-first defaults).
     pub memory_budget_bytes: Option<u64>,
     /// Emit detailed per-batch progress and phase timing updates to `stderr`.
     pub verbose: bool,
-    /// I/O reading mode, read-buffer size, read concurrency cap, and pipeline overlap settings.
+    /// I/O reading mode, read-buffer size, and concurrency settings.
     pub io_config: IoConfig,
 }
 
@@ -156,7 +134,6 @@ impl Default for MergeConfig {
             filter_config: FilterConfig::default(),
             macro_region_size: 30_000_000,
             window_size: 100_000,
-            max_memtable_mb: 256,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -223,12 +200,6 @@ pub fn auto_window_size_with_budget(
     6_250
 }
 
-/// Default `--window-size` when `--memory-budget` is not set (`100_000 bp`).
-#[inline]
-pub fn auto_window_size_for_cohort(num_samples: usize) -> u32 {
-    auto_window_size_with_budget(num_samples, None)
-}
-
 /// Detects the effective process memory limit in bytes (Linux cgroup limit, falling back to
 /// `/proc/meminfo` `MemTotal:`; `None` on non-Linux platforms).
 #[inline]
@@ -285,18 +256,6 @@ pub fn auto_memtable_mb_with_budget(
         .min(cap_mb)
         .max(two_win_mb.min(hard_cap_mb))
         .max(64)
-}
-
-/// Automatically chooses `--memtable-mb` for throughput-first batch sizing given `num_samples`
-/// and `window_size`.
-#[inline]
-pub fn auto_memtable_mb_for_cohort(num_samples: usize, window_size: u32) -> usize {
-    auto_memtable_mb_with_budget(
-        num_samples,
-        window_size,
-        rayon::current_num_threads().max(1),
-        None,
-    )
 }
 
 /// Automatically tuned input buffer size and read-ahead ring depth for Phase 1 ingestion.
@@ -403,57 +362,6 @@ fn trim_allocator_memory_startup() {
     trim_allocator_memory();
 }
 
-#[cfg(target_os = "linux")]
-fn read_linux_cgroup_memory() -> Option<(u64, Option<u64>)> {
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    for line in cgroup.lines() {
-        if let Some(rel) = line.strip_prefix("0::") {
-            let rel = rel.trim();
-            let base = if rel.is_empty() || rel == "/" {
-                PathBuf::from("/sys/fs/cgroup")
-            } else {
-                PathBuf::from("/sys/fs/cgroup").join(rel.trim_start_matches('/'))
-            };
-            for dir in [&base, &PathBuf::from("/sys/fs/cgroup")] {
-                if let Some(cur) = std::fs::read_to_string(dir.join("memory.current"))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                {
-                    let peak = std::fs::read_to_string(dir.join("memory.peak"))
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u64>().ok());
-                    return Some((cur, peak));
-                }
-            }
-        }
-    }
-    for line in cgroup.lines() {
-        let mut parts = line.splitn(3, ':');
-        let _id = parts.next();
-        let controllers = parts.next().unwrap_or("");
-        let rel = parts.next().unwrap_or("").trim();
-        if controllers.split(',').any(|c| c == "memory") {
-            let base = if rel.is_empty() || rel == "/" {
-                PathBuf::from("/sys/fs/cgroup/memory")
-            } else {
-                PathBuf::from("/sys/fs/cgroup/memory").join(rel.trim_start_matches('/'))
-            };
-            for dir in [&base, &PathBuf::from("/sys/fs/cgroup/memory")] {
-                if let Some(cur) = std::fs::read_to_string(dir.join("memory.usage_in_bytes"))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                {
-                    let peak = std::fs::read_to_string(dir.join("memory.max_usage_in_bytes"))
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u64>().ok());
-                    return Some((cur, peak));
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Parses total physical RAM in bytes from Linux `/proc/meminfo` (`MemTotal:` in KiB).
 #[cfg(any(target_os = "linux", test))]
 #[inline]
@@ -546,114 +454,22 @@ fn read_linux_cgroup_memory_limit_bytes() -> Option<u64> {
 
 fn format_memory_usage() -> String {
     #[cfg(target_os = "linux")]
-    {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            let mut vm_rss_kb: Option<u64> = None;
-            let mut rss_anon_kb: Option<u64> = None;
-            let mut vm_hwm_kb: Option<u64> = None;
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    vm_rss_kb = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse::<u64>().ok());
-                } else if let Some(rest) = line.strip_prefix("RssAnon:") {
-                    rss_anon_kb = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse::<u64>().ok());
-                } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-                    vm_hwm_kb = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse::<u64>().ok());
-                }
-                if vm_rss_kb.is_some() && rss_anon_kb.is_some() && vm_hwm_kb.is_some() {
-                    break;
-                }
-            }
-            let cg = read_linux_cgroup_memory();
-            let mut details = Vec::new();
-            if let Some(anon) = rss_anon_kb {
-                details.push(format!("anon={:.0}", anon as f64 / 1024.0));
-            }
-            if let Some(hwm) = vm_hwm_kb {
-                details.push(format!("peak={:.0}", hwm as f64 / 1024.0));
-            }
-            if let Some((cur, peak)) = cg {
-                let cur_mib = cur as f64 / (1024.0 * 1024.0);
-                if let Some(p) = peak {
-                    details.push(format!(
-                        "cg={:.0}/{:.0}",
-                        cur_mib,
-                        p as f64 / (1024.0 * 1024.0)
-                    ));
-                } else {
-                    details.push(format!("cg={:.0}", cur_mib));
-                }
-            }
-            if let Some(rss) = vm_rss_kb {
-                if details.is_empty() {
-                    return format!(", rss={:.0} MiB", rss as f64 / 1024.0);
-                }
-                return format!(
-                    ", rss={:.0} MiB ({} MiB)",
-                    rss as f64 / 1024.0,
-                    details.join(", ")
-                );
-            }
-            if !details.is_empty() {
-                return format!(", mem=({} MiB)", details.join(", "));
-            }
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let parse_kb = |prefix: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(prefix))
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|s| s.parse::<u64>().ok())
+        };
+        if let Some(rss) = parse_kb("VmRSS:") {
+            let peak = parse_kb("VmHWM:");
+            return match peak {
+                Some(p) => format!(", rss={:.0} MiB (peak={:.0} MiB)", rss as f64 / 1024.0, p as f64 / 1024.0),
+                None => format!(", rss={:.0} MiB", rss as f64 / 1024.0),
+            };
         }
     }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        unsafe extern "C" {
-            fn mi_process_info(
-                elapsed_msecs: *mut usize,
-                user_msecs: *mut usize,
-                system_msecs: *mut usize,
-                current_rss: *mut usize,
-                peak_rss: *mut usize,
-                current_commit: *mut usize,
-                peak_commit: *mut usize,
-                page_faults: *mut usize,
-            );
-        }
-        let mut elapsed = 0usize;
-        let mut user = 0usize;
-        let mut sys = 0usize;
-        let mut current_rss = 0usize;
-        let mut peak_rss = 0usize;
-        let mut current_commit = 0usize;
-        let mut peak_commit = 0usize;
-        let mut page_faults = 0usize;
-        unsafe {
-            mi_process_info(
-                &mut elapsed,
-                &mut user,
-                &mut sys,
-                &mut current_rss,
-                &mut peak_rss,
-                &mut current_commit,
-                &mut peak_commit,
-                &mut page_faults,
-            );
-        }
-        if current_rss > 0 && peak_rss > 0 {
-            return format!(
-                ", rss={:.0} MiB (peak={:.0} MiB)",
-                current_rss as f64 / (1024.0 * 1024.0),
-                peak_rss as f64 / (1024.0 * 1024.0)
-            );
-        }
-        if peak_rss > 0 {
-            return format!(", peak={:.0} MiB", peak_rss as f64 / (1024.0 * 1024.0));
-        }
-    }
-
     #[cfg(unix)]
     {
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -665,7 +481,6 @@ fn format_memory_usage() -> String {
             return format!(", peak={:.0} MiB", peak_mib);
         }
     }
-
     String::new()
 }
 
@@ -683,11 +498,11 @@ impl MemLogCache {
     }
 
     fn get(&mut self, force: bool) -> &str {
-        let should_refresh = force
+        if force
             || self
                 .last_refresh
-                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
-        if should_refresh {
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
+        {
             self.cached = format_memory_usage();
             self.last_refresh = Some(Instant::now());
         }
@@ -732,7 +547,6 @@ struct WindowSlot {
     batch_contig_idx: usize,
     contig_id: u16,
     contig_name: String,
-    win_id: u32,
     win_start: u32,
     win_end: u32,
     win_targets: Option<Vec<TargetInterval>>,
@@ -742,7 +556,6 @@ struct WindowSlot {
 struct IngestTask<'a> {
     sample: &'a SampleDataset,
     sample_idx: usize,
-    contig_id: u16,
     contig_name: &'a str,
     window_size: u32,
     sub_start: u32,
@@ -893,7 +706,6 @@ fn build_batch_slots_and_tasks<'a>(
                 batch_contig_idx,
                 contig_id: region.contig_id,
                 contig_name: region.contig_name.clone(),
-                win_id,
                 win_start,
                 win_end,
                 win_targets,
@@ -923,7 +735,6 @@ fn build_batch_slots_and_tasks<'a>(
                     tasks.push(IngestTask {
                         sample,
                         sample_idx,
-                        contig_id: region.contig_id,
                         contig_name: &region.contig_name,
                         window_size: region.window_size,
                         sub_start,
@@ -1346,58 +1157,28 @@ impl WriterTimingAtomics {
     }
 }
 
-enum BatchWriter<'a, 'scope> {
-    Sync {
-        writer: &'a mut CohortVcfWriter,
-        total_secs: f64,
-    },
-    Async {
-        tx: std::sync::mpsc::SyncSender<WriteBatch>,
-        handle: std::thread::ScopedJoinHandle<'scope, Result<f64>>,
-        last_timing: &'a WriterTimingAtomics,
-    },
+struct BatchWriter<'a, 'scope> {
+    tx: std::sync::mpsc::SyncSender<WriteBatch>,
+    handle: std::thread::ScopedJoinHandle<'scope, Result<f64>>,
+    last_timing: &'a WriterTimingAtomics,
 }
 
 impl<'a, 'scope> BatchWriter<'a, 'scope> {
     fn send_or_write(&mut self, batch: WriteBatch) -> Result<(bool, f64, usize, WriterBatchTiming)> {
-        match self {
-            BatchWriter::Sync { writer, total_secs } => {
-                let t_w = Instant::now();
-                let mut timing = WriterBatchTiming::default();
-                for (slot_idx, chunk) in batch.chunks {
-                    let t = writer.write_encoded_window_timed(&batch.contig_names[slot_idx], &chunk)?;
-                    timing.idx_us += t.idx_us;
-                    timing.write_us += t.write_us;
-                    timing.reclaim_us += t.reclaim_us;
-                }
-                let secs = t_w.elapsed().as_secs_f64();
-                *total_secs += secs;
-                Ok((true, secs, 0, timing))
-            }
-            BatchWriter::Async {
-                tx, last_timing, ..
-            } => {
-                last_timing.inc_queued();
-                let t_wait = Instant::now();
-                if tx.send(batch).is_err() {
-                    last_timing.dec_queued();
-                    return Ok((false, 0.0, 0, WriterBatchTiming::default()));
-                }
-                let wait_secs = t_wait.elapsed().as_secs_f64();
-                let q = last_timing.queued_len();
-                Ok((true, wait_secs, q, last_timing.load()))
-            }
+        self.last_timing.inc_queued();
+        let t_wait = Instant::now();
+        if self.tx.send(batch).is_err() {
+            self.last_timing.dec_queued();
+            return Ok((false, 0.0, 0, WriterBatchTiming::default()));
         }
+        let wait_secs = t_wait.elapsed().as_secs_f64();
+        let q = self.last_timing.queued_len();
+        Ok((true, wait_secs, q, self.last_timing.load()))
     }
 
     fn finish(self) -> Result<f64> {
-        match self {
-            BatchWriter::Sync { total_secs, .. } => Ok(total_secs),
-            BatchWriter::Async { tx, handle, .. } => {
-                drop(tx);
-                handle.join().expect("background writer thread panicked")
-            }
-        }
+        drop(self.tx);
+        self.handle.join().expect("background writer thread panicked")
     }
 }
 
@@ -1489,7 +1270,6 @@ fn build_batch_slots_and_region_plans<'a>(
                 batch_contig_idx,
                 contig_id: region.contig_id,
                 contig_name: region.contig_name.clone(),
-                win_id,
                 win_start,
                 win_end,
                 win_targets,
@@ -1609,35 +1389,6 @@ fn assemble_ingested_batch(
     }
 }
 
-const INGEST_LOW_BUF_THRESHOLD: usize = 512 * 1024;
-
-/// Orders `(sample_idx, item)` so `Vec::pop()` dispatches low-buffer I/O-needy samples first
-/// (smallest `buffered_bytes` at the tail), followed by highest EWMA CPU stragglers first.
-#[inline]
-fn sort_streams_for_ingest<T>(
-    items: &mut [(usize, T)],
-    buffered_bytes_fn: impl Fn(&T) -> usize,
-    sample_ewma_ns: Option<&[u64]>,
-) {
-    items.sort_unstable_by_key(|(sample_idx, item)| {
-        let buf = buffered_bytes_fn(item);
-        let is_low_buf = buf < INGEST_LOW_BUF_THRESHOLD;
-        let ewma = sample_ewma_ns
-            .and_then(|s| s.get(*sample_idx).copied())
-            .unwrap_or(0);
-        (
-            is_low_buf,
-            if is_low_buf {
-                std::cmp::Reverse(buf)
-            } else {
-                std::cmp::Reverse(0)
-            },
-            if is_low_buf { 0 } else { ewma },
-            std::cmp::Reverse(*sample_idx),
-        )
-    });
-}
-
 #[inline]
 fn batch_window_count(batch_regions: &[MacroRegion]) -> usize {
     batch_regions
@@ -1664,7 +1415,6 @@ fn ingest_batch_in_memory<'a>(
     ploidy_config: &PloidyConfig,
     split_large_regions: bool,
     buf_cap: usize,
-    bgzf_decoder: BgzfDecoder,
     ring: Option<&'a RingPrefetcher>,
     sample_streams: Option<&mut Vec<(usize, SampleStreamState<'a>)>>,
     sample_ewma_ns: Option<&mut [u64]>,
@@ -1756,137 +1506,127 @@ fn ingest_batch_in_memory<'a>(
         };
 
         let slot_count = slots.len().max(1);
-        let completed = if let Some(ring) = ring {
-            let mut ready_streams = Vec::with_capacity(num_tasks);
-            let mut pending_streams = Vec::new();
-            for (sample_idx, stream) in std::mem::take(streams) {
+        let ring = ring.expect("stream mode requires RingPrefetcher");
+        let mut ready_streams = Vec::with_capacity(num_tasks);
+        let mut pending_streams = Vec::new();
+        for (sample_idx, stream) in std::mem::take(streams) {
+            let ewma_per_win = sample_ewma_bytes_per_win
+                .as_deref()
+                .and_then(|s| s.get(sample_idx).copied())
+                .unwrap_or(0);
+            let expected_bytes = ewma_per_win.saturating_mul(slot_count);
+            let cur_rem = stream.cur_buf_remaining();
+            let is_ready = stream.is_eof()
+                || ring.slot_has_ready_or_done(sample_idx)
+                || (expected_bytes > 0
+                    && cur_rem >= expected_bytes.saturating_add(expected_bytes / 4));
+            if is_ready {
+                ready_streams.push((sample_idx, stream));
+            } else {
+                pending_streams.push((sample_idx, stream));
+            }
+        }
+
+        if !pending_streams.is_empty() {
+            pending_streams.sort_unstable_by_key(|(sample_idx, stream)| {
                 let ewma_per_win = sample_ewma_bytes_per_win
                     .as_deref()
-                    .and_then(|s| s.get(sample_idx).copied())
+                    .and_then(|s| s.get(*sample_idx).copied())
                     .unwrap_or(0);
-                let expected_bytes = ewma_per_win.saturating_mul(slot_count);
-                let cur_rem = stream.cur_buf_remaining();
-                let is_ready = !stream.is_ring_backed()
-                    || stream.is_eof()
-                    || ring.slot_has_ready_or_done(sample_idx)
-                    || (expected_bytes > 0
-                        && cur_rem >= expected_bytes.saturating_add(expected_bytes / 4));
-                if is_ready {
-                    ready_streams.push((sample_idx, stream));
+                let expected = ewma_per_win.saturating_mul(slot_count).max(16 * 1024) as u64;
+                let runway = (stream.cur_buf_remaining() as u64).saturating_mul(1024) / expected;
+                (runway, *sample_idx)
+            });
+            let pending_indices: Vec<usize> =
+                pending_streams.iter().map(|(idx, _)| *idx).collect();
+            ring.mark_urgent(&pending_indices);
+        }
+
+        let sort_by_cpu_ewma = |wave: &mut [(usize, SampleStreamState<'a>)]| {
+            wave.sort_unstable_by_key(|(sample_idx, _)| {
+                let ewma = sample_ewma_ns
+                    .as_deref()
+                    .and_then(|s| s.get(*sample_idx).copied())
+                    .unwrap_or(0);
+                (ewma, std::cmp::Reverse(*sample_idx))
+            });
+        };
+
+        sort_by_cpu_ewma(&mut ready_streams);
+        let mut completed = run_stream_wave(ready_streams)?;
+
+        if !pending_streams.is_empty() {
+            let mut cur_buffered_wave = Vec::new();
+            let mut empty_pending = Vec::new();
+            for (sample_idx, stream) in pending_streams {
+                if should_run_in_cur_buffered_wave(
+                    ring.slot_has_ready_or_done(sample_idx),
+                    stream.cur_buf_remaining(),
+                ) {
+                    cur_buffered_wave.push((sample_idx, stream));
                 } else {
-                    pending_streams.push((sample_idx, stream));
+                    empty_pending.push((sample_idx, stream));
                 }
             }
+            pending_streams = empty_pending;
 
-            if !pending_streams.is_empty() {
-                pending_streams.sort_unstable_by_key(|(sample_idx, stream)| {
-                    let ewma_per_win = sample_ewma_bytes_per_win
-                        .as_deref()
-                        .and_then(|s| s.get(*sample_idx).copied())
-                        .unwrap_or(0);
-                    let expected = ewma_per_win.saturating_mul(slot_count).max(16 * 1024) as u64;
-                    let runway = (stream.cur_buf_remaining() as u64).saturating_mul(1024) / expected;
-                    (runway, *sample_idx)
-                });
-                let pending_indices: Vec<usize> =
-                    pending_streams.iter().map(|(idx, _)| *idx).collect();
-                ring.mark_urgent(&pending_indices);
-            }
-
-            let sort_by_cpu_ewma = |wave: &mut [(usize, SampleStreamState<'a>)]| {
-                wave.sort_unstable_by_key(|(sample_idx, _)| {
+            if !cur_buffered_wave.is_empty() {
+                cur_buffered_wave.sort_unstable_by_key(|(sample_idx, _)| {
                     let ewma = sample_ewma_ns
                         .as_deref()
                         .and_then(|s| s.get(*sample_idx).copied())
                         .unwrap_or(0);
-                    (ewma, std::cmp::Reverse(*sample_idx))
+                    (
+                        ring.slot_has_ready_or_done(*sample_idx),
+                        ewma,
+                        std::cmp::Reverse(*sample_idx),
+                    )
                 });
-            };
+                let wave2_done = run_stream_wave(cur_buffered_wave)?;
+                completed.extend(wave2_done);
+            }
+        }
 
-            sort_by_cpu_ewma(&mut ready_streams);
-            let mut completed = run_stream_wave(ready_streams)?;
+        while !pending_streams.is_empty() {
+            let pending_indices: Vec<usize> =
+                pending_streams.iter().map(|(idx, _)| *idx).collect();
+            let t_defer = Instant::now();
+            let mut ready_ids = ring.wait_for_any_ready(&pending_indices);
+            let defer_ns = t_defer.elapsed().as_nanos() as u64;
 
-            if !pending_streams.is_empty() {
-                let mut cur_buffered_wave = Vec::new();
-                let mut empty_pending = Vec::new();
-                for (sample_idx, stream) in pending_streams {
-                    if should_run_in_cur_buffered_wave(
-                        ring.slot_has_ready_or_done(sample_idx),
-                        stream.cur_buf_remaining(),
-                    ) {
-                        cur_buffered_wave.push((sample_idx, stream));
+            let mut wave_streams = if ready_ids.is_empty() {
+                std::mem::take(&mut pending_streams)
+            } else {
+                ready_ids.sort_unstable();
+                let mut wave = Vec::with_capacity(ready_ids.len());
+                let mut still_pending =
+                    Vec::with_capacity(pending_streams.len().saturating_sub(ready_ids.len()));
+                for entry in pending_streams {
+                    if ready_ids.binary_search(&entry.0).is_ok() {
+                        wave.push(entry);
                     } else {
-                        empty_pending.push((sample_idx, stream));
+                        still_pending.push(entry);
                     }
                 }
-                pending_streams = empty_pending;
-
-                if !cur_buffered_wave.is_empty() {
-                    cur_buffered_wave.sort_unstable_by_key(|(sample_idx, _)| {
-                        let ewma = sample_ewma_ns
-                            .as_deref()
-                            .and_then(|s| s.get(*sample_idx).copied())
-                            .unwrap_or(0);
-                        (
-                            ring.slot_has_ready_or_done(*sample_idx),
-                            ewma,
-                            std::cmp::Reverse(*sample_idx),
-                        )
-                    });
-                    let wave2_done = run_stream_wave(cur_buffered_wave)?;
-                    completed.extend(wave2_done);
-                }
-            }
-
-            while !pending_streams.is_empty() {
-                let pending_indices: Vec<usize> =
-                    pending_streams.iter().map(|(idx, _)| *idx).collect();
-                let t_defer = Instant::now();
-                let mut ready_ids = ring.wait_for_any_ready(&pending_indices);
-                let defer_ns = t_defer.elapsed().as_nanos() as u64;
-
-                let mut wave_streams = if ready_ids.is_empty() {
+                pending_streams = still_pending;
+                if wave.is_empty() {
                     std::mem::take(&mut pending_streams)
                 } else {
-                    ready_ids.sort_unstable();
-                    let mut wave = Vec::with_capacity(ready_ids.len());
-                    let mut still_pending =
-                        Vec::with_capacity(pending_streams.len().saturating_sub(ready_ids.len()));
-                    for entry in pending_streams {
-                        if ready_ids.binary_search(&entry.0).is_ok() {
-                            wave.push(entry);
-                        } else {
-                            still_pending.push(entry);
-                        }
-                    }
-                    pending_streams = still_pending;
-                    if wave.is_empty() {
-                        std::mem::take(&mut pending_streams)
-                    } else {
-                        wave
-                    }
-                };
-
-                sort_by_cpu_ewma(&mut wave_streams);
-                let mut wave_done = run_stream_wave(wave_streams)?;
-                if defer_ns > 0 {
-                    for (_, out) in &mut wave_done {
-                        out.counters.wait_ns += defer_ns;
-                        out.counters.io_stall_ns += defer_ns;
-                        out.task_ns += defer_ns;
-                    }
+                    wave
                 }
-                completed.extend(wave_done);
+            };
+
+            sort_by_cpu_ewma(&mut wave_streams);
+            let mut wave_done = run_stream_wave(wave_streams)?;
+            if defer_ns > 0 {
+                for (_, out) in &mut wave_done {
+                    out.counters.wait_ns += defer_ns;
+                    out.counters.io_stall_ns += defer_ns;
+                    out.task_ns += defer_ns;
+                }
             }
-            completed
-        } else {
-            sort_streams_for_ingest(
-                streams,
-                |s| s.buffered_bytes(),
-                sample_ewma_ns.as_deref(),
-            );
-            run_stream_wave(std::mem::take(streams))?
-        };
+            completed.extend(wave_done);
+        }
 
         let slot_count_u64 = slot_count as u64;
         if let Some(ewma) = sample_ewma_ns {
@@ -1923,33 +1663,26 @@ fn ingest_batch_in_memory<'a>(
 
         let mut task_outputs = Vec::with_capacity(completed.len());
         streams.reserve(completed.len());
-        if let Some(ring) = ring {
-            let next_wins = if next_batch_windows > 0 {
-                next_batch_windows
-            } else {
-                slot_count
-            };
-            let mut hints = Vec::with_capacity(completed.len());
-            for ((sample_idx, stream), out) in completed {
-                let ewma_per_win = ewma_bytes_opt
-                    .as_deref()
-                    .and_then(|s| s.get(sample_idx).copied())
-                    .unwrap_or(0);
-                hints.push((
-                    sample_idx,
-                    stream.cur_buf_remaining(),
-                    ewma_per_win.saturating_mul(next_wins),
-                ));
-                streams.push((sample_idx, stream));
-                task_outputs.push(out);
-            }
-            ring.update_batch_hints(&hints);
+        let next_wins = if next_batch_windows > 0 {
+            next_batch_windows
         } else {
-            for (stream_entry, out) in completed {
-                streams.push(stream_entry);
-                task_outputs.push(out);
-            }
+            slot_count
+        };
+        let mut hints = Vec::with_capacity(completed.len());
+        for ((sample_idx, stream), out) in completed {
+            let ewma_per_win = ewma_bytes_opt
+                .as_deref()
+                .and_then(|s| s.get(sample_idx).copied())
+                .unwrap_or(0);
+            hints.push((
+                sample_idx,
+                stream.cur_buf_remaining(),
+                ewma_per_win.saturating_mul(next_wins),
+            ));
+            streams.push((sample_idx, stream));
+            task_outputs.push(out);
         }
+        ring.update_batch_hints(&hints);
 
         return Ok(Some(assemble_ingested_batch(
             batch_idx,
@@ -1986,8 +1719,6 @@ fn ingest_batch_in_memory<'a>(
                 task.window_size,
                 task.target_intervals,
                 buf_cap,
-                None,
-                bgzf_decoder,
             )?;
             for (_, buf) in &sparse {
                 ploidy_config.validate_sample_window(
@@ -2060,8 +1791,10 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             rayon::current_num_threads()
         );
     }
-    let wants_stream = config.target_regions.is_none() && config.io_config.mode != IoMode::Indexed;
-    let (cohort, use_stream, stream_fallback_reason) = if wants_stream {
+    let wants_stream = config.target_regions.is_none()
+        && config.io_config.mode != IoMode::Indexed
+        && config.io_config.read_ahead_blocks != Some(0);
+    let (cohort, mut use_stream, mut stream_fallback_reason) = if wants_stream {
         let meta = load_cohort_metadata_with_options(&config.input_gvcfs, false)?;
         if meta.is_monotonically_ordered() {
             trim_allocator_memory_startup();
@@ -2077,6 +1810,37 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     } else {
         (load_cohort_metadata(&config.input_gvcfs)?, false, None)
     };
+
+    let num_threads = rayon::current_num_threads().max(1);
+    let mut has_cached_fds = cohort.samples.iter().any(|s| s.file.is_some());
+    let mut io_params = auto_stream_io_params_with_budget(
+        cohort.samples.len(),
+        use_stream,
+        has_cached_fds,
+        config.memory_budget_bytes,
+        config.io_config.read_buffer_kb,
+        config.io_config.read_ahead_blocks,
+    );
+    let cohort = if use_stream && io_params.read_ahead_blocks == 0 {
+        use_stream = false;
+        stream_fallback_reason =
+            Some("stream read-ahead disabled or file handles uncached; falling back to indexed mode");
+        let full_meta = load_cohort_metadata(&config.input_gvcfs)?;
+        has_cached_fds = full_meta.samples.iter().any(|s| s.file.is_some());
+        io_params = auto_stream_io_params_with_budget(
+            full_meta.samples.len(),
+            false,
+            has_cached_fds,
+            config.memory_budget_bytes,
+            config.io_config.read_buffer_kb,
+            config.io_config.read_ahead_blocks,
+        );
+        full_meta
+    } else {
+        cohort
+    };
+    let buf_cap = io_params.buf_cap;
+    let read_ahead_blocks = io_params.read_ahead_blocks;
 
     let active_contigs = cohort.active_contigs();
     let macro_regions = plan_macro_regions_with_targets(
@@ -2126,23 +1890,24 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         config.io_config.compression_level,
         &header_metadata,
     )?;
-    vcf_writer.set_output_sync_file_range(config.io_config.output_sync_file_range);
     let output_format = vcf_writer.output_format();
     let aggregator = DefaultDeepVariantAggregator;
 
     let mut acc = PipelineAccumulators::default();
     let mut write_index_secs = 0.0f64;
 
-    let memtable_bytes = config.max_memtable_mb.max(16) * 1024 * 1024;
-    let raw_max_windows = (config.macro_region_size / config.window_size.max(1)).max(1) as usize;
     let num_samples = cohort.samples.len();
+    let memtable_mb = auto_memtable_mb_with_budget(
+        num_samples,
+        config.window_size,
+        num_threads,
+        config.memory_budget_bytes,
+    );
+    let memtable_bytes = memtable_mb.max(16) * 1024 * 1024;
+    let raw_max_windows = (config.macro_region_size / config.window_size.max(1)).max(1) as usize;
     let est_win_bytes = est_bytes_per_sample_window(config.window_size);
-    let max_batch_windows = if config.max_memtable_mb > 0 {
-        let per_win_bytes = num_samples.max(1).saturating_mul(est_win_bytes);
-        (memtable_bytes / per_win_bytes).clamp(1, raw_max_windows)
-    } else {
-        raw_max_windows
-    };
+    let per_win_bytes = num_samples.max(1).saturating_mul(est_win_bytes);
+    let max_batch_windows = (memtable_bytes / per_win_bytes).clamp(1, raw_max_windows);
     let exec_regions = split_regions_for_batch_budget(&macro_regions, max_batch_windows);
     let batches = build_macro_batches(&exec_regions, max_batch_windows);
     let total_batches = batches.len();
@@ -2154,53 +1919,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         })
         .sum();
 
-    let all_in_memory = config.max_memtable_mb > 0
-        && batches.iter().all(|batch_regions| {
-            let num_slots: usize = batch_regions
-                .iter()
-                .map(|r| {
-                    let (sw, ew) = r.window_id_range();
-                    (ew - sw + 1) as usize
-                })
-                .sum();
-            num_samples
-                .saturating_mul(num_slots)
-                .saturating_mul(est_win_bytes)
-                <= memtable_bytes
-        });
-
-    if config.max_memtable_mb > 0 && !all_in_memory {
-        let min_mb = num_samples
-            .max(1)
-            .saturating_mul(est_win_bytes)
-            .div_ceil(1024 * 1024)
-            .max(16);
-        eprintln!(
-            "[globster] Notice: estimated 1-window footprint ({min_mb} MiB for {num_samples} samples at --window-size {}) exceeds --memtable-mb {}; falling back to SurrealKV spill-to-disk (raise --memtable-mb >= {min_mb} or lower --window-size to stay in memory)",
-            config.window_size, config.max_memtable_mb
-        );
-    }
-
-    let num_threads = rayon::current_num_threads().max(1);
-    let has_cached_fds = cohort.samples.iter().any(|s| s.file.is_some());
-    let AutoStreamIoParams {
-        buf_cap,
-        read_ahead_blocks,
-    } = auto_stream_io_params_with_budget(
-        num_samples,
-        use_stream,
-        has_cached_fds,
-        config.memory_budget_bytes,
-        config.io_config.read_buffer_kb,
-        config.io_config.read_ahead_blocks,
-    );
     let use_ring = read_ahead_blocks > 0;
-
-    let use_prefetch = all_in_memory && config.io_config.prefetch_batches > 0;
-
-    if use_stream && config.io_config.input_fadvise_random {
-        crate::index::advise_samples_random(&cohort.samples);
-    }
 
     let (ring_prefetcher, reader_bounds) = if use_ring {
         let initial_readers = num_threads.min(num_samples).max(1);
@@ -2246,11 +1965,6 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         } else {
             String::from("off")
         };
-        let pool_desc = if use_prefetch {
-            format!(" (shared_pool={num_threads})")
-        } else {
-            String::new()
-        };
         let mut extra_flags = String::new();
         if let Some(budget) = config.memory_budget_bytes {
             if budget >= 1024 * 1024 * 1024 {
@@ -2262,27 +1976,16 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 extra_flags.push_str(&format!(", mem_budget={}MiB", budget / (1024 * 1024)));
             }
         }
-        if config.io_config.output_sync_file_range {
-            extra_flags.push_str(", out_sfr=on");
-        }
-        if config.io_config.input_fadvise_random {
-            extra_flags.push_str(", in_fadv=random");
-        }
         eprintln!(
-            "[globster] Planned {} batch(es) across {} macro-region(s) (max {} windows/batch, window={} bp, memtable={} MiB) | io_mode={}, bgzf_dec={}, buf={} KiB, io_readers={}, ring={}, prefetch={}{}, async_writer={}, zlevel={}{}",
+            "[globster] Planned {} batch(es) across {} macro-region(s) (max {} windows/batch, window={} bp) | io_mode={}, buf={} KiB, io_readers={}, ring={}, zlevel={}{}",
             total_batches,
             macro_regions.len(),
             max_batch_windows,
             config.window_size,
-            config.max_memtable_mb,
             if use_stream { "stream" } else { "indexed" },
-            config.io_config.bgzf_decoder.as_str(),
             buf_cap / 1024,
             io_desc,
             ring_desc,
-            config.io_config.prefetch_batches,
-            pool_desc,
-            config.io_config.async_writer,
             config.io_config.compression_level,
             extra_flags,
         );
@@ -2300,7 +2003,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let last_writer_timing_ref = &last_writer_timing;
 
     let loop_writer_secs = std::thread::scope(|scope| -> Result<f64> {
-        let mut batch_writer = if config.io_config.async_writer {
+        let mut batch_writer = {
             let writer_ref = &mut vcf_writer;
             let (tx, rx) = std::sync::mpsc::sync_channel::<WriteBatch>(ASYNC_WRITER_QUEUE_DEPTH);
             let handle = std::thread::Builder::new()
@@ -2327,15 +2030,10 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                     Ok(total_secs)
                 })
                 .context("failed spawning background writer thread")?;
-            BatchWriter::Async {
+            BatchWriter {
                 tx,
                 handle,
                 last_timing: last_writer_timing_ref,
-            }
-        } else {
-            BatchWriter::Sync {
-                writer: &mut vcf_writer,
-                total_secs: 0.0,
             }
         };
 
@@ -2370,11 +2068,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 let active_windows = (0..num_slots)
                     .filter(|&i| slot_has_variants[i] && slots[i].overlaps_targets)
                     .count();
-                let wait_note = if config.io_config.prefetch_batches > 0 {
-                    format!(", wait={:.2}s", ingest_wait_secs)
-                } else {
-                    String::new()
-                };
+                let wait_note = format!(", wait={:.2}s", ingest_wait_secs);
                 eprintln!(
                     "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Ingested {} ({} tasks) in {:.2}s{} ({}/{} active) | {}{}; genotyping & encoding...",
                     batch_idx + 1,
@@ -2656,45 +2350,24 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         let (adaptive_init, adaptive_max) = reader_bounds.unwrap_or((1, 1));
         let mut adaptive_io = AdaptiveIoController::new(adaptive_enabled, adaptive_init, adaptive_max);
 
-        if use_prefetch {
-            let (tx_ingest, rx_ingest) =
-                std::sync::mpsc::sync_channel::<IngestedBatch>(config.io_config.prefetch_batches);
-            let batches_ref = &batches;
-            let samples_ref = &cohort.samples;
-            let sample_names_ref = &sample_names;
-            let contig_ranks_ref = &contig_ranks;
-            let ploidy_ref = &config.ploidy_config;
-            let bgzf_decoder = config.io_config.bgzf_decoder;
-            let verbose = config.verbose;
+        let (tx_ingest, rx_ingest) = std::sync::mpsc::sync_channel::<IngestedBatch>(1);
+        let batches_ref = &batches;
+        let samples_ref = &cohort.samples;
+        let sample_names_ref = &sample_names;
+        let contig_ranks_ref = &contig_ranks;
+        let ploidy_ref = &config.ploidy_config;
+        let verbose = config.verbose;
 
-            let ingest_handle = std::thread::Builder::new()
-                .name(String::from("globster-ing"))
-                .spawn_scoped(scope, move || -> Result<()> {
+        let ingest_handle = std::thread::Builder::new()
+            .name(String::from("globster-ing"))
+            .spawn_scoped(scope, move || -> Result<()> {
                 let mut sample_ewma_ns = vec![0u64; samples_ref.len()];
                 let mut sample_ewma_bytes_per_win = vec![0usize; samples_ref.len()];
-                let mut streams = if use_stream {
-                    Some(
-                        samples_ref
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| {
-                                (
-                                    i,
-                                    SampleStreamState::new_with_ring(
-                                        s,
-                                        i,
-                                        buf_cap,
-                                        None,
-                                        ring_ref,
-                                    )
-                                    .with_bgzf_decoder(bgzf_decoder),
-                                )
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                } else {
-                    None
-                };
+                let mut streams = ring_ref.map(|ring| {
+                    (0..samples_ref.len())
+                        .map(|i| (i, SampleStreamState::new(i, ring)))
+                        .collect::<Vec<_>>()
+                });
 
                 for (batch_idx, batch_regions) in batches_ref.iter().enumerate() {
                     let next_batch_windows = batches_ref
@@ -2709,7 +2382,6 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         ploidy_ref,
                         split_large_regions,
                         buf_cap,
-                        bgzf_decoder,
                         ring_ref,
                         streams.as_mut(),
                         Some(&mut sample_ewma_ns),
@@ -2729,472 +2401,40 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                     }
                 }
                 Ok(())
-                })
-                .context("failed spawning background ingest thread")?;
+            })
+            .context("failed spawning background ingest thread")?;
 
-            let mut loop_res: Result<()> = Ok(());
-            loop {
-                let t_wait = Instant::now();
-                let Ok(ingested) = rx_ingest.recv() else {
-                    break;
-                };
-                let ingest_wait_secs = t_wait.elapsed().as_secs_f64();
-                match process_in_memory_batch(
-                    ingested,
-                    ingest_wait_secs,
-                    &mut batch_writer,
-                    &mut acc,
-                    &mut mem_log,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => {
-                        loop_res = Err(e);
-                        break;
-                    }
-                }
-            }
-            drop(rx_ingest);
-            let writer_res = batch_writer.finish();
-            let ingest_res = ingest_handle
-                .join()
-                .expect("background ingest thread panicked");
-            let writer_secs = writer_res?;
-            loop_res?;
-            ingest_res?;
-            Ok(writer_secs)
-        } else {
-            let mut sample_ewma_ns = vec![0u64; cohort.samples.len()];
-            let mut sample_ewma_bytes_per_win = vec![0usize; cohort.samples.len()];
-            let mut streams = if use_stream {
-                Some(
-                    cohort
-                        .samples
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| {
-                            (
-                                i,
-                                SampleStreamState::new_with_ring(
-                                    s,
-                                    i,
-                                    buf_cap,
-                                    None,
-                                    ring_ref,
-                                )
-                                .with_bgzf_decoder(config.io_config.bgzf_decoder),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            } else {
-                None
+        let mut loop_res: Result<()> = Ok(());
+        loop {
+            let t_wait = Instant::now();
+            let Ok(ingested) = rx_ingest.recv() else {
+                break;
             };
-            let mut fallback_store: Option<RegionStore> = None;
-            let mut loop_res: Result<()> = Ok(());
-
-            for (batch_idx, batch_regions) in batches.iter().enumerate() {
-                let batch_regions = *batch_regions;
-                let num_slots_est = batch_window_count(batch_regions);
-                if num_slots_est == 0 {
-                    continue;
-                }
-                let estimated_batch_bytes = num_samples
-                    .saturating_mul(num_slots_est)
-                    .saturating_mul(est_win_bytes);
-                let use_in_memory =
-                    config.max_memtable_mb > 0 && estimated_batch_bytes <= memtable_bytes;
-
-                if use_in_memory {
-                    let next_batch_windows = batches
-                        .get(batch_idx + 1)
-                        .map_or(0, |next| batch_window_count(next));
-                    match ingest_batch_in_memory(
-                        batch_idx,
-                        batch_regions,
-                        &cohort.samples,
-                        &sample_names,
-                        &contig_ranks,
-                        &config.ploidy_config,
-                        split_large_regions,
-                        buf_cap,
-                        config.io_config.bgzf_decoder,
-                        ring_ref,
-                        streams.as_mut(),
-                        Some(&mut sample_ewma_ns),
-                        Some(&mut sample_ewma_bytes_per_win),
-                        next_batch_windows,
-                    ) {
-                        Ok(Some(ingested)) => {
-                            apply_adaptive_io_observation(
-                                &mut adaptive_io,
-                                ring_ref,
-                                batch_idx,
-                                &ingested.stats,
-                                config.verbose,
-                            );
-                            match process_in_memory_batch(
-                                ingested,
-                                0.0,
-                                &mut batch_writer,
-                                &mut acc,
-                                &mut mem_log,
-                            ) {
-                                Ok(true) => {}
-                                Ok(false) => break,
-                                Err(e) => {
-                                    loop_res = Err(e);
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            loop_res = Err(e);
-                            break;
-                        }
-                    }
-                } else {
-                    let step: Result<bool> = (|| {
-                        let t_ingest = Instant::now();
-                        if fallback_store.is_none() {
-                            fallback_store = Some(RegionStore::new_ephemeral(memtable_bytes)?);
-                        }
-                        let store = fallback_store.as_ref().unwrap();
-                        let batch_desc = describe_batch_regions(batch_regions);
-                        let pct_before = if total_planned_windows > 0 {
-                            (acc.completed_windows as f64) * 100.0 / (total_planned_windows as f64)
-                        } else {
-                            0.0
-                        };
-
-                        let (slots, ploidy_contexts, batch_counters, num_tasks, slot_has_variants) =
-                            if let Some(s) = streams.as_mut() {
-                                let (slots, ploidy_contexts, region_plans) =
-                                    build_batch_slots_and_region_plans(
-                                        batch_regions,
-                                        &sample_names,
-                                        &config.ploidy_config,
-                                    );
-                                let num_slots = slots.len();
-                                if num_slots == 0 {
-                                    return Ok(true);
-                                }
-                                let slot_has_variants: Vec<AtomicBool> =
-                                    (0..num_slots).map(|_| AtomicBool::new(false)).collect();
-                                let num_tasks = s.len();
-                                let per_sample_counters = s
-                                    .par_iter_mut()
-                                    .map(|(sample_idx, stream)| -> Result<IoCounters> {
-                                        let sample_idx = *sample_idx;
-                                        let mut c_sum = IoCounters::default();
-                                        let sample = &cohort.samples[sample_idx];
-                                        for rp in &region_plans {
-                                            let (sparse_windows, c) = stream.read_region(
-                                                rp.contig_name,
-                                                rp.target_rank,
-                                                &contig_ranks,
-                                                rp.start,
-                                                rp.end,
-                                                rp.window_size,
-                                            )?;
-                                            c_sum.add_assign(c);
-                                            for (win_id, buf) in &sparse_windows {
-                                                config.ploidy_config.validate_sample_window(
-                                                    rp.contig_name,
-                                                    &sample.sample_name,
-                                                    buf,
-                                                )?;
-                                                if !buf.variants.is_empty()
-                                                    && *win_id >= rp.region_start_win
-                                                {
-                                                    let slot_idx = rp.region_slot_base
-                                                        + (*win_id - rp.region_start_win) as usize;
-                                                    if slot_idx < num_slots {
-                                                        slot_has_variants[slot_idx]
-                                                            .store(true, Ordering::Relaxed);
-                                                    }
-                                                }
-                                            }
-                                            store.put_sparse_sample_windows(
-                                                cohort.contigs[rp.target_rank].id,
-                                                sample.sample_id,
-                                                &sparse_windows,
-                                            )?;
-                                        }
-                                        Ok(c_sum)
-                                    })
-                                    .collect::<Result<Vec<_>>>()?;
-                                let mut c_tot = IoCounters::default();
-                                for c in per_sample_counters {
-                                    c_tot.add_assign(c);
-                                }
-                                (slots, ploidy_contexts, c_tot, num_tasks, slot_has_variants)
-                            } else {
-                                let (slots, ploidy_contexts, tasks) = build_batch_slots_and_tasks(
-                                    batch_regions,
-                                    &cohort.samples,
-                                    &sample_names,
-                                    &config.ploidy_config,
-                                    split_large_regions,
-                                );
-                                let num_slots = slots.len();
-                                if num_slots == 0 {
-                                    return Ok(true);
-                                }
-                                let slot_has_variants: Vec<AtomicBool> =
-                                    (0..num_slots).map(|_| AtomicBool::new(false)).collect();
-                                let num_tasks = tasks.len();
-                                let per_task_counters = tasks
-                                    .into_par_iter()
-                                    .map(|task| -> Result<IoCounters> {
-                                        let (sparse_windows, c) =
-                                            read_sample_sub_region_with_options(
-                                                task.sample,
-                                                task.contig_name,
-                                                task.sub_start,
-                                                task.sub_end,
-                                                task.window_size,
-                                                task.target_intervals,
-                                                buf_cap,
-                                                None,
-                                                config.io_config.bgzf_decoder,
-                                            )?;
-                                        for (win_id, buf) in &sparse_windows {
-                                            config.ploidy_config.validate_sample_window(
-                                                task.contig_name,
-                                                &task.sample.sample_name,
-                                                buf,
-                                            )?;
-                                            if !buf.variants.is_empty()
-                                                && *win_id >= task.region_start_win
-                                            {
-                                                let slot_idx = task.region_slot_base
-                                                    + (*win_id - task.region_start_win) as usize;
-                                                if slot_idx < num_slots {
-                                                    slot_has_variants[slot_idx]
-                                                        .store(true, Ordering::Relaxed);
-                                                }
-                                            }
-                                        }
-                                        store.put_sparse_sample_windows(
-                                            task.contig_id,
-                                            task.sample.sample_id,
-                                            &sparse_windows,
-                                        )?;
-                                        Ok(c)
-                                    })
-                                    .collect::<Result<Vec<_>>>()?;
-                                let mut c_tot = IoCounters::default();
-                                for c in per_task_counters {
-                                    c_tot.add_assign(c);
-                                }
-                                (slots, ploidy_contexts, c_tot, num_tasks, slot_has_variants)
-                            };
-
-                        let num_slots = slots.len();
-                        let batch_ingest_secs = t_ingest.elapsed().as_secs_f64();
-                        acc.ingest_parse_secs += batch_ingest_secs;
-                        acc.total_counters.add_assign(batch_counters);
-
-                        if config.verbose {
-                            let active_windows = (0..num_slots)
-                                .filter(|&i| {
-                                    slot_has_variants[i].load(Ordering::Relaxed)
-                                        && slots[i].overlaps_targets
-                                })
-                                .count();
-                            eprintln!(
-                                "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Ingested {} ({} tasks, SurrealKV) in {:.2}s ({}/{} active) | io: {:.1} MiB ({} reads, {} seeks){}; genotyping & encoding...",
-                                batch_idx + 1,
-                                total_batches,
-                                pct_before,
-                                pipeline_start.elapsed().as_secs_f64(),
-                                batch_desc,
-                                num_tasks,
-                                batch_ingest_secs,
-                                active_windows,
-                                num_slots,
-                                batch_counters.pread_bytes as f64 / (1024.0 * 1024.0),
-                                batch_counters.pread_calls,
-                                batch_counters.seeks,
-                                mem_log.get(false),
-                            );
-                        }
-
-                        let t_geno = Instant::now();
-                        let encoded = if config.filter_config.id_mode == VariantIdMode::Sequential {
-                            let site_counts = (0..num_slots)
-                                .into_par_iter()
-                                .map(|slot_idx| -> Result<usize> {
-                                    let slot = &slots[slot_idx];
-                                    if !slot_has_variants[slot_idx].load(Ordering::Relaxed)
-                                        || !slot.overlaps_targets
-                                    {
-                                        return Ok(0);
-                                    }
-                                    let sample_buffers = store.load_window(
-                                        slot.contig_id,
-                                        slot.win_id,
-                                        num_samples,
-                                    )?;
-                                    let unified = unify_window_sites_with_carriers(
-                                        &sample_buffers,
-                                        slot.win_start,
-                                        slot.win_end,
-                                        slot.win_targets.as_deref(),
-                                        Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                        config.filter_config.spanning_deletions,
-                                    );
-                                    Ok(unified.sites.len())
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            let mut slot_base_ids = Vec::with_capacity(num_slots);
-                            for cnt in site_counts {
-                                slot_base_ids.push(acc.next_seq_id);
-                                acc.next_seq_id = acc.next_seq_id.saturating_add(cnt as u64);
-                            }
-                            (0..num_slots)
-                                .into_par_iter()
-                                .map(|slot_idx| -> Result<(usize, usize, EncodedWindowChunk)> {
-                                    let slot = &slots[slot_idx];
-                                    if !slot_has_variants[slot_idx].load(Ordering::Relaxed)
-                                        || !slot.overlaps_targets
-                                    {
-                                        return Ok((slot_idx, 0, EncodedWindowChunk::default()));
-                                    }
-                                    let sample_buffers = store.load_window(
-                                        slot.contig_id,
-                                        slot.win_id,
-                                        num_samples,
-                                    )?;
-                                    let (site_count, chunk) =
-                                        genotype_and_encode_window_for_format_with_options(
-                                            slot.contig_id,
-                                            &slot.contig_name,
-                                            &sample_buffers,
-                                            slot.win_start,
-                                            slot.win_end,
-                                            slot.win_targets.as_deref(),
-                                            Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                            &config.filter_config,
-                                            &aggregator,
-                                            output_format,
-                                            config.io_config.compression_level,
-                                            slot_base_ids[slot_idx],
-                                        )?;
-                                    Ok((slot_idx, site_count, chunk))
-                                })
-                                .collect::<Result<Vec<_>>>()?
-                        } else {
-                            (0..num_slots)
-                                .into_par_iter()
-                                .map(|slot_idx| -> Result<(usize, usize, EncodedWindowChunk)> {
-                                    let slot = &slots[slot_idx];
-                                    if !slot_has_variants[slot_idx].load(Ordering::Relaxed)
-                                        || !slot.overlaps_targets
-                                    {
-                                        return Ok((slot_idx, 0, EncodedWindowChunk::default()));
-                                    }
-                                    let sample_buffers = store.load_window(
-                                        slot.contig_id,
-                                        slot.win_id,
-                                        num_samples,
-                                    )?;
-                                    let (site_count, chunk) =
-                                        genotype_and_encode_window_for_format_with_level(
-                                            slot.contig_id,
-                                            &slot.contig_name,
-                                            &sample_buffers,
-                                            slot.win_start,
-                                            slot.win_end,
-                                            slot.win_targets.as_deref(),
-                                            Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                            &config.filter_config,
-                                            &aggregator,
-                                            output_format,
-                                            config.io_config.compression_level,
-                                        )?;
-                                    Ok((slot_idx, site_count, chunk))
-                                })
-                                .collect::<Result<Vec<_>>>()?
-                        };
-
-                        for region in batch_regions {
-                            let (r_start, r_end) = region.window_id_range();
-                            store.clear_window_range(region.contig_id, r_start, r_end)?;
-                        }
-                        let batch_geno_secs = t_geno.elapsed().as_secs_f64();
-                        acc.genotype_encode_secs += batch_geno_secs;
-
-                        let mut batch_sites = 0usize;
-                        let mut chunks = Vec::with_capacity(encoded.len());
-                        for (slot_idx, site_count, chunk) in encoded {
-                            batch_sites += site_count;
-                            acc.total_variant_sites += site_count;
-                            if !chunk.bytes.is_empty() {
-                                chunks.push((slot_idx, chunk));
-                            }
-                        }
-                        let contig_names: Vec<String> =
-                            slots.into_iter().map(|s| s.contig_name).collect();
-                        drop(ploidy_contexts);
-
-                        let (writer_ok, write_wait_secs, writer_q, last_writer_timing) = batch_writer
-                            .send_or_write(WriteBatch {
-                                contig_names,
-                                chunks,
-                            })?;
-                        if !writer_ok {
-                            return Ok(false);
-                        }
-
-                        acc.completed_windows += num_slots;
-                        trim_allocator_memory();
-
-                        if config.verbose {
-                            let pct_after = if total_planned_windows > 0 {
-                                (acc.completed_windows as f64) * 100.0
-                                    / (total_planned_windows as f64)
-                            } else {
-                                100.0
-                            };
-                            eprintln!(
-                                "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Completed {}: geno={:.2}s, write_wait={:.2}s (q={}/{}, prev_writer={:.1}ms (idx={:.1} write={:.1} reclaim={:.1})) | +{} sites (total: {} sites){}",
-                                batch_idx + 1,
-                                total_batches,
-                                pct_after,
-                                pipeline_start.elapsed().as_secs_f64(),
-                                batch_desc,
-                                batch_geno_secs,
-                                write_wait_secs,
-                                writer_q,
-                                ASYNC_WRITER_QUEUE_DEPTH,
-                                last_writer_timing.total_us() as f64 / 1000.0,
-                                last_writer_timing.idx_us as f64 / 1000.0,
-                                last_writer_timing.write_us as f64 / 1000.0,
-                                last_writer_timing.reclaim_us as f64 / 1000.0,
-                                batch_sites,
-                                acc.total_variant_sites,
-                                mem_log.get(batch_idx + 1 == total_batches),
-                            );
-                        }
-                        Ok(true)
-                    })();
-                    match step {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(e) => {
-                            loop_res = Err(e);
-                            break;
-                        }
-                    }
+            let ingest_wait_secs = t_wait.elapsed().as_secs_f64();
+            match process_in_memory_batch(
+                ingested,
+                ingest_wait_secs,
+                &mut batch_writer,
+                &mut acc,
+                &mut mem_log,
+            ) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    loop_res = Err(e);
+                    break;
                 }
             }
-            let writer_secs = batch_writer.finish()?;
-            loop_res?;
-            Ok(writer_secs)
         }
+        drop(rx_ingest);
+        let writer_res = batch_writer.finish();
+        let ingest_res = ingest_handle
+            .join()
+            .expect("background ingest thread panicked");
+        let writer_secs = writer_res?;
+        loop_res?;
+        ingest_res?;
+        Ok(writer_secs)
     })?;
     write_index_secs += loop_writer_secs;
 
@@ -3412,7 +2652,6 @@ fn run_pvcf_update_pipeline(
         config.io_config.compression_level,
         &header_metadata,
     )?;
-    vcf_writer.set_output_sync_file_range(config.io_config.output_sync_file_range);
     let output_format = vcf_writer.output_format();
     let aggregator = DefaultDeepVariantAggregator;
 
@@ -3421,7 +2660,6 @@ fn run_pvcf_update_pipeline(
     let mut ingest_parse_secs = 0.0f64;
     let mut genotype_encode_secs = 0.0f64;
     let mut write_index_secs = 0.0f64;
-    let memtable_bytes = config.max_memtable_mb.max(16) * 1024 * 1024;
     let has_any_existing_gvcf = existing_gvcfs.iter().any(|g| g.is_some());
     let mut cached_contig_ploidy: Option<(u16, ContigPloidyContext, ContigPloidyContext)> = None;
     let total_regions = macro_regions.len();
@@ -3553,12 +2791,21 @@ fn run_pvcf_update_pipeline(
 
         // Phase 3: Sparse on-demand lookup on existing gVCFs (only if dirty intervals exist)
         let t_sparse = Instant::now();
-        let store_opt = if !macro_dirty_intervals.is_empty() && has_any_existing_gvcf {
-            let store = RegionStore::new_ephemeral(memtable_bytes)?;
-            existing_gvcfs
+        let mut dirty_existing: Vec<Vec<PackedWindowBuffer>> = (0..num_windows)
+            .map(|w_idx| {
+                if per_window_dirty[w_idx].is_empty() {
+                    Vec::new()
+                } else {
+                    vec![PackedWindowBuffer::new(); num_existing]
+                }
+            })
+            .collect();
+        if !macro_dirty_intervals.is_empty() && has_any_existing_gvcf {
+            let loaded: Vec<(usize, Vec<(u32, PackedWindowBuffer)>)> = existing_gvcfs
                 .par_iter()
-                .flatten()
-                .try_for_each(|sample| -> Result<()> {
+                .enumerate()
+                .filter_map(|(s_idx, gvcf_opt)| gvcf_opt.as_ref().map(|sample| (s_idx, sample)))
+                .map(|(s_idx, sample)| -> Result<(usize, Vec<(u32, PackedWindowBuffer)>)> {
                     let sparse_wins =
                         read_sample_intervals(sample, region, &macro_dirty_intervals)?;
                     for (_, buf) in &sparse_wins {
@@ -3568,17 +2815,20 @@ fn run_pvcf_update_pipeline(
                             buf,
                         )?;
                     }
-                    store.put_sparse_sample_windows(
-                        region.contig_id,
-                        sample.sample_id,
-                        &sparse_wins,
-                    )?;
-                    Ok(())
-                })?;
-            Some(store)
-        } else {
-            None
-        };
+                    Ok((s_idx, sparse_wins))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (s_idx, sparse_wins) in loaded {
+                for (win_id, buf) in sparse_wins {
+                    if win_id >= start_win && win_id <= end_win {
+                        let w_idx = (win_id - start_win) as usize;
+                        if !dirty_existing[w_idx].is_empty() {
+                            dirty_existing[w_idx][s_idx] = buf;
+                        }
+                    }
+                }
+            }
+        }
         ingest_parse_secs += t_sparse.elapsed().as_secs_f64();
 
         if config.verbose {
@@ -3629,10 +2879,7 @@ fn run_pvcf_update_pipeline(
             let dirty_records = if win_dirty.is_empty() {
                 Vec::new()
             } else {
-                let mut sample_buffers = match &store_opt {
-                    Some(store) => store.load_window(region.contig_id, win_id, num_existing)?,
-                    None => vec![PackedWindowBuffer::new(); num_existing],
-                };
+                let mut sample_buffers = dirty_existing[w_idx].clone();
                 for (s_idx, gvcf_opt) in existing_gvcfs.iter().enumerate() {
                     if gvcf_opt.is_none() {
                         sample_buffers[s_idx] = synthesize_existing_sample_window_buffer(
@@ -3851,7 +3098,6 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             filter_config: FilterConfig::default(),
             macro_region_size: 200_000,
             window_size: 100_000,
-            max_memtable_mb: 32,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -3915,7 +3161,6 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             filter_config: FilterConfig::default(),
             macro_region_size: 200_000,
             window_size: 100_000,
-            max_memtable_mb: 32,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -3943,7 +3188,6 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             filter_config: FilterConfig::default(),
             macro_region_size: 200_000,
             window_size: 100_000,
-            max_memtable_mb: 32,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -4076,7 +3320,6 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0:40:60:0,400
             filter_config: FilterConfig::default(),
             macro_region_size: 10_000_000,
             window_size: 1_000_000,
-            max_memtable_mb: 32,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -4128,7 +3371,6 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0:40:60:0,400
             filter_config: FilterConfig::default(),
             macro_region_size: 10_000_000,
             window_size: 1_000_000,
-            max_memtable_mb: 32,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -4212,7 +3454,6 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
             filter_config: FilterConfig::default(),
             macro_region_size: 10_000_000,
             window_size: 1_000_000,
-            max_memtable_mb: 32,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -4235,7 +3476,6 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
             filter_config: FilterConfig::default(),
             macro_region_size: 10_000_000,
             window_size: 1_000_000,
-            max_memtable_mb: 32,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -4255,7 +3495,6 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
             filter_config: FilterConfig::default(),
             macro_region_size: 10_000_000,
             window_size: 1_000_000,
-            max_memtable_mb: 32,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -4324,8 +3563,7 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
                 filter_config,
                 macro_region_size: 10_000,
                 window_size: 10_000,
-                max_memtable_mb: 32,
-                memory_budget_bytes: None,
+                    memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
             };
@@ -4500,8 +3738,7 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
                 filter_config: FilterConfig::default(),
                 macro_region_size: 10_000,
                 window_size: 1_000,
-                max_memtable_mb: 32,
-                memory_budget_bytes: None,
+                    memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
             };
@@ -4575,7 +3812,6 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
             },
             macro_region_size: 10_000,
             window_size: 1_000,
-            max_memtable_mb: 32,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -4673,8 +3909,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
                 filter_config: FilterConfig::default(),
                 macro_region_size: 4_000,
                 window_size: 1_000,
-                max_memtable_mb: 32,
-                memory_budget_bytes: None,
+                    memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
             };
@@ -4696,8 +3931,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
                 filter_config: FilterConfig::default(),
                 macro_region_size: 4_000,
                 window_size: 1_000,
-                max_memtable_mb: 32,
-                memory_budget_bytes: None,
+                    memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
             };
@@ -4722,8 +3956,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
                 filter_config: FilterConfig::default(),
                 macro_region_size: 4_000,
                 window_size: 1_000,
-                max_memtable_mb: 32,
-                memory_budget_bytes: None,
+                    memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
             };
@@ -4780,7 +4013,6 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
             filter_config: FilterConfig::default(),
             macro_region_size: 4_000,
             window_size: 1_000,
-            max_memtable_mb: 32,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -4800,7 +4032,6 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
             filter_config: FilterConfig::default(),
             macro_region_size: 4_000,
             window_size: 1_000,
-            max_memtable_mb: 32,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -4822,7 +4053,6 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
             filter_config: FilterConfig::default(),
             macro_region_size: 4_000,
             window_size: 1_000,
-            max_memtable_mb: 32,
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
@@ -4919,8 +4149,6 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             read_buffer_kb: Some(4),
             adaptive_io: false,
             read_ahead_blocks: Some(0),
-            prefetch_batches: 0,
-            async_writer: false,
             compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
             ..IoConfig::default()
         };
@@ -4929,8 +4157,6 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             read_buffer_kb: Some(4),
             adaptive_io: false,
             read_ahead_blocks: Some(3),
-            prefetch_batches: 1,
-            async_writer: true,
             compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
             ..IoConfig::default()
         };
@@ -4939,8 +4165,6 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             read_buffer_kb: Some(4),
             adaptive_io: false,
             read_ahead_blocks: Some(0),
-            prefetch_batches: 1,
-            async_writer: true,
             compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
             ..IoConfig::default()
         };
@@ -4957,8 +4181,7 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
                 filter_config: FilterConfig::default(),
                 macro_region_size: 50_000,
                 window_size: 50_000,
-                max_memtable_mb: 32,
-                memory_budget_bytes: None,
+                    memory_budget_bytes: None,
                 verbose: false,
                 io_config,
             };
@@ -4977,16 +4200,18 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
             run_with_io("indexed.vcf.gz", indexed_cfg)?;
         let indexed_vcf = String::from_utf8(read_bgzf_bytes(&indexed_vcf_path)?)?;
 
-        for (name, stream_cfg) in [
-            ("stream_ring.vcf.gz", stream_ring_cfg),
-            ("stream_sync.vcf.gz", stream_sync_cfg),
+        for (name, stream_cfg, expect_zero_seeks) in [
+            ("stream_ring.vcf.gz", stream_ring_cfg, true),
+            ("stream_sync.vcf.gz", stream_sync_cfg, false),
         ] {
             let (stream_vcf_path, stream_vcf_stats) = run_with_io(name, stream_cfg)?;
             let stream_vcf = String::from_utf8(read_bgzf_bytes(&stream_vcf_path)?)?;
             assert_eq!(stream_vcf, indexed_vcf);
             assert_eq!(indexed_vcf_stats.total_variant_sites, 5);
             assert_eq!(stream_vcf_stats.total_variant_sites, 5);
-            assert_eq!(stream_vcf_stats.total_seeks, 0);
+            if expect_zero_seeks {
+                assert_eq!(stream_vcf_stats.total_seeks, 0);
+            }
             assert!(stream_vcf_stats.total_pread_calls > 0);
             assert!(stream_vcf_stats.total_pread_bytes > 0);
         }
@@ -5052,8 +4277,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
                 filter_config: FilterConfig::default(),
                 macro_region_size: 100_000,
                 window_size: 100_000,
-                max_memtable_mb: 32,
-                memory_budget_bytes: None,
+                    memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig {
                     mode,
@@ -5078,30 +4302,6 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
         assert!(auto_stats.total_seeks > 0);
 
         Ok(())
-    }
-
-    #[test]
-    fn test_sort_streams_for_ingest_low_buf_then_ewma_then_sample_idx() {
-        // Items are popped from the tail of the Vec (`pop()`), so highest-priority item must be LAST.
-        // Low-buf (< 512 KiB) pops first (smallest buf first), then highest EWMA first, then smallest sample_idx.
-        let mut items = vec![
-            (0usize, 2_000_000usize),
-            (1usize, 2_000_000usize),
-            (2usize, 100_000usize),
-            (3usize, 2_000_000usize),
-            (4usize, 0usize),
-        ];
-        let ewma = [5_000u64, 50_000, 100, 5_000, 10];
-        sort_streams_for_ingest(&mut items, |&b| b, Some(&ewma));
-
-        let pop_order: Vec<usize> = items.iter().rev().map(|&(idx, _)| idx).collect();
-        assert_eq!(pop_order, vec![4, 2, 1, 0, 3]);
-
-        // Batch 0 tie-break when all EWMA = 0 and buffers are full -> ascending sample_idx pops first
-        let mut batch0 = vec![(0, 2_000_000), (1, 2_000_000), (2, 2_000_000)];
-        sort_streams_for_ingest(&mut batch0, |&b| b, None);
-        let pop0: Vec<usize> = batch0.iter().rev().map(|&(idx, _)| idx).collect();
-        assert_eq!(pop0, vec![0, 1, 2]);
     }
 
     #[test]
@@ -5145,11 +4345,11 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
         const GIB: u64 = 1024 * 1024 * 1024;
 
         // Throughput-first defaults never silently shrink window size with cohort size
-        assert_eq!(auto_window_size_for_cohort(10), 100_000);
-        assert_eq!(auto_window_size_for_cohort(365), 100_000);
-        assert_eq!(auto_window_size_for_cohort(1087), 100_000);
-        assert_eq!(auto_window_size_for_cohort(4000), 100_000);
-        assert_eq!(auto_window_size_for_cohort(10_000), 100_000);
+        assert_eq!(auto_window_size_with_budget(10, None), 100_000);
+        assert_eq!(auto_window_size_with_budget(365, None), 100_000);
+        assert_eq!(auto_window_size_with_budget(1087, None), 100_000);
+        assert_eq!(auto_window_size_with_budget(4000, None), 100_000);
+        assert_eq!(auto_window_size_with_budget(10_000, None), 100_000);
 
         // Opt-in --memory-budget steps down windows cleanly to fit 4 windows in budget/20
         assert_eq!(auto_window_size_with_budget(365, Some(64 * GIB)), 100_000);
@@ -5711,8 +4911,7 @@ MemAvailable:   45678900 kB
                 filter_config: FilterConfig::default(),
                 macro_region_size: 40_000,
                 window_size: 10_000,
-                max_memtable_mb: 32,
-                memory_budget_bytes: None,
+                    memory_budget_bytes: None,
                 verbose: false,
                 io_config,
             };
@@ -5723,23 +4922,24 @@ MemAvailable:   45678900 kB
             Ok((bytes, stats))
         };
 
-        let sync_cfg = IoConfig {
-            prefetch_batches: 0,
-            async_writer: false,
+        let indexed_cfg = IoConfig {
+            mode: IoMode::Indexed,
             ..IoConfig::default()
         };
-        let prefetch_shared_cfg = IoConfig {
-            prefetch_batches: 1,
-            async_writer: true,
+        let stream_cfg = IoConfig {
+            mode: IoMode::Stream,
             ..IoConfig::default()
         };
 
-        let (sync_bytes, sync_stats) = run_bcf("sync.bcf", sync_cfg)?;
-        let (pf_bytes, pf_stats) = run_bcf("prefetch.bcf", prefetch_shared_cfg)?;
-        assert_eq!(sync_bytes, pf_bytes);
-        assert_eq!(sync_stats.total_variant_sites, pf_stats.total_variant_sites);
-        assert!(sync_stats.total_variant_sites > 0);
-        assert!(!IoConfig::default().output_sync_file_range);
+        let (idx_bytes, idx_stats) = run_bcf("indexed.bcf", indexed_cfg)?;
+        let (stream_bytes, stream_stats) = run_bcf("stream.bcf", stream_cfg)?;
+        assert_eq!(idx_bytes, stream_bytes);
+        assert_eq!(
+            idx_stats.total_variant_sites,
+            stream_stats.total_variant_sites
+        );
+        assert!(idx_stats.total_variant_sites > 0);
+        assert!(IoConfig::default().adaptive_io);
 
         Ok(())
     }
@@ -5808,8 +5008,7 @@ MemAvailable:   45678900 kB
                 filter_config: FilterConfig::default(),
                 macro_region_size: 50_000,
                 window_size: 25_000,
-                max_memtable_mb: 32,
-                memory_budget_bytes: None,
+                    memory_budget_bytes: None,
                 verbose: false,
                 io_config,
             };
@@ -5824,8 +5023,6 @@ MemAvailable:   45678900 kB
             "indexed.bcf",
             IoConfig {
                 mode: IoMode::Indexed,
-                prefetch_batches: 0,
-                async_writer: false,
                 ..IoConfig::default()
             },
         )?;
@@ -5836,8 +5033,6 @@ MemAvailable:   45678900 kB
                 read_buffer_kb: Some(4),
                 read_ahead_blocks: Some(1),
                 adaptive_io: false,
-                prefetch_batches: 1,
-                async_writer: true,
                 ..IoConfig::default()
             },
         )?;

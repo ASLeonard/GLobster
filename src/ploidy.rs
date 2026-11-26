@@ -218,78 +218,6 @@ impl PloidyConfig {
         false
     }
 
-    /// Returns true if explicit sex or PAR rules are active.
-    #[inline]
-    pub fn has_sex_or_par_rules(&self) -> bool {
-        !self.sample_sex.is_empty() || self.custom_par_regions.is_some()
-    }
-
-    /// Computes the [`EffectivePloidy`] for `sample_name` on `contig` spanning `[start_pos, end_pos]`.
-    ///
-    /// Rules:
-    /// 1. **Configured always-haploid contigs (`--haploid-contigs`)**: `EffectivePloidy::Haploid`.
-    /// 2. **X chromosome (`chrX` / `X`)**:
-    ///    - Inside configured PAR (`--par-bed`): `EffectivePloidy::Diploid` for both males and females.
-    ///    - Outside PAR (non-PAR `chrX`):
-    ///      - `Female` (`XX`): `EffectivePloidy::Diploid`
-    ///      - `Male` (`XY`): `EffectivePloidy::Haploid`
-    ///      - `Unknown`: preserves `record_is_haploid` (`Haploid` if the gVCF record is haploid, else `Diploid`).
-    /// 3. **Y chromosome (`chrY` / `Y`)**:
-    ///    - `Female` (`XX`): `EffectivePloidy::Zero` (suppresses female `chrY` records to `.` with `AN += 0`).
-    ///    - `Male` (`XY`): `EffectivePloidy::Diploid` inside configured PAR, `EffectivePloidy::Haploid` outside PAR.
-    ///    - `Unknown`: `EffectivePloidy::Diploid` inside configured PAR; outside PAR preserves `record_is_haploid`.
-    /// 4. **All other contigs**: preserves `record_is_haploid` (`Haploid` if the gVCF record is haploid, else `Diploid`).
-    #[inline]
-    pub fn effective_ploidy(
-        &self,
-        contig: &str,
-        start_pos: u32,
-        end_pos: u32,
-        sample_name: &str,
-        record_is_haploid: bool,
-    ) -> EffectivePloidy {
-        if self.is_haploid_contig(contig) {
-            return EffectivePloidy::Haploid;
-        }
-
-        if is_x_contig(contig) {
-            if self.is_par(contig, start_pos, end_pos) {
-                return EffectivePloidy::Diploid;
-            }
-            return match self.get_sample_sex(sample_name) {
-                SampleSex::Female => EffectivePloidy::Diploid,
-                SampleSex::Male => EffectivePloidy::Haploid,
-                SampleSex::Unknown => {
-                    if record_is_haploid {
-                        EffectivePloidy::Haploid
-                    } else {
-                        EffectivePloidy::Diploid
-                    }
-                }
-            };
-        }
-
-        if is_y_contig(contig) {
-            let sex = self.get_sample_sex(sample_name);
-            if sex == SampleSex::Female {
-                return EffectivePloidy::Zero;
-            }
-            if self.is_par(contig, start_pos, end_pos) {
-                return EffectivePloidy::Diploid;
-            }
-            if sex == SampleSex::Male || record_is_haploid {
-                return EffectivePloidy::Haploid;
-            }
-            return EffectivePloidy::Diploid;
-        }
-
-        if record_is_haploid {
-            EffectivePloidy::Haploid
-        } else {
-            EffectivePloidy::Diploid
-        }
-    }
-
     /// Validates that sample records in `window` on `contig` match the configured haploid ploidy.
     ///
     /// Fails when `--haploid-contigs` or `--sex-map` (for male non-PAR `X`/`Y` regions) is configured
@@ -530,22 +458,17 @@ HG005,unknown
 
     #[test]
     fn test_custom_par_empty_defaults_and_effective_ploidy() -> Result<()> {
+        let eff = |cfg: &PloidyConfig, contig: &str, pos: u32, sample: &str, hap: bool| {
+            ContigPloidyContext::new(contig, &[sample.to_string()], cfg)
+                .effective_ploidy_for_sample(0, pos, pos, hap)
+        };
         let default_cfg = PloidyConfig::new();
         assert!(!default_cfg.is_haploid_contig("chrM"));
         assert!(!default_cfg.is_haploid_contig("MT"));
         assert!(!default_cfg.is_par("chrX", 500_000, 500_000));
-        assert_eq!(
-            default_cfg.effective_ploidy("chrM", 1_000, 1_000, "S1", false),
-            EffectivePloidy::Diploid
-        );
-        assert_eq!(
-            default_cfg.effective_ploidy("chrM", 1_000, 1_000, "S1", true),
-            EffectivePloidy::Haploid
-        );
-        assert_eq!(
-            default_cfg.effective_ploidy("chrY", 15_000_000, 15_000_000, "S1", false),
-            EffectivePloidy::Diploid
-        );
+        assert_eq!(eff(&default_cfg, "chrM", 1_000, "S1", false), EffectivePloidy::Diploid);
+        assert_eq!(eff(&default_cfg, "chrM", 1_000, "S1", true), EffectivePloidy::Haploid);
+        assert_eq!(eff(&default_cfg, "chrY", 15_000_000, "S1", false), EffectivePloidy::Diploid);
 
         let dir = tempdir()?;
         let par_bed = dir.path().join("par.bed");
@@ -561,54 +484,24 @@ HG005,unknown
         cfg.set_sample_sex("FEMALE_1", SampleSex::Female);
 
         // 1. chrX PAR1 (10,001..=2,781,479): both Male and Female are Diploid
-        assert_eq!(
-            cfg.effective_ploidy("chrX", 500_000, 500_000, "MALE_1", false),
-            EffectivePloidy::Diploid
-        );
-        assert_eq!(
-            cfg.effective_ploidy("chrX", 500_000, 500_000, "FEMALE_1", false),
-            EffectivePloidy::Diploid
-        );
+        assert_eq!(eff(&cfg, "chrX", 500_000, "MALE_1", false), EffectivePloidy::Diploid);
+        assert_eq!(eff(&cfg, "chrX", 500_000, "FEMALE_1", false), EffectivePloidy::Diploid);
 
         // 2. chrX non-PAR (e.g. 50,000,000): Male is Haploid, Female is Diploid
-        assert_eq!(
-            cfg.effective_ploidy("chrX", 50_000_000, 50_000_000, "MALE_1", false),
-            EffectivePloidy::Haploid
-        );
-        assert_eq!(
-            cfg.effective_ploidy("chrX", 50_000_000, 50_000_000, "FEMALE_1", false),
-            EffectivePloidy::Diploid
-        );
+        assert_eq!(eff(&cfg, "chrX", 50_000_000, "MALE_1", false), EffectivePloidy::Haploid);
+        assert_eq!(eff(&cfg, "chrX", 50_000_000, "FEMALE_1", false), EffectivePloidy::Diploid);
 
         // 3. chrX PAR2 (155,701,383..=156,030,895): Male is Diploid again
-        assert_eq!(
-            cfg.effective_ploidy("chrX", 155_800_000, 155_800_000, "MALE_1", false),
-            EffectivePloidy::Diploid
-        );
+        assert_eq!(eff(&cfg, "chrX", 155_800_000, "MALE_1", false), EffectivePloidy::Diploid);
 
         // 4. chrY non-PAR (e.g. 15,000,000): Male is Haploid, Female is Zero, Unknown preserves record ploidy
-        assert_eq!(
-            cfg.effective_ploidy("chrY", 15_000_000, 15_000_000, "MALE_1", false),
-            EffectivePloidy::Haploid
-        );
-        assert_eq!(
-            cfg.effective_ploidy("chrY", 15_000_000, 15_000_000, "FEMALE_1", false),
-            EffectivePloidy::Zero
-        );
-        assert_eq!(
-            cfg.effective_ploidy("chrY", 15_000_000, 15_000_000, "UNLISTED", false),
-            EffectivePloidy::Diploid
-        );
+        assert_eq!(eff(&cfg, "chrY", 15_000_000, "MALE_1", false), EffectivePloidy::Haploid);
+        assert_eq!(eff(&cfg, "chrY", 15_000_000, "FEMALE_1", false), EffectivePloidy::Zero);
+        assert_eq!(eff(&cfg, "chrY", 15_000_000, "UNLISTED", false), EffectivePloidy::Diploid);
 
         // 5. chrM (explicitly configured) is Haploid; MT (not configured) preserves native ploidy
-        assert_eq!(
-            cfg.effective_ploidy("chrM", 1_000, 1_000, "MALE_1", false),
-            EffectivePloidy::Haploid
-        );
-        assert_eq!(
-            cfg.effective_ploidy("MT", 1_000, 1_000, "FEMALE_1", false),
-            EffectivePloidy::Diploid
-        );
+        assert_eq!(eff(&cfg, "chrM", 1_000, "MALE_1", false), EffectivePloidy::Haploid);
+        assert_eq!(eff(&cfg, "MT", 1_000, "FEMALE_1", false), EffectivePloidy::Diploid);
 
         Ok(())
     }

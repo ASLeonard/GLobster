@@ -2,7 +2,7 @@ use crate::index::TargetInterval;
 use crate::pl::{
     allele_deletes_pos, allele_matches_padded, normalize_allele, trim_common_allele_suffix,
 };
-use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, EffectivePloidy, PloidyConfig};
+use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, EffectivePloidy};
 use crate::schema::{AlleleBytes, FilterStatus, PackedWindowBuffer, VariantRecord};
 use smallvec::SmallVec;
 use std::cell::RefCell;
@@ -187,23 +187,6 @@ pub fn has_called_spanning_deletion(
     false
 }
 
-/// Discovers and unifies all cohort variant sites within `[window_start, window_end]`
-/// across `sample_windows`.
-///
-/// - Only positions with at least one qualifying `VariantRecord` (`PASS` or non-`0/0` call)
-///   become `UnifiedSite`s; positions where all samples have `RefBlock`s or `0/0` `RefCall`s
-///   are skipped.
-/// - Uncalled candidate `ALT` alleles (`AC=0`) are pruned when at least one alternate allele
-///   is called at `pos`, and shared trailing reference bases across `REF` and `ALT` are
-///   right-trimmed to their minimal VCF 4.3 representation.
-pub fn unify_window_sites(
-    sample_windows: &[PackedWindowBuffer],
-    window_start: u32,
-    window_end: u32,
-) -> Vec<UnifiedSite> {
-    unify_window_sites_filtered(sample_windows, window_start, window_end, None)
-}
-
 /// Formats a pruned uncalled candidate allele `(sample_ref, sample_alt)` relative to
 /// `cohort_ref` for `INFO/UNCALLED`.
 #[inline]
@@ -230,66 +213,6 @@ pub(crate) fn format_uncalled_alt(s_ref: &[u8], s_alt: &[u8], cohort_ref: &[u8])
     }
 }
 
-/// Discovers and unifies cohort variant sites within `[window_start, window_end]`, optionally
-/// filtering emitted sites to those whose reference span `[pos, end_pos()]` overlaps at least
-/// one interval in `target_intervals`.
-pub fn unify_window_sites_filtered(
-    sample_windows: &[PackedWindowBuffer],
-    window_start: u32,
-    window_end: u32,
-    target_intervals: Option<&[TargetInterval]>,
-) -> Vec<UnifiedSite> {
-    unify_window_sites_with_ploidy(
-        sample_windows,
-        window_start,
-        window_end,
-        target_intervals,
-        None,
-    )
-}
-
-/// Discovers and unifies cohort variant sites within `[window_start, window_end]`, optionally
-/// filtering by `target_intervals` and ignoring samples whose effective ploidy at `(contig, pos)`
-/// is [`EffectivePloidy::Zero`] (e.g. female `XX` samples on `chrY`).
-pub fn unify_window_sites_with_ploidy(
-    sample_windows: &[PackedWindowBuffer],
-    window_start: u32,
-    window_end: u32,
-    target_intervals: Option<&[TargetInterval]>,
-    ploidy_context: Option<(&str, &[String], &PloidyConfig)>,
-) -> Vec<UnifiedSite> {
-    let owned_ctx = ploidy_context.map(|(contig_name, sample_names, cfg)| {
-        ContigPloidyContext::new(contig_name, sample_names, cfg)
-    });
-    unify_window_sites_with_context(
-        sample_windows,
-        window_start,
-        window_end,
-        target_intervals,
-        owned_ctx.as_ref(),
-    )
-}
-
-/// Discovers and unifies cohort variant sites within `[window_start, window_end]` using a
-/// pre-resolved [`ContigPloidyContext`] and flat sorted vector grouping (zero `BTreeMap` or
-/// `HashMap` allocations).
-pub fn unify_window_sites_with_context(
-    sample_windows: &[PackedWindowBuffer],
-    window_start: u32,
-    window_end: u32,
-    target_intervals: Option<&[TargetInterval]>,
-    contig_ploidy: Option<&ContigPloidyContext>,
-) -> Vec<UnifiedSite> {
-    unify_window_sites_with_options(
-        sample_windows,
-        window_start,
-        window_end,
-        target_intervals,
-        contig_ploidy,
-        true,
-    )
-}
-
 /// Carrier variant pointer for a [`UnifiedSite`] in [`UnifiedWindow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SiteCarrier {
@@ -297,13 +220,11 @@ pub struct SiteCarrier {
     pub var_idx: u32,
 }
 
-/// Unified Micro-Window sites paired with CSR carrier indexes (`site_carriers`, `span_del_carriers`)
+/// Unified Micro-Window sites paired with CSR spanning-deletion carrier indexes (`span_del_carriers`)
 /// and per-sample max variant span metadata for fast genotyper cursor positioning and sparse sweeps.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnifiedWindow {
     pub sites: Vec<UnifiedSite>,
-    pub carrier_offsets: Vec<u32>,
-    pub site_carriers: Vec<SiteCarrier>,
     pub span_del_offsets: Vec<u32>,
     pub span_del_carriers: Vec<SiteCarrier>,
     pub sample_max_var_span: Vec<u32>,
@@ -324,7 +245,6 @@ struct CandidateRecord {
 struct UnifyScratch {
     qualifying_bits: Vec<u64>,
     flat_records: Vec<CandidateRecord>,
-    radix_scratch: Vec<CandidateRecord>,
     multi_base_records: Vec<(usize, usize)>,
 }
 
@@ -333,7 +253,6 @@ impl UnifyScratch {
         Self {
             qualifying_bits: Vec::new(),
             flat_records: Vec::new(),
-            radix_scratch: Vec::new(),
             multi_base_records: Vec::new(),
         }
     }
@@ -343,67 +262,28 @@ thread_local! {
     static UNIFY_TLS: RefCell<UnifyScratch> = RefCell::new(UnifyScratch::new());
 }
 
-fn sort_candidates_by_rel_pos(
-    records: &mut Vec<CandidateRecord>,
-    scratch: &mut Vec<CandidateRecord>,
-    allow_radix: bool,
+#[inline]
+fn push_normalized_cohort_alt(
+    cohort_alts: &mut SmallVec<[AlleleBytes; 2]>,
+    sample_ref: &[u8],
+    alt: &[u8],
+    cohort_ref: &[u8],
+    same_ref: bool,
 ) {
-    if !allow_radix || records.len() < 128 {
-        records.sort_by_key(|r| r.rel_pos);
-        return;
-    }
-
-    const RADIX_BITS: usize = 10;
-    const RADIX_SIZE: usize = 1 << RADIX_BITS;
-    const RADIX_MASK: u32 = (RADIX_SIZE - 1) as u32;
-
-    let mut counts = [0u32; RADIX_SIZE];
-    for r in records.iter() {
-        counts[(r.rel_pos & RADIX_MASK) as usize] += 1;
-    }
-    let mut offsets = [0usize; RADIX_SIZE];
-    let mut acc = 0usize;
-    for (dst, &c) in offsets.iter_mut().zip(counts.iter()) {
-        *dst = acc;
-        acc += c as usize;
-    }
-    scratch.clear();
-    scratch.resize(records.len(), records[0]);
-    for &r in records.iter() {
-        let bucket = (r.rel_pos & RADIX_MASK) as usize;
-        let dst = offsets[bucket];
-        offsets[bucket] = dst + 1;
-        scratch[dst] = r;
-    }
-
-    counts.fill(0);
-    let mut needs_pass2 = false;
-    for r in scratch.iter() {
-        let bucket = ((r.rel_pos >> RADIX_BITS) & RADIX_MASK) as usize;
-        counts[bucket] += 1;
-        if bucket != 0 {
-            needs_pass2 = true;
+    if same_ref {
+        if alt != cohort_ref && !cohort_alts.iter().any(|c| c.as_slice() == alt) {
+            cohort_alts.push(AlleleBytes::from_slice(alt));
         }
-    }
-    if !needs_pass2 {
-        std::mem::swap(records, scratch);
         return;
     }
-    acc = 0;
-    for (dst, &c) in offsets.iter_mut().zip(counts.iter()) {
-        *dst = acc;
-        acc += c as usize;
-    }
-    for &r in scratch.iter() {
-        let bucket = ((r.rel_pos >> RADIX_BITS) & RADIX_MASK) as usize;
-        let dst = offsets[bucket];
-        offsets[bucket] = dst + 1;
-        records[dst] = r;
+    let norm_alt = normalize_allele(sample_ref, alt, cohort_ref);
+    if norm_alt.as_slice() != cohort_ref && !cohort_alts.contains(&norm_alt) {
+        cohort_alts.push(norm_alt);
     }
 }
 
 /// Discovers and unifies all cohort variant sites within `[window_start, window_end]` and returns
-/// compressed sparse row (CSR) carrier/spanning-deletion indexes plus per-sample max variant spans.
+/// compressed sparse row (CSR) spanning-deletion indexes plus per-sample max variant spans.
 pub fn unify_window_sites_with_carriers(
     sample_windows: &[PackedWindowBuffer],
     window_start: u32,
@@ -415,8 +295,6 @@ pub fn unify_window_sites_with_carriers(
     let num_samples = sample_windows.len();
     let empty_window = |sample_max_var_span: Vec<u32>| UnifiedWindow {
         sites: Vec::new(),
-        carrier_offsets: vec![0],
-        site_carriers: Vec::new(),
         span_del_offsets: vec![0],
         span_del_carriers: Vec::new(),
         sample_max_var_span,
@@ -439,13 +317,13 @@ pub fn unify_window_sites_with_carriers(
         let UnifyScratch {
             qualifying_bits,
             flat_records,
-            radix_scratch,
             multi_base_records,
         } = &mut *tls;
 
         let mut sample_max_var_span = vec![0u32; num_samples];
         multi_base_records.clear();
         flat_records.clear();
+        flat_records.reserve(total_variants);
         let is_autosomal =
             contig_ploidy.is_none_or(|ctx| ctx.kind() == ContigPloidyKind::Autosomal);
         let window_len = window_end
@@ -456,145 +334,88 @@ pub fn unify_window_sites_with_carriers(
         let use_bitset = window_len.is_some_and(|l| l <= RADIX_BITSET_MAX_WINDOW);
 
         if use_bitset {
-            let len = window_len.unwrap();
-            let needed_words = len.div_ceil(64);
+            let needed_words = window_len.unwrap().div_ceil(64);
             qualifying_bits.clear();
             qualifying_bits.resize(needed_words, 0);
-            let mut has_qualifying = false;
-            let mut all_qualifying = true;
+        }
+        let mut has_qualifying = false;
+        let mut all_qualifying = true;
 
-            for (s_idx, sample_buf) in sample_windows.iter().enumerate() {
-                let mut max_span = 0u32;
-                for (v_idx, var) in sample_buf.variants.iter().enumerate() {
-                    let span = var.ref_allele.len().saturating_sub(1) as u32;
-                    max_span = max_span.max(span);
-                    let var_end = var.pos + span;
-                    if var_end < window_start || var.pos > window_end {
-                        continue;
-                    }
-                    let eff_ploidy = if is_autosomal {
-                        if var.is_haploid() {
-                            EffectivePloidy::Haploid
-                        } else {
-                            EffectivePloidy::Diploid
-                        }
+        for (s_idx, sample_buf) in sample_windows.iter().enumerate() {
+            let mut max_span = 0u32;
+            for (v_idx, var) in sample_buf.variants.iter().enumerate() {
+                let span = var.ref_allele.len().saturating_sub(1) as u32;
+                max_span = max_span.max(span);
+                let var_end = var.pos + span;
+                if var_end < window_start || var.pos > window_end {
+                    continue;
+                }
+                let eff_ploidy = if is_autosomal {
+                    if var.is_haploid() {
+                        EffectivePloidy::Haploid
                     } else {
-                        contig_ploidy.unwrap().effective_ploidy_for_sample(
-                            s_idx,
-                            var.pos,
-                            var_end,
-                            var.is_haploid(),
-                        )
-                    };
-                    if eff_ploidy == EffectivePloidy::Zero {
-                        continue;
+                        EffectivePloidy::Diploid
                     }
-                    let qual = is_qualifying_variant(var);
-                    if spanning_deletions
-                        && qual
-                        && var_end > var.pos
-                        && var
-                            .alt_alleles
-                            .iter()
-                            .any(|a| a.len() < var.ref_allele.len())
-                    {
-                        multi_base_records.push((s_idx, v_idx));
-                    }
-                    if var.pos >= window_start {
-                        let rel = (var.pos - window_start) as usize;
-                        if qual {
+                } else {
+                    contig_ploidy.unwrap().effective_ploidy_for_sample(
+                        s_idx,
+                        var.pos,
+                        var_end,
+                        var.is_haploid(),
+                    )
+                };
+                if eff_ploidy == EffectivePloidy::Zero {
+                    continue;
+                }
+                let qual = is_qualifying_variant(var);
+                if spanning_deletions
+                    && qual
+                    && var_end > var.pos
+                    && var
+                        .alt_alleles
+                        .iter()
+                        .any(|a| a.len() < var.ref_allele.len())
+                {
+                    multi_base_records.push((s_idx, v_idx));
+                }
+                if var.pos >= window_start {
+                    let rel = (var.pos - window_start) as usize;
+                    if qual {
+                        if use_bitset {
                             qualifying_bits[rel >> 6] |= 1u64 << (rel & 63);
-                            has_qualifying = true;
-                        } else {
-                            all_qualifying = false;
                         }
-                        flat_records.push(CandidateRecord {
-                            rel_pos: rel as u32,
-                            s_idx: s_idx as u32,
-                            v_idx: v_idx as u32,
-                            eff_ploidy,
-                            is_qual: qual,
-                        });
-                    }
-                }
-                sample_max_var_span[s_idx] = max_span;
-            }
-
-            if !has_qualifying {
-                return empty_window(sample_max_var_span);
-            }
-            if !all_qualifying {
-                flat_records.retain(|c| {
-                    c.is_qual
-                        || (qualifying_bits[(c.rel_pos as usize) >> 6]
-                            & (1u64 << (c.rel_pos & 63)))
-                            != 0
-                });
-            }
-        } else {
-            flat_records.reserve(total_variants);
-            for (s_idx, sample_buf) in sample_windows.iter().enumerate() {
-                let mut max_span = 0u32;
-                for (v_idx, var) in sample_buf.variants.iter().enumerate() {
-                    let span = var.ref_allele.len().saturating_sub(1) as u32;
-                    max_span = max_span.max(span);
-                    let var_end = var.pos + span;
-                    if var_end < window_start || var.pos > window_end {
-                        continue;
-                    }
-                    let eff_ploidy = if is_autosomal {
-                        if var.is_haploid() {
-                            EffectivePloidy::Haploid
-                        } else {
-                            EffectivePloidy::Diploid
-                        }
+                        has_qualifying = true;
                     } else {
-                        contig_ploidy.unwrap().effective_ploidy_for_sample(
-                            s_idx,
-                            var.pos,
-                            var_end,
-                            var.is_haploid(),
-                        )
-                    };
-                    if eff_ploidy == EffectivePloidy::Zero {
-                        continue;
+                        all_qualifying = false;
                     }
-                    let qual = is_qualifying_variant(var);
-                    if spanning_deletions
-                        && qual
-                        && var_end > var.pos
-                        && var
-                            .alt_alleles
-                            .iter()
-                            .any(|a| a.len() < var.ref_allele.len())
-                    {
-                        multi_base_records.push((s_idx, v_idx));
-                    }
-                    if var.pos >= window_start {
-                        flat_records.push(CandidateRecord {
-                            rel_pos: var.pos - window_start,
-                            s_idx: s_idx as u32,
-                            v_idx: v_idx as u32,
-                            eff_ploidy,
-                            is_qual: qual,
-                        });
-                    }
+                    flat_records.push(CandidateRecord {
+                        rel_pos: rel as u32,
+                        s_idx: s_idx as u32,
+                        v_idx: v_idx as u32,
+                        eff_ploidy,
+                        is_qual: qual,
+                    });
                 }
-                sample_max_var_span[s_idx] = max_span;
             }
+            sample_max_var_span[s_idx] = max_span;
         }
 
-        if flat_records.is_empty() {
+        if !has_qualifying || flat_records.is_empty() {
             return empty_window(sample_max_var_span);
         }
+        if use_bitset && !all_qualifying {
+            flat_records.retain(|c| {
+                c.is_qual
+                    || (qualifying_bits[(c.rel_pos as usize) >> 6]
+                        & (1u64 << (c.rel_pos & 63)))
+                        != 0
+            });
+        }
 
-        sort_candidates_by_rel_pos(flat_records, radix_scratch, use_bitset);
+        flat_records.sort_by_key(|r| r.rel_pos);
 
         let est_sites = flat_records.len().min(4096);
         let mut unified_sites = Vec::with_capacity(est_sites);
-        let mut carrier_offsets = Vec::with_capacity(est_sites + 1);
-        carrier_offsets.push(0u32);
-        let mut site_carriers = Vec::with_capacity(flat_records.len());
 
         let mut group_start = 0usize;
         while group_start < flat_records.len() {
@@ -644,22 +465,13 @@ pub fn unify_window_sites_with_carriers(
                         }
                         continue;
                     }
-                    if same_ref {
-                        if alt.as_slice() == cohort_ref.as_slice()
-                            || cohort_alts.iter().any(|c| c.as_slice() == alt.as_slice())
-                        {
-                            continue;
-                        }
-                        cohort_alts.push(alt.clone());
-                        continue;
-                    }
-                    let norm_alt = normalize_allele(&r.ref_allele, alt, &cohort_ref);
-                    if norm_alt.as_slice() == cohort_ref.as_slice() {
-                        continue;
-                    }
-                    if !cohort_alts.contains(&norm_alt) {
-                        cohort_alts.push(norm_alt);
-                    }
+                    push_normalized_cohort_alt(
+                        &mut cohort_alts,
+                        &r.ref_allele,
+                        alt,
+                        &cohort_ref,
+                        same_ref,
+                    );
                 }
             }
 
@@ -675,22 +487,13 @@ pub fn unify_window_sites_with_carriers(
                     }
                     let same_ref = r.ref_allele.as_slice() == cohort_ref.as_slice();
                     for alt in &r.alt_alleles {
-                        if same_ref {
-                            if alt.as_slice() == cohort_ref.as_slice()
-                                || cohort_alts.iter().any(|c| c.as_slice() == alt.as_slice())
-                            {
-                                continue;
-                            }
-                            cohort_alts.push(alt.clone());
-                            continue;
-                        }
-                        let norm_alt = normalize_allele(&r.ref_allele, alt, &cohort_ref);
-                        if norm_alt.as_slice() == cohort_ref.as_slice() {
-                            continue;
-                        }
-                        if !cohort_alts.contains(&norm_alt) {
-                            cohort_alts.push(norm_alt);
-                        }
+                        push_normalized_cohort_alt(
+                            &mut cohort_alts,
+                            &r.ref_allele,
+                            alt,
+                            &cohort_ref,
+                            same_ref,
+                        );
                     }
                 }
             }
@@ -708,22 +511,16 @@ pub fn unify_window_sites_with_carriers(
                 for cand in records {
                     let r = record_ref(cand);
                     for (alt_idx, alt) in r.alt_alleles.iter().enumerate() {
-                        if is_local_allele_called(r, alt_idx + 1, cand.eff_ploidy) {
+                        if is_local_allele_called(r, alt_idx + 1, cand.eff_ploidy)
+                            || alt.as_slice() == r.ref_allele.as_slice()
+                            || cohort_alts.iter().any(|c_alt| {
+                                allele_matches_padded(&r.ref_allele, alt, &cohort_ref, c_alt)
+                            })
+                        {
                             continue;
                         }
-                        if alt.as_slice() == r.ref_allele.as_slice() {
-                            continue;
-                        }
-                        if cohort_alts.iter().any(|c_alt| {
-                            allele_matches_padded(&r.ref_allele, alt, &cohort_ref, c_alt)
-                        }) {
-                            continue;
-                        }
-
-                        // Minimally right-trim `(r.ref_allele, alt)` before formatting for `INFO/UNCALLED`
                         let formatted_uncalled =
                             format_uncalled_alt(&r.ref_allele, alt, &cohort_ref);
-
                         if !uncalled_alts.contains(&formatted_uncalled) {
                             uncalled_alts.push(formatted_uncalled);
                         }
@@ -737,19 +534,6 @@ pub fn unify_window_sites_with_carriers(
             {
                 continue;
             }
-
-            // Keep each carrier sample's first variant at `pos` in ascending sample order.
-            let mut last_carrier_sample: Option<u32> = None;
-            for cand in records {
-                if last_carrier_sample != Some(cand.s_idx) {
-                    last_carrier_sample = Some(cand.s_idx);
-                    site_carriers.push(SiteCarrier {
-                        sample_idx: cand.s_idx,
-                        var_idx: cand.v_idx,
-                    });
-                }
-            }
-            carrier_offsets.push(site_carriers.len() as u32);
 
             unified_sites.push(UnifiedSite {
                 pos,
@@ -856,35 +640,12 @@ pub fn unify_window_sites_with_carriers(
 
         UnifiedWindow {
             sites: unified_sites,
-            carrier_offsets,
-            site_carriers,
             span_del_offsets,
             span_del_carriers,
             sample_max_var_span,
             site_has_span_del,
         }
     })
-}
-
-/// Discovers and unifies cohort variant sites within `[window_start, window_end]`, optionally
-/// injecting symbolic spanning deletion (`*`) alleles when `spanning_deletions` is `true`.
-pub fn unify_window_sites_with_options(
-    sample_windows: &[PackedWindowBuffer],
-    window_start: u32,
-    window_end: u32,
-    target_intervals: Option<&[TargetInterval]>,
-    contig_ploidy: Option<&ContigPloidyContext>,
-    spanning_deletions: bool,
-) -> Vec<UnifiedSite> {
-    unify_window_sites_with_carriers(
-        sample_windows,
-        window_start,
-        window_end,
-        target_intervals,
-        contig_ploidy,
-        spanning_deletions,
-    )
-    .sites
 }
 
 #[cfg(test)]
@@ -919,6 +680,10 @@ mod tests {
         }
     }
 
+    fn unify_sites(sample_windows: &[PackedWindowBuffer], start: u32, end: u32) -> Vec<UnifiedSite> {
+        unify_window_sites_with_carriers(sample_windows, start, end, None, None, true).sites
+    }
+
     #[test]
     fn test_refcall_only_site_is_not_emitted() {
         let mut s0 = PackedWindowBuffer::new();
@@ -931,7 +696,7 @@ mod tests {
             [GenotypeAllele::REF, GenotypeAllele::REF],
         ));
 
-        let sites = unify_window_sites(&[s0], 1, 100_000);
+        let sites = unify_sites(&[s0], 1, 100_000);
         assert!(sites.is_empty());
     }
 
@@ -970,7 +735,7 @@ mod tests {
             [GenotypeAllele::REF, GenotypeAllele::REF],
         ));
 
-        let sites = unify_window_sites(&[s0, s1, s2], 1, 100_000);
+        let sites = unify_sites(&[s0, s1, s2], 1, 100_000);
         assert_eq!(sites.len(), 1);
         let site = &sites[0];
         assert_eq!(site.pos, 500);
@@ -1029,7 +794,7 @@ mod tests {
             [GenotypeAllele::REF, GenotypeAllele::allele(1)],
         ));
 
-        let sites = unify_window_sites(&[s0, s1], 1, 100_000);
+        let sites = unify_sites(&[s0, s1], 1, 100_000);
         assert_eq!(sites.len(), 3);
 
         // Pos 600: T pruned -> REF=A, ALT=[G], UNCALLED=[T]
@@ -1101,7 +866,7 @@ mod tests {
             [GenotypeAllele::REF, GenotypeAllele::REF],
         ));
 
-        let sites = unify_window_sites(&[s0, s1], 1, 100_000);
+        let sites = unify_sites(&[s0, s1], 1, 100_000);
         assert_eq!(sites.len(), 2);
 
         assert_eq!(sites[0].pos, 1422);
@@ -1124,8 +889,8 @@ mod tests {
         // Sample 0: RefCall at pos 100 (dropped), PASS AT>A deletion at pos 200 (spans 201), PASS A>G at pos 201
         // Sample 1: PASS C>T at pos 300
         // Sample 2: RefCall at pos 100 (dropped because no qualifying record at 100),
-        //           RefCall CT>CA at pos 200 (KEPT as carrier & UNCALLED because Sample 0 qualifies at 200),
-        //           RefCall A>T at pos 201 (KEPT as carrier & UNCALLED)
+        //           RefCall CT>CA at pos 200 (KEPT as UNCALLED because Sample 0 qualifies at 200),
+        //           RefCall A>T at pos 201 (KEPT as UNCALLED)
         let mut s0 = PackedWindowBuffer::new();
         s0.variants.push(make_var(
             100,
@@ -1189,10 +954,10 @@ mod tests {
         ));
 
         let res = unify_window_sites_with_carriers(&[s0, s1, s2], 1, 100_000, None, None, true);
-        let carriers_for = |site_i: usize| {
-            let s = res.carrier_offsets[site_i] as usize;
-            let e = res.carrier_offsets[site_i + 1] as usize;
-            &res.site_carriers[s..e]
+        let span_for = |site_i: usize| {
+            let s = res.span_del_offsets[site_i] as usize;
+            let e = res.span_del_offsets[site_i + 1] as usize;
+            &res.span_del_carriers[s..e]
         };
 
         let res_sites = &res.sites;
@@ -1203,22 +968,16 @@ mod tests {
         assert_eq!(res_sites[0].alt_alleles[0].as_slice(), b"A");
         assert_eq!(res_sites[0].uncalled_alts.len(), 1);
         assert_eq!(res_sites[0].uncalled_alts[0].as_slice(), b"CT>CA");
-        assert_eq!(carriers_for(0), &[
-            SiteCarrier { sample_idx: 0, var_idx: 1 },
-            SiteCarrier { sample_idx: 2, var_idx: 1 },
-        ]);
+        assert!(span_for(0).is_empty());
 
         assert_eq!(res_sites[1].pos, 201);
         assert!(res.site_has_span_del[1]);
         assert_eq!(res_sites[1].alt_alleles[0].as_slice(), b"G");
         assert_eq!(res_sites[1].alt_alleles[1].as_slice(), b"*");
         assert_eq!(res_sites[1].uncalled_alts[0].as_slice(), b"T");
-        assert_eq!(carriers_for(1), &[
-            SiteCarrier { sample_idx: 0, var_idx: 2 },
-            SiteCarrier { sample_idx: 2, var_idx: 2 },
-        ]);
+        assert_eq!(span_for(1), &[SiteCarrier { sample_idx: 0, var_idx: 1 }]);
 
         assert_eq!(res_sites[2].pos, 300);
-        assert_eq!(carriers_for(2), &[SiteCarrier { sample_idx: 1, var_idx: 0 }]);
+        assert!(span_for(2).is_empty());
     }
 }

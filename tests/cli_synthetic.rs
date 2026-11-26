@@ -3,9 +3,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result};
-use globster::index::write_indexed_gvcf_from_str;
 use noodles::bcf;
 use noodles::bgzf;
+use noodles::core::Position;
 use noodles::csi;
 use noodles::tabix;
 use noodles::vcf;
@@ -53,6 +53,56 @@ chr2\t1\t.\tN\t<*>\t0\t.\tEND=499\tGT:DP:GQ:MIN_DP:PL\t0/0:30:45:25:0,50,500
 chr2\t500\t.\tT\tC,<*>\t90.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:900,120,0,910,130,990
 chr2\t501\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:45:25:0,50,500
 ";
+
+fn write_indexed_gvcf_from_str(vcf_gz_path: &Path, vcf_text: &str) -> Result<()> {
+    use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
+    use std::io::Write;
+
+    let file = File::create(vcf_gz_path)
+        .with_context(|| format!("failed to create {}", vcf_gz_path.display()))?;
+    let mut writer = bgzf::io::Writer::new(file);
+    let mut indexer = tabix::index::Indexer::default();
+    indexer.set_header(csi::binning_index::index::header::Builder::vcf().build());
+
+    for raw_line in vcf_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let start_vpos = writer.virtual_position();
+        writer.write_all(line.as_bytes())?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        let end_vpos = writer.virtual_position();
+
+        if !line.starts_with('#') {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() >= 8 {
+                let chrom = fields[0];
+                let pos: usize = fields[1].parse()?;
+                let ref_len = fields[3].len();
+                let mut end_pos = pos + ref_len.saturating_sub(1);
+                for token in fields[7].split(';') {
+                    if let Some(end_str) = token.strip_prefix("END=")
+                        && let Ok(parsed_end) = end_str.parse::<usize>()
+                    {
+                        end_pos = end_pos.max(parsed_end);
+                    }
+                }
+                let start_p = Position::try_from(pos)?;
+                let end_p = Position::try_from(end_pos)?;
+                indexer.add_record(chrom, start_p, end_p, Chunk::new(start_vpos, end_vpos))?;
+            }
+        }
+    }
+
+    writer.finish()?;
+    let index = indexer.build();
+    let mut tbi_os = vcf_gz_path.as_os_str().to_os_string();
+    tbi_os.push(".tbi");
+    tabix::fs::write(Path::new(&tbi_os), &index)?;
+    Ok(())
+}
 
 fn run_globster(args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_globster"))
@@ -564,9 +614,9 @@ fn test_cli_variant_id_modes() -> Result<()> {
     ]);
     assert_eq!(collect_vcf_ids(&pvcf_hash_vcf)?, hash_ids);
 
-    // 4. `--id-mode sequential` across in-memory, SurrealKV (`--memtable-mb 0`), and `--pVCF`
+    // 4. `--id-mode sequential` across default, narrow `--window-size 1000` BCF, and `--pVCF`
     let seq_vcf = dir.path().join("seq.vcf.gz");
-    let seq_bcf_spill = dir.path().join("seq_spill.bcf");
+    let seq_bcf = dir.path().join("seq_narrow.bcf");
     let seq_pvcf = dir.path().join("seq_pvcf.vcf.gz");
     run_globster(&[
         "-L",
@@ -583,14 +633,12 @@ fn test_cli_variant_id_modes() -> Result<()> {
         list_path.to_str().unwrap(),
         "--id-mode",
         "sequential",
-        "--memtable-mb",
-        "0",
         "--window-size",
         "1000",
         "-t",
         "2",
         "-o",
-        seq_bcf_spill.to_str().unwrap(),
+        seq_bcf.to_str().unwrap(),
     ]);
     run_globster(&[
         "--pVCF",
@@ -612,8 +660,109 @@ fn test_cli_variant_id_modes() -> Result<()> {
         vec!["5".to_string()],
     ];
     assert_eq!(collect_vcf_ids(&seq_vcf)?, expected_seq);
-    assert_eq!(collect_bcf_ids(&seq_bcf_spill)?, expected_seq);
+    assert_eq!(collect_bcf_ids(&seq_bcf)?, expected_seq);
     assert_eq!(collect_vcf_ids(&seq_pvcf)?, expected_seq);
+
+    Ok(())
+}
+
+#[test]
+fn cli_adaptive_io_compression_level_zero_and_vcf_rejection() -> Result<()> {
+    let dir = tempdir()?;
+    let g1 = dir.path().join("S1.g.vcf.gz");
+    let g2 = dir.path().join("S2.g.vcf.gz");
+    let g3 = dir.path().join("S3.g.vcf.gz");
+    write_indexed_gvcf_from_str(&g1, SYNTH_1_GVCF)?;
+    write_indexed_gvcf_from_str(&g2, SYNTH_2_GVCF)?;
+    write_indexed_gvcf_from_str(&g3, SYNTH_3_GVCF)?;
+
+    let list_path = dir.path().join("inputs.list");
+    fs::write(
+        &list_path,
+        format!("{}\n{}\n{}\n", g1.display(), g2.display(), g3.display()),
+    )?;
+
+    // 1. Adaptive I/O is ON by default (`2..3 (adaptive)` with 3 samples, -t 2) and disabled via `--no-adaptive-io`
+    let default_out = dir.path().join("default_adaptive.vcf.gz");
+    let no_adapt_out = dir.path().join("no_adaptive.vcf.gz");
+    let z0_out = dir.path().join("level0.vcf.gz");
+
+    let out_default = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "-L",
+            list_path.to_str().unwrap(),
+            "-t",
+            "2",
+            "-v",
+            "-o",
+            default_out.to_str().unwrap(),
+        ])
+        .output()
+        .context("failed running globster default adaptive_io")?;
+    assert!(out_default.status.success());
+    let stderr_default = String::from_utf8_lossy(&out_default.stderr);
+    assert!(
+        stderr_default.contains("(adaptive)"),
+        "expected default -v run to enable adaptive I/O, got:\n{stderr_default}"
+    );
+
+    let out_no_adapt = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "-L",
+            list_path.to_str().unwrap(),
+            "-t",
+            "2",
+            "-v",
+            "--no-adaptive-io",
+            "-o",
+            no_adapt_out.to_str().unwrap(),
+        ])
+        .output()
+        .context("failed running globster --no-adaptive-io")?;
+    assert!(out_no_adapt.status.success());
+    let stderr_no_adapt = String::from_utf8_lossy(&out_no_adapt.stderr);
+    assert!(
+        !stderr_no_adapt.contains("(adaptive)"),
+        "expected --no-adaptive-io to disable adaptive I/O, got:\n{stderr_no_adapt}"
+    );
+
+    // 2. `--compression-level 0` produces valid uncompressed BGZF readable identically
+    run_globster(&[
+        "-L",
+        list_path.to_str().unwrap(),
+        "-t",
+        "2",
+        "--compression-level",
+        "0",
+        "-o",
+        z0_out.to_str().unwrap(),
+    ]);
+
+    let default_recs = read_vcf_gz_records(&default_out)?;
+    assert_eq!(read_vcf_gz_records(&no_adapt_out)?, default_recs);
+    assert_eq!(read_vcf_gz_records(&z0_out)?, default_recs);
+    assert!(!default_recs.1.is_empty());
+
+    // 3. Uncompressed `.vcf` output extension is cleanly rejected with actionable guidance
+    let plain_vcf = dir.path().join("rejected.vcf");
+    let rejected = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "-L",
+            list_path.to_str().unwrap(),
+            "-o",
+            plain_vcf.to_str().unwrap(),
+        ])
+        .output()
+        .context("failed executing globster for .vcf rejection check")?;
+    assert!(
+        !rejected.status.success(),
+        "expected plain .vcf output path to be rejected"
+    );
+    let err_msg = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        err_msg.contains(".vcf.gz") && err_msg.contains(".bcf"),
+        "expected guidance mentioning .vcf.gz/.bcf in stderr, got:\n{err_msg}"
+    );
 
     Ok(())
 }
