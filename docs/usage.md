@@ -1,6 +1,6 @@
 # Usage & Output Format
 
-Input files must be block-gzipped single-sample DeepVariant gVCFs (`.g.vcf.gz`) accompanied by `.tbi` or `.csi` indexes. Output format is inferred automatically from `-o` (`.vcf.gz`/`.bgz`, `.bcf`, or `.vcf`), with on-the-fly `.tbi`/`.csi` index generation enabled by default.
+Input files must be block-gzipped single-sample DeepVariant gVCFs (`.g.vcf.gz`) accompanied by `.tbi` or `.csi` indexes. Output format is inferred automatically from `-o` (`.vcf.gz`/`.bgz` or `.bcf`; pass `--compression-level 0` for uncompressed BGZF), using `sirocco` for BGZF compression & decompression with adaptive streaming I/O concurrency (`--no-adaptive-io` to disable) and on-the-fly `.tbi`/`.csi` index generation enabled by default.
 
 ---
 
