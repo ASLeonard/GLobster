@@ -21,6 +21,8 @@ rayon = "1.10"
 ryu = "1.0"
 sirocco = "0.3"
 smallvec = { version = "1.13", features = ["union", "const_generics", "const_new"] }
+
+[dev-dependencies]
 tempfile = "3.14"
 
 [target.'cfg(unix)'.dependencies]
