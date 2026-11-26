@@ -6,7 +6,7 @@
 | :--- | :--- | :--- |
 | `[GVCF]...` | Positional paths to indexed single-sample DeepVariant `.g.vcf.gz` files (must have `.tbi` or `.csi`) | — |
 | `-L`, `--file-list <FILE>` | Text file with one `.g.vcf.gz` path per line (`#` comments allowed; recommended for 1,000+ samples) | — |
-| `-o`, `--output <PATH>` | Output path (`.vcf.gz`/`.bgz`, `.bcf`, or `.vcf`) | *Required* |
+| `-o`, `--output <PATH>` | Output path (`.vcf.gz`/`.bgz` or `.bcf`; `--compression-level 0` writes uncompressed BGZF) | *Required* |
 | `--pvcf`, `--pVCF <PATH>` | Existing indexed population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`) for incremental `N+M` updates | — |
 | `-r`, `--regions <REGIONS>` | Comma-separated target regions (`chr1`, `chr1:1000-2000`, `chr1:1000`, `chr1:1000-`) | All non-empty contigs |
 | `-R`, `--regions-file <FILE>` | 0-based half-open BED file or region list file | — |
@@ -44,7 +44,6 @@
 | `-t`, `--threads <N>` | Number of Rayon worker threads across ingest, genotyping, and BGZF compression | All logical cores |
 | `--macro-region-size <INT>` | Genomic Macro-Region span in base pairs | `30000000` |
 | `--window-size <BP>` | Genomic Micro-Window span in base pairs (scales down only when `--memory-budget` is set) | `100000` |
-| `--memtable-mb <MIB>` | Max in-memory batch / SurrealKV memtable footprint in MiB (`0` forces SurrealKV spill-to-disk) | Auto (`12..32` windows/batch scaled by threads & cohort size) |
 | `--memory-budget <SIZE\|auto>` | Optional total process memory budget (`64G`, `32GiB`, `16384M`, bare GiB integer, or `auto` for cgroup/host RAM) — see [How `--memory-budget` Filters Down](memory-and-io.md#how---memory-budget-filters-down) | Uncapped (throughput-first) |
 | `-v`, `--verbose` | Print per-batch coordinates, timings, I/O telemetry, adaptive concurrency changes, and RSS to stderr | Off |
 
@@ -53,7 +52,7 @@
 | Flag | Description | Default |
 | :--- | :--- | :--- |
 | `--io-mode <MODE>` | Input strategy: `auto` (sequential whole-genome stream if monotonic, else indexed), `stream`, or `indexed` | `auto` |
-| `--read-buffer-kb <KIB>` | Per-sample sequential read block size in KiB | `2048` in stream mode (unless `--memory-budget` scales down); `64` in indexed mode |
-| `--adaptive-io` | Enable adaptive streaming I/O concurrency (starts at `min(threads, samples)` ring readers and lazily scales up while throughput improves) | Off (fixed `min(threads, samples)` readers) |
-| `--read-ahead-blocks <N>` | Per-sample async read-ahead ring buffer depth in blocks (`0` = disabled/synchronous) | `2` in stream mode (unless `--memory-budget` scales down) |
-| `--compression-level`, `--compress-level <LEVEL>` | BGZF output compression level (`0` = uncompressed, `1` = fastest, `4` = fast default, `6` = zlib default, up to `12`) | `4` |
+| `--read-buffer-kb <KIB>` | Per-sample sequential read block size in KiB | `4096` in stream mode (unless `--memory-budget` scales down); `64` in indexed mode |
+| `--no-adaptive-io` | Disable adaptive streaming I/O concurrency (pins ring readers to `min(threads, samples)`) | Adaptive enabled |
+| `--read-ahead-blocks <N>` | Per-sample async read-ahead ring buffer depth in blocks (`0` = disabled/synchronous) | `1` in stream mode (unless `--memory-budget` scales down) |
+| `--compression-level`, `--compress-level <LEVEL>` | BGZF output compression level (`0` = uncompressed BGZF, `1` = fastest, `4` = fast default, `6` = zlib default, up to `9` via `sirocco` DEFLATE) | `4` |

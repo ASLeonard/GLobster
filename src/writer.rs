@@ -4,7 +4,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use noodles::bgzf;
 use noodles::core::Position;
 use noodles::csi::{
@@ -16,22 +16,19 @@ use noodles::csi::{
     },
 };
 use noodles::tabix;
-use rayon::prelude::*;
 
 use crate::genotyper::{
     ExtraInfoFlags, FilterConfig, FormatAggregator, MergedSiteRecord, NoCallReason, SOA_FT_MISSING,
     SampleColumns, SiteFilter, VariantIdMode, for_each_genotyped_site_slice_indexed,
 };
-use crate::index::{ContigInfo, SampleCallerProvenance, TargetInterval};
+use crate::index::{ContigInfo, SampleCallerProvenance};
 use crate::ploidy::ContigPloidyContext;
 use crate::schema::{FilterStatus, GenotypeAllele, PackedWindowBuffer};
-use crate::unifier::{UnifiedSite, UnifiedWindow, unify_window_sites_with_carriers};
+use crate::unifier::{UnifiedSite, UnifiedWindow};
 
 /// Output file format for the merged population dataset, auto-detected from the file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
-    /// Uncompressed VCF v4.5 text (`.vcf`).
-    VcfText,
     /// BGZF-compressed VCF v4.5 text (`.vcf.gz` / `.bgz`).
     VcfBgzf,
     /// BGZF-compressed binary BCF v2.2 (`.bcf`).
@@ -39,22 +36,19 @@ pub enum OutputFormat {
 }
 
 impl OutputFormat {
-    /// Detects the output format from the file path extension (`.bcf`, `.vcf.gz`/`.bgz`, or `.vcf`).
-    pub fn from_path(path: &Path) -> Self {
+    /// Detects the output format from the file path extension (`.bcf` or `.vcf.gz`/`.bgz`).
+    pub fn from_path(path: &Path) -> Result<Self> {
         let s = path.to_string_lossy();
         if s.ends_with(".bcf") {
-            Self::Bcf
+            Ok(Self::Bcf)
         } else if s.ends_with(".gz") || s.ends_with(".bgz") {
-            Self::VcfBgzf
+            Ok(Self::VcfBgzf)
         } else {
-            Self::VcfText
+            bail!(
+                "uncompressed VCF output '{}' is not supported; use .vcf.gz / .bgz (with --compression-level 0 if uncompressed BGZF is desired) or .bcf",
+                path.display()
+            );
         }
-    }
-
-    /// Returns true if this format is block-compressed with BGZF (`.vcf.gz`, `.bgz`, or `.bcf`).
-    #[inline]
-    pub fn is_bgzf_compressed(self) -> bool {
-        matches!(self, Self::VcfBgzf | Self::Bcf)
     }
 }
 
@@ -1054,19 +1048,6 @@ fn format_sample_from_columns(
     let pl = cols.pl_slice(idx);
     if pl.is_empty() {
         out.push(b'.');
-    } else if pl.len() == 3 && pl[0] == 0 {
-        out.extend_from_slice(b"0,");
-        if pl[1] == 0 {
-            out.push(b'0');
-        } else {
-            out.extend_from_slice(itoa_buf.format(pl[1]).as_bytes());
-        }
-        out.push(b',');
-        if pl[2] == 0 {
-            out.push(b'0');
-        } else {
-            out.extend_from_slice(itoa_buf.format(pl[2]).as_bytes());
-        }
     } else {
         for (i, &val) in pl.iter().enumerate() {
             if i > 0 {
@@ -1117,19 +1098,6 @@ fn format_allele(a: GenotypeAllele, out: &mut Vec<u8>, itoa_buf: &mut itoa::Buff
         Some(idx) => out.extend_from_slice(itoa_buf.format(idx).as_bytes()),
         None => out.push(b'.'),
     }
-}
-
-/// Formats all `MergedSiteRecord`s in a Micro-Window into uncompressed VCF text bytes.
-pub fn format_window_records(contig_name: &str, records: &[MergedSiteRecord]) -> Vec<u8> {
-    if records.is_empty() {
-        return Vec::new();
-    }
-    let approx_line_len = 64 + records[0].samples.len() * 28;
-    let mut out = Vec::with_capacity(records.len() * approx_line_len);
-    for rec in records {
-        format_site_record(contig_name, rec, &mut out);
-    }
-    out
 }
 
 /// BCF v2.2 string map dictionary indices matching the deterministic header order in
@@ -1354,7 +1322,7 @@ fn write_bcf_soa_i32_scalars(out: &mut Vec<u8>, key: u8, values: &[i32], max_val
         out.push(0x12);
         let start = out.len();
         out.resize(start + values.len() * 2, 0);
-        for (&v, dst) in values.iter().zip(out[start..].chunks_exact_mut(2)) {
+        for (&v, dst) in values.iter().zip(out[start..].as_chunks_mut::<2>().0) {
             dst.copy_from_slice(&(v.max(-32768) as i16).to_le_bytes());
         }
     } else {
@@ -1667,7 +1635,7 @@ pub fn format_bcf_site_record_with_options(
                 .gt0
                 .iter()
                 .zip(cols.gt1.iter())
-                .zip(out[start..].chunks_exact_mut(2))
+                .zip(out[start..].as_chunks_mut::<2>().0)
             {
                 dst[0] = match g0.index() {
                     Some(idx) => ((idx as u8).saturating_add(1)) << 1,
@@ -1733,50 +1701,25 @@ pub fn format_bcf_site_record_with_options(
         let float_eov = BCF_FLOAT_EOV_BITS.to_le_bytes();
         let vaf_stride = cols.vaf_stride;
         out.reserve(cols.len() * max_vaf_len * 4);
-        if !cols.any_vaf {
-            if max_vaf_len == 1 {
-                let start = out.len();
-                out.resize(start + cols.len() * 4, 0);
-                for dst in out[start..].chunks_exact_mut(4) {
-                    dst.copy_from_slice(&float_missing);
+        for i in 0..cols.len() {
+            let len = if cols.any_vaf {
+                cols.vaf_len[i] as usize
+            } else {
+                0
+            };
+            if len == 0 {
+                out.extend_from_slice(&float_missing);
+                for _ in 1..max_vaf_len {
+                    out.extend_from_slice(&float_eov);
                 }
             } else {
-                for _ in 0..cols.len() {
-                    out.extend_from_slice(&float_missing);
-                    for _ in 1..max_vaf_len {
-                        out.extend_from_slice(&float_eov);
-                    }
-                }
-            }
-        } else if max_vaf_len == 1 {
-            let start = out.len();
-            out.resize(start + cols.len() * 4, 0);
-            for (i, dst) in out[start..].chunks_exact_mut(4).enumerate() {
-                if cols.vaf_len[i] == 0 {
-                    dst.copy_from_slice(&float_missing);
-                } else {
-                    let v = cols.vaf_data[i * vaf_stride];
+                let base = i * vaf_stride;
+                for &v in &cols.vaf_data[base..base + len] {
                     let rounded = (v * 10000.0).round() / 10000.0;
-                    dst.copy_from_slice(&rounded.to_le_bytes());
+                    out.extend_from_slice(&rounded.to_le_bytes());
                 }
-            }
-        } else {
-            for i in 0..cols.len() {
-                let len = cols.vaf_len[i] as usize;
-                if len == 0 {
-                    out.extend_from_slice(&float_missing);
-                    for _ in 1..max_vaf_len {
-                        out.extend_from_slice(&float_eov);
-                    }
-                } else {
-                    let base = i * vaf_stride;
-                    for &v in &cols.vaf_data[base..base + len] {
-                        let rounded = (v * 10000.0).round() / 10000.0;
-                        out.extend_from_slice(&rounded.to_le_bytes());
-                    }
-                    for _ in len..max_vaf_len {
-                        out.extend_from_slice(&float_eov);
-                    }
+                for _ in len..max_vaf_len {
+                    out.extend_from_slice(&float_eov);
                 }
             }
         }
@@ -1796,28 +1739,13 @@ pub fn format_bcf_site_record_with_options(
         out.extend_from_slice(&[0x11, dict.fmt_ft]);
         let max_ft_len = cols.max_ft_len;
         write_bcf_type_descriptor(out, 7, max_ft_len);
-        if max_ft_len > 0 && max_ft_len <= 8 {
+        if max_ft_len > 0 {
+            debug_assert!(max_ft_len <= 8);
             let start = out.len();
             out.resize(start + cols.len() * max_ft_len, 0);
             for (&ft_byte, dst) in cols.ft.iter().zip(out[start..].chunks_exact_mut(max_ft_len)) {
                 let lut_idx = if ft_byte <= 4 { ft_byte as usize } else { 5 };
                 dst.copy_from_slice(&FT_PADDED_LUT[lut_idx][..max_ft_len]);
-            }
-        } else if max_ft_len > 8 {
-            out.reserve(cols.len() * max_ft_len);
-            for &ft_byte in &cols.ft {
-                if ft_byte == SOA_FT_MISSING {
-                    out.push(b'.');
-                    for _ in 1..max_ft_len {
-                        out.push(0x00);
-                    }
-                } else {
-                    let bytes = FilterStatus::from_u8(ft_byte).as_bytes();
-                    out.extend_from_slice(bytes);
-                    for _ in bytes.len()..max_ft_len {
-                        out.push(0x00);
-                    }
-                }
             }
         }
 
@@ -1856,18 +1784,16 @@ pub fn format_bcf_site_record_with_options(
     out[header_pos + 4..header_pos + 8].copy_from_slice(&l_indiv.to_le_bytes());
 }
 
-/// Default BGZF output compression level (`4` uses libdeflate's fast greedy mode while keeping
+/// Default BGZF output compression level (`4` uses sirocco's greedy mode while keeping
 /// compressed BCF/VCF sizes close to level `6`).
 pub const DEFAULT_BGZF_COMPRESSION_LEVEL: u8 = 4;
 
-/// Validates and converts an integer BGZF compression level (`0..=12` with `libdeflate`).
-pub fn bgzf_compression_level(level: u8) -> Result<bgzf::io::writer::CompressionLevel> {
-    bgzf::io::writer::CompressionLevel::try_from(level).map_err(|_| {
-        anyhow!(
-            "invalid BGZF compression level {level} (expected 0..={})",
-            bgzf::io::writer::CompressionLevel::BEST.get()
-        )
-    })
+/// Validates and converts an integer BGZF compression level (`0..=9` with `sirocco`).
+pub fn bgzf_compression_level(level: u8) -> Result<sirocco::deflate::Level> {
+    if level > 9 {
+        bail!("invalid BGZF compression level {level} (expected 0..=9)");
+    }
+    Ok(sirocco::deflate::Level::new(level))
 }
 
 const BGZF_HEADER_SIZE: usize = 18;
@@ -1876,15 +1802,8 @@ const BGZF_MAX_BLOCK_INPUT: usize = 65_280;
 const BGZF_STAGING_CAP: usize = BGZF_MAX_BLOCK_INPUT + 8192;
 
 #[inline]
-fn libdeflate_level(compression_level: u8) -> Result<libdeflater::CompressionLvl> {
-    let _ = bgzf_compression_level(compression_level)?;
-    libdeflater::CompressionLvl::new(compression_level as i32)
-        .map_err(|_| anyhow!("invalid BGZF compression level {compression_level}"))
-}
-
-#[inline]
 fn compress_bgzf_block_into(
-    compressor: &mut libdeflater::Compressor,
+    encoder: &mut sirocco::deflate::Encoder,
     compress_buf: &mut Vec<u8>,
     data: &[u8],
     out: &mut Vec<u8>,
@@ -1892,18 +1811,28 @@ fn compress_bgzf_block_into(
     if data.is_empty() {
         return Ok(());
     }
-    let bound = compressor.deflate_compress_bound(data.len());
+    let bound = sirocco::deflate::compress_bound(sirocco::Format::Deflate, data.len());
     if compress_buf.len() < bound {
         compress_buf.resize(bound, 0);
     }
-    let clen = compressor
-        .deflate_compress(data, &mut compress_buf[..bound])
-        .map_err(|e| anyhow!("libdeflate deflate_compress failed: {e}"))?;
+    let progress = encoder.compress(
+        data,
+        &mut compress_buf[..bound],
+        sirocco::deflate::Flush::Finish,
+    );
+    if !progress.done || progress.full {
+        bail!(
+            "sirocco deflate failed (done={}, full={})",
+            progress.done,
+            progress.full
+        );
+    }
+    let clen = progress.output.len();
     let block_size = BGZF_HEADER_SIZE + clen + BGZF_TRAILER_SIZE;
     let bsize = u16::try_from(block_size - 1)
         .map_err(|e| anyhow!("BGZF block size overflow ({block_size} bytes): {e}"))?;
     let bsize_le = bsize.to_le_bytes();
-    let crc_le = libdeflater::crc32(data).to_le_bytes();
+    let crc_le = crc32fast::hash(data).to_le_bytes();
     let isize_le = (data.len() as u32).to_le_bytes();
 
     let hdr: [u8; BGZF_HEADER_SIZE] = [
@@ -1926,12 +1855,6 @@ fn compress_bgzf_block_into(
     Ok(())
 }
 
-/// Compresses raw VCF/BCF bytes into self-contained BGZF frames **without** a trailing 28-byte EOF block,
-/// allowing buffers from parallel Micro-Windows to be concatenated directly via `write_all`.
-pub fn compress_bgzf_chunk(uncompressed: &[u8]) -> Result<Vec<u8>> {
-    compress_bgzf_chunk_with_level(uncompressed, DEFAULT_BGZF_COMPRESSION_LEVEL)
-}
-
 /// Compresses raw VCF/BCF bytes into self-contained BGZF frames **without** a trailing 28-byte EOF block
 /// at the specified `compression_level`.
 pub fn compress_bgzf_chunk_with_level(
@@ -1944,7 +1867,7 @@ pub fn compress_bgzf_chunk_with_level(
         }
         let mut out = Vec::with_capacity(uncompressed.len() / 2 + 64);
         for block in uncompressed.chunks(BGZF_MAX_BLOCK_INPUT) {
-            compress_bgzf_block_into(&mut enc.compressor, &mut enc.compress_buf, block, &mut out)?;
+            compress_bgzf_block_into(&mut enc.encoder, &mut enc.compress_buf, block, &mut out)?;
         }
         Ok(out)
     })
@@ -1957,67 +1880,72 @@ fn shrink_excess_bgzf_capacity(bytes: &mut Vec<u8>) {
     }
 }
 
-/// Encodes and (for `.vcf.gz` / `.bcf`) BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a
-/// worker thread according to `output_format`, capturing each record's local BGZF virtual-position
-/// span for on-the-fly `.tbi`/`.csi` indexing using [`DEFAULT_BGZF_COMPRESSION_LEVEL`].
-pub fn encode_indexed_window_records_for_format(
-    contig_id: u16,
-    contig_name: &str,
-    records: &[MergedSiteRecord],
-    output_format: OutputFormat,
-) -> Result<EncodedWindowChunk> {
-    encode_indexed_window_records_for_format_with_level(
-        contig_id,
-        contig_name,
-        records,
-        output_format,
-        DEFAULT_BGZF_COMPRESSION_LEVEL,
-    )
+struct RecordBgzfSink<'a> {
+    enc: &'a mut DirectBgzfEncoder,
+    bytes: &'a mut Vec<u8>,
+    index_entries: &'a mut Vec<WindowIndexEntry>,
 }
 
-/// Encodes and (for `.vcf.gz` / `.bcf`) BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a
-/// worker thread at `compression_level` using the default BCF string-map dictionary.
-pub fn encode_indexed_window_records_for_format_with_level(
-    contig_id: u16,
-    contig_name: &str,
-    records: &[MergedSiteRecord],
-    output_format: OutputFormat,
-    compression_level: u8,
-) -> Result<EncodedWindowChunk> {
-    encode_indexed_window_records_for_format_with_dict(
-        contig_id,
-        contig_name,
-        records,
-        output_format,
-        compression_level,
-        BcfStringMap::default(),
-    )
+impl RecordBgzfSink<'_> {
+    #[inline(always)]
+    fn emit(
+        &mut self,
+        start_pos: u32,
+        end_pos: u32,
+        format_fn: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<()> {
+        let (local_start_vpos, local_end_vpos) =
+            self.enc.write_record_and_vpos(self.bytes, format_fn)?;
+        self.index_entries.push(WindowIndexEntry {
+            start_pos,
+            end_pos,
+            local_start_vpos,
+            local_end_vpos,
+        });
+        Ok(())
+    }
 }
 
-/// Encodes and (for `.vcf.gz` / `.bcf`) BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a
-/// worker thread at `compression_level` using `dict` for BCF2 string-map keys (with `ID=.`).
-pub fn encode_indexed_window_records_for_format_with_dict(
-    contig_id: u16,
-    contig_name: &str,
-    records: &[MergedSiteRecord],
+#[inline]
+fn encode_bgzf_record_stream(
     output_format: OutputFormat,
     compression_level: u8,
-    dict: BcfStringMap,
-) -> Result<EncodedWindowChunk> {
-    encode_indexed_window_records_for_format_with_options(
-        contig_id,
-        contig_name,
-        records,
-        output_format,
-        compression_level,
-        dict,
-        VariantIdMode::None,
-        0,
-    )
+    site_cap: usize,
+    num_samples: usize,
+    drive: impl FnOnce(&mut RecordBgzfSink<'_>) -> Result<usize>,
+) -> Result<(usize, EncodedWindowChunk)> {
+    let is_bcf = output_format == OutputFormat::Bcf;
+    let approx_rec_len = 64 + num_samples * if is_bcf { 20 } else { 28 };
+    let mut index_entries = Vec::with_capacity(site_cap);
+    let mut bytes = Vec::with_capacity(site_cap.max(1) * approx_rec_len / 6 + 1024);
+    let site_count = with_direct_bgzf_encoder(compression_level, |enc| {
+        let mut sink = RecordBgzfSink {
+            enc,
+            bytes: &mut bytes,
+            index_entries: &mut index_entries,
+        };
+        let count = drive(&mut sink)?;
+        if count == 0 {
+            return Ok(0);
+        }
+        sink.enc.finish_chunk(sink.bytes)?;
+        Ok(count)
+    })?;
+    if site_count == 0 {
+        return Ok((0, EncodedWindowChunk::default()));
+    }
+    shrink_excess_bgzf_capacity(&mut bytes);
+    Ok((
+        site_count,
+        EncodedWindowChunk {
+            bytes,
+            index_entries,
+        },
+    ))
 }
 
-/// Encodes and (for `.vcf.gz` / `.bcf`) BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a
-/// worker thread at `compression_level` using `dict`, `id_mode`, and `base_seq_id`.
+/// Encodes and BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a worker thread at
+/// `compression_level` using `dict`, `id_mode`, and `base_seq_id`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_indexed_window_records_for_format_with_options(
     contig_id: u16,
@@ -2033,82 +1961,34 @@ pub fn encode_indexed_window_records_for_format_with_options(
         let _ = bgzf_compression_level(compression_level)?;
         return Ok(EncodedWindowChunk::default());
     }
-
-    match output_format {
-        OutputFormat::VcfText => {
-            let approx_line_len = 64 + records[0].samples.len() * 28;
-            let mut bytes = Vec::with_capacity(records.len() * approx_line_len);
+    let (_, chunk) = encode_bgzf_record_stream(
+        output_format,
+        compression_level,
+        records.len(),
+        records[0].samples.len(),
+        |sink| {
             for (i, rec) in records.iter().enumerate() {
-                format_site_record_with_id(
-                    contig_name,
-                    rec,
-                    id_mode,
-                    base_seq_id.saturating_add(i as u64),
-                    &mut bytes,
-                );
+                let seq_id = base_seq_id.saturating_add(i as u64);
+                sink.emit(rec.site.pos, rec.site.end_pos(), |buf| {
+                    if output_format == OutputFormat::Bcf {
+                        format_bcf_site_record_with_options(
+                            contig_id,
+                            contig_name,
+                            rec,
+                            dict,
+                            id_mode,
+                            seq_id,
+                            buf,
+                        );
+                    } else {
+                        format_site_record_with_id(contig_name, rec, id_mode, seq_id, buf);
+                    }
+                })?;
             }
-            Ok(EncodedWindowChunk {
-                bytes,
-                index_entries: Vec::new(),
-            })
-        }
-        OutputFormat::VcfBgzf | OutputFormat::Bcf => {
-            let is_bcf = output_format == OutputFormat::Bcf;
-            let approx_rec_len = 64 + records[0].samples.len() * if is_bcf { 20 } else { 28 };
-            let mut out = Vec::with_capacity(records.len() * approx_rec_len / 6 + 1024);
-            let mut index_entries = Vec::with_capacity(records.len());
-
-            with_direct_bgzf_encoder(compression_level, |enc| {
-                for (i, rec) in records.iter().enumerate() {
-                    let seq_id = base_seq_id.saturating_add(i as u64);
-                    let (local_start_vpos, local_end_vpos) =
-                        enc.write_record_and_vpos(&mut out, |buf| {
-                            if is_bcf {
-                                format_bcf_site_record_with_options(
-                                    contig_id,
-                                    contig_name,
-                                    rec,
-                                    dict,
-                                    id_mode,
-                                    seq_id,
-                                    buf,
-                                );
-                            } else {
-                                format_site_record_with_id(contig_name, rec, id_mode, seq_id, buf);
-                            }
-                        })?;
-                    index_entries.push(WindowIndexEntry {
-                        start_pos: rec.site.pos,
-                        end_pos: rec.site.end_pos(),
-                        local_start_vpos,
-                        local_end_vpos,
-                    });
-                }
-                enc.finish_chunk(&mut out)
-            })?;
-
-            shrink_excess_bgzf_capacity(&mut out);
-            Ok(EncodedWindowChunk {
-                bytes: out,
-                index_entries,
-            })
-        }
-    }
-}
-
-/// Formats and optionally BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a worker thread,
-/// capturing each record's local BGZF virtual-position span for on-the-fly `.tbi`/`.csi` indexing.
-pub fn encode_indexed_window_records(
-    contig_name: &str,
-    records: &[MergedSiteRecord],
-    bgzf_compress: bool,
-) -> Result<EncodedWindowChunk> {
-    let format = if bgzf_compress {
-        OutputFormat::VcfBgzf
-    } else {
-        OutputFormat::VcfText
-    };
-    encode_indexed_window_records_for_format(0, contig_name, records, format)
+            Ok(records.len())
+        },
+    )?;
+    Ok(chunk)
 }
 
 pub(crate) const SITE_PAR_CHUNK_SIZE: usize = 256;
@@ -2121,7 +2001,7 @@ pub(crate) fn adaptive_site_par_chunk_size(num_samples: usize) -> usize {
 }
 
 struct DirectBgzfEncoder {
-    compressor: libdeflater::Compressor,
+    encoder: sirocco::deflate::Encoder,
     level: u8,
     staging_buf: Vec<u8>,
     compress_buf: Vec<u8>,
@@ -2129,9 +2009,9 @@ struct DirectBgzfEncoder {
 
 impl DirectBgzfEncoder {
     fn new(compression_level: u8) -> Result<Self> {
-        let lvl = libdeflate_level(compression_level)?;
+        let lvl = bgzf_compression_level(compression_level)?;
         Ok(Self {
-            compressor: libdeflater::Compressor::new(lvl),
+            encoder: sirocco::deflate::Encoder::new(sirocco::Format::Deflate, lvl),
             level: compression_level,
             staging_buf: Vec::with_capacity(BGZF_STAGING_CAP),
             compress_buf: vec![0u8; 65_536 + 64],
@@ -2141,8 +2021,8 @@ impl DirectBgzfEncoder {
     #[inline]
     fn ensure_level(&mut self, compression_level: u8) -> Result<()> {
         if self.level != compression_level {
-            let lvl = libdeflate_level(compression_level)?;
-            self.compressor = libdeflater::Compressor::new(lvl);
+            let lvl = bgzf_compression_level(compression_level)?;
+            self.encoder = sirocco::deflate::Encoder::new(sirocco::Format::Deflate, lvl);
             self.level = compression_level;
         }
         Ok(())
@@ -2171,7 +2051,7 @@ impl DirectBgzfEncoder {
             let mut off = 0usize;
             while total - off >= BGZF_MAX_BLOCK_INPUT {
                 compress_bgzf_block_into(
-                    &mut self.compressor,
+                    &mut self.encoder,
                     &mut self.compress_buf,
                     &self.staging_buf[off..off + BGZF_MAX_BLOCK_INPUT],
                     out,
@@ -2194,7 +2074,7 @@ impl DirectBgzfEncoder {
     fn finish_chunk(&mut self, out: &mut Vec<u8>) -> Result<()> {
         if !self.staging_buf.is_empty() {
             compress_bgzf_block_into(
-                &mut self.compressor,
+                &mut self.encoder,
                 &mut self.compress_buf,
                 &self.staging_buf,
                 out,
@@ -2214,7 +2094,7 @@ fn with_direct_bgzf_encoder<R>(
     compression_level: u8,
     f: impl FnOnce(&mut DirectBgzfEncoder) -> Result<R>,
 ) -> Result<R> {
-    let _ = libdeflate_level(compression_level)?;
+    let _ = bgzf_compression_level(compression_level)?;
     ENCODE_TLS.with(|cell| {
         let mut slot = cell.borrow_mut();
         let encoder = match slot.as_mut() {
@@ -2249,13 +2129,16 @@ pub(crate) fn encode_site_slice_indexed_for_format<A: FormatAggregator>(
 ) -> Result<(usize, EncodedWindowChunk)> {
     let slice_len = slice_end.saturating_sub(slice_start);
     let id_mode = filter_config.id_mode;
+    let dict = BcfStringMap::new(filter_config.extra_info, filter_config.emit_rnc);
     let mut cur_seq_id = base_seq_id;
 
-    match output_format {
-        OutputFormat::VcfText => {
-            let approx_line_len = 64 + sample_windows.len() * 28;
-            let mut bytes = Vec::with_capacity(slice_len.max(1) * approx_line_len);
-            let site_count = for_each_genotyped_site_slice_indexed(
+    encode_bgzf_record_stream(
+        output_format,
+        compression_level,
+        slice_len,
+        sample_windows.len(),
+        |sink| {
+            for_each_genotyped_site_slice_indexed(
                 sample_windows,
                 unified_window,
                 slice_start,
@@ -2265,267 +2148,27 @@ pub(crate) fn encode_site_slice_indexed_for_format<A: FormatAggregator>(
                 filter_config,
                 aggregator,
                 |rec| {
-                    format_site_record_with_id(contig_name, rec, id_mode, cur_seq_id, &mut bytes);
+                    let seq_id = cur_seq_id;
                     cur_seq_id = cur_seq_id.saturating_add(1);
-                    Ok(())
+                    sink.emit(rec.site.pos, rec.site.end_pos(), |buf| {
+                        if output_format == OutputFormat::Bcf {
+                            format_bcf_site_record_with_options(
+                                contig_id,
+                                contig_name,
+                                rec,
+                                dict,
+                                id_mode,
+                                seq_id,
+                                buf,
+                            );
+                        } else {
+                            format_site_record_with_id(contig_name, rec, id_mode, seq_id, buf);
+                        }
+                    })
                 },
-            )?;
-            if site_count == 0 {
-                return Ok((0, EncodedWindowChunk::default()));
-            }
-            Ok((
-                site_count,
-                EncodedWindowChunk {
-                    bytes,
-                    index_entries: Vec::new(),
-                },
-            ))
-        }
-        OutputFormat::VcfBgzf | OutputFormat::Bcf => {
-            let is_bcf = output_format == OutputFormat::Bcf;
-            let dict = BcfStringMap::new(filter_config.extra_info, filter_config.emit_rnc);
-            let approx_rec_len = 64 + sample_windows.len() * if is_bcf { 20 } else { 28 };
-            let mut index_entries = Vec::with_capacity(slice_len);
-            let mut bytes = Vec::with_capacity(slice_len.max(1) * approx_rec_len / 6 + 1024);
-            let site_count = with_direct_bgzf_encoder(compression_level, |enc| {
-                let site_count = for_each_genotyped_site_slice_indexed(
-                    sample_windows,
-                    unified_window,
-                    slice_start,
-                    slice_end,
-                    window_end,
-                    contig_ploidy,
-                    filter_config,
-                    aggregator,
-                    |rec| {
-                        let seq_id = cur_seq_id;
-                        cur_seq_id = cur_seq_id.saturating_add(1);
-                        let (local_start_vpos, local_end_vpos) =
-                            enc.write_record_and_vpos(&mut bytes, |buf| {
-                                if is_bcf {
-                                    format_bcf_site_record_with_options(
-                                        contig_id,
-                                        contig_name,
-                                        rec,
-                                        dict,
-                                        id_mode,
-                                        seq_id,
-                                        buf,
-                                    );
-                                } else {
-                                    format_site_record_with_id(
-                                        contig_name,
-                                        rec,
-                                        id_mode,
-                                        seq_id,
-                                        buf,
-                                    );
-                                }
-                            })?;
-                        index_entries.push(WindowIndexEntry {
-                            start_pos: rec.site.pos,
-                            end_pos: rec.site.end_pos(),
-                            local_start_vpos,
-                            local_end_vpos,
-                        });
-                        Ok(())
-                    },
-                )?;
-                if site_count == 0 {
-                    return Ok(0);
-                }
-                enc.finish_chunk(&mut bytes)?;
-                Ok(site_count)
-            })?;
-            if site_count == 0 {
-                return Ok((0, EncodedWindowChunk::default()));
-            }
-            shrink_excess_bgzf_capacity(&mut bytes);
-            Ok((
-                site_count,
-                EncodedWindowChunk {
-                    bytes,
-                    index_entries,
-                },
-            ))
-        }
-    }
-}
-
-/// Streams genotyping and VCF/BCF2 encoding (plus optional BGZF compression & index coordinates)
-/// for a single Micro-Window without allocating a `Vec<MergedSiteRecord>` across all window sites,
-/// using [`DEFAULT_BGZF_COMPRESSION_LEVEL`].
-#[allow(clippy::too_many_arguments)]
-pub fn genotype_and_encode_window_for_format<A: FormatAggregator>(
-    contig_id: u16,
-    contig_name: &str,
-    sample_windows: &[PackedWindowBuffer],
-    window_start: u32,
-    window_end: u32,
-    target_intervals: Option<&[TargetInterval]>,
-    contig_ploidy: Option<&ContigPloidyContext>,
-    filter_config: &FilterConfig,
-    aggregator: &A,
-    output_format: OutputFormat,
-) -> Result<(usize, EncodedWindowChunk)> {
-    genotype_and_encode_window_for_format_with_level(
-        contig_id,
-        contig_name,
-        sample_windows,
-        window_start,
-        window_end,
-        target_intervals,
-        contig_ploidy,
-        filter_config,
-        aggregator,
-        output_format,
-        DEFAULT_BGZF_COMPRESSION_LEVEL,
-    )
-}
-
-/// Streams genotyping and VCF/BCF2 encoding (plus optional BGZF compression & index coordinates)
-/// for a single Micro-Window at `compression_level`.
-#[allow(clippy::too_many_arguments)]
-pub fn genotype_and_encode_window_for_format_with_level<A: FormatAggregator>(
-    contig_id: u16,
-    contig_name: &str,
-    sample_windows: &[PackedWindowBuffer],
-    window_start: u32,
-    window_end: u32,
-    target_intervals: Option<&[TargetInterval]>,
-    contig_ploidy: Option<&ContigPloidyContext>,
-    filter_config: &FilterConfig,
-    aggregator: &A,
-    output_format: OutputFormat,
-    compression_level: u8,
-) -> Result<(usize, EncodedWindowChunk)> {
-    genotype_and_encode_window_for_format_with_options(
-        contig_id,
-        contig_name,
-        sample_windows,
-        window_start,
-        window_end,
-        target_intervals,
-        contig_ploidy,
-        filter_config,
-        aggregator,
-        output_format,
-        compression_level,
-        1,
-    )
-}
-
-/// Streams genotyping and VCF/BCF2 encoding (plus optional BGZF compression & index coordinates)
-/// for a single Micro-Window at `compression_level` starting sequential IDs at `base_seq_id`.
-/// When a window contains many unified sites, parallelizes genotyping and BGZF encoding across
-/// site slices so large cohorts with small batches saturate all worker threads.
-#[allow(clippy::too_many_arguments)]
-pub fn genotype_and_encode_window_for_format_with_options<A: FormatAggregator>(
-    contig_id: u16,
-    contig_name: &str,
-    sample_windows: &[PackedWindowBuffer],
-    window_start: u32,
-    window_end: u32,
-    target_intervals: Option<&[TargetInterval]>,
-    contig_ploidy: Option<&ContigPloidyContext>,
-    filter_config: &FilterConfig,
-    aggregator: &A,
-    output_format: OutputFormat,
-    compression_level: u8,
-    base_seq_id: u64,
-) -> Result<(usize, EncodedWindowChunk)> {
-    let _ = bgzf_compression_level(compression_level)?;
-    let unified = unify_window_sites_with_carriers(
-        sample_windows,
-        window_start,
-        window_end,
-        target_intervals,
-        contig_ploidy,
-        filter_config.spanning_deletions,
-    );
-    let total = unified.sites.len();
-    if total == 0 {
-        return Ok((0, EncodedWindowChunk::default()));
-    }
-
-    let chunk_size = adaptive_site_par_chunk_size(sample_windows.len());
-    if total <= chunk_size || rayon::current_num_threads() <= 1 {
-        return encode_site_slice_indexed_for_format(
-            contig_id,
-            contig_name,
-            sample_windows,
-            &unified,
-            0,
-            total,
-            window_end,
-            contig_ploidy,
-            filter_config,
-            aggregator,
-            output_format,
-            compression_level,
-            base_seq_id,
-        );
-    }
-
-    let num_chunks = total.div_ceil(chunk_size);
-    let sub_chunks: Vec<(usize, EncodedWindowChunk)> = (0..num_chunks)
-        .into_par_iter()
-        .map(|chunk_idx| {
-            let start = chunk_idx * chunk_size;
-            let end = (start + chunk_size).min(total);
-            encode_site_slice_indexed_for_format(
-                contig_id,
-                contig_name,
-                sample_windows,
-                &unified,
-                start,
-                end,
-                window_end,
-                contig_ploidy,
-                filter_config,
-                aggregator,
-                output_format,
-                compression_level,
-                base_seq_id.saturating_add(start as u64),
             )
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let total_bytes: usize = sub_chunks.iter().map(|(_, c)| c.bytes.len()).sum();
-    let total_entries: usize = sub_chunks.iter().map(|(_, c)| c.index_entries.len()).sum();
-    let mut combined = EncodedWindowChunk {
-        bytes: Vec::with_capacity(total_bytes),
-        index_entries: Vec::with_capacity(total_entries),
-    };
-    let mut total_sites = 0usize;
-
-    for (site_count, sub_chunk) in sub_chunks {
-        total_sites += site_count;
-        if sub_chunk.bytes.is_empty() {
-            continue;
-        }
-        let base_offset = combined.bytes.len() as u64;
-        for entry in sub_chunk.index_entries {
-            combined.index_entries.push(WindowIndexEntry {
-                start_pos: entry.start_pos,
-                end_pos: entry.end_pos,
-                local_start_vpos: shift_virtual_position(entry.local_start_vpos, base_offset)?,
-                local_end_vpos: shift_virtual_position(entry.local_end_vpos, base_offset)?,
-            });
-        }
-        combined.bytes.extend_from_slice(&sub_chunk.bytes);
-    }
-
-    Ok((total_sites, combined))
-}
-
-/// Formats and optionally BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a worker thread.
-pub fn encode_window_records(
-    contig_name: &str,
-    records: &[MergedSiteRecord],
-    bgzf_compress: bool,
-) -> Result<Vec<u8>> {
-    Ok(encode_indexed_window_records(contig_name, records, bgzf_compress)?.bytes)
+        },
+    )
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -2555,7 +2198,6 @@ impl WriterBatchTiming {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OutputReclaimPlan {
-    sync_range: Option<(u64, u64)>,
     evict_range: Option<(u64, u64)>,
     sweep_range: Option<(u64, u64)>,
     next_sync_offset: u64,
@@ -2570,7 +2212,6 @@ fn plan_output_cache_reclaim(
     last_sync_offset: u64,
     last_evict_offset: u64,
     last_sweep_offset: u64,
-    sync_file_range_enabled: bool,
 ) -> Option<OutputReclaimPlan> {
     if kernel_written.saturating_sub(last_sync_offset) < OUTPUT_CACHE_RECLAIM_INTERVAL {
         return None;
@@ -2579,7 +2220,6 @@ fn plan_output_cache_reclaim(
     if sync_end <= last_sync_offset {
         return None;
     }
-    let sync_range = sync_file_range_enabled.then_some((last_sync_offset, sync_end - last_sync_offset));
     let evict_end = sync_end.saturating_sub(OUTPUT_CACHE_EVICT_LAG) & !(OUTPUT_CACHE_ALIGN - 1);
     let evict_range =
         (evict_end > last_evict_offset).then_some((last_evict_offset, evict_end - last_evict_offset));
@@ -2587,7 +2227,6 @@ fn plan_output_cache_reclaim(
     let sweep_range =
         (sweep_end > last_sweep_offset).then_some((last_sweep_offset, sweep_end - last_sweep_offset));
     Some(OutputReclaimPlan {
-        sync_range,
         evict_range,
         sweep_range,
         next_sync_offset: sync_end,
@@ -2596,8 +2235,8 @@ fn plan_output_cache_reclaim(
     })
 }
 
-/// Sequential output writer that accepts pre-encoded (and optionally pre-compressed BGZF)
-/// Micro-Window byte buffers in genomic order and builds a `.tbi` or `.csi` index on the fly.
+/// Sequential output writer that accepts pre-compressed BGZF Micro-Window byte buffers
+/// in genomic order and builds a `.tbi` or `.csi` index on the fly.
 pub struct CohortVcfWriter {
     inner: BufWriter<File>,
     output_format: OutputFormat,
@@ -2605,59 +2244,12 @@ pub struct CohortVcfWriter {
     last_sync_offset: u64,
     last_evict_offset: u64,
     last_sweep_offset: u64,
-    output_sync_file_range: bool,
     indexer: Option<OnTheFlyIndexer>,
 }
 
 impl CohortVcfWriter {
-    /// Creates a new output VCF (`.vcf`), BGZF-compressed VCF (`.vcf.gz` / `.bgz`), or BCF2 (`.bcf`)
-    /// file with default on-the-fly indexing enabled (`.tbi` for `.vcf.gz`, `.csi` for `.bcf`).
-    pub fn create(
-        output_path: &Path,
-        contigs: &[ContigInfo],
-        sample_names: &[String],
-    ) -> Result<Self> {
-        Self::create_with_index(output_path, contigs, sample_names, OutputIndexFormat::Tbi)
-    }
-
-    /// Creates a new output VCF (`.vcf`), BGZF-compressed VCF (`.vcf.gz` / `.bgz`), or BCF2 (`.bcf`)
-    /// file and immediately writes the cohort header, configuring on-the-fly index generation
-    /// using [`DEFAULT_BGZF_COMPRESSION_LEVEL`].
-    pub fn create_with_index(
-        output_path: &Path,
-        contigs: &[ContigInfo],
-        sample_names: &[String],
-        index_format: OutputIndexFormat,
-    ) -> Result<Self> {
-        Self::create_with_options(
-            output_path,
-            contigs,
-            sample_names,
-            index_format,
-            DEFAULT_BGZF_COMPRESSION_LEVEL,
-        )
-    }
-
-    /// Creates a new output VCF (`.vcf`), BGZF-compressed VCF (`.vcf.gz` / `.bgz`), or BCF2 (`.bcf`)
-    /// file and immediately writes the cohort header with configurable index format and BGZF compression level.
-    pub fn create_with_options(
-        output_path: &Path,
-        contigs: &[ContigInfo],
-        sample_names: &[String],
-        index_format: OutputIndexFormat,
-        compression_level: u8,
-    ) -> Result<Self> {
-        Self::create_with_metadata(
-            output_path,
-            contigs,
-            sample_names,
-            index_format,
-            compression_level,
-            &HeaderMetadata::default(),
-        )
-    }
-
-    /// Creates a new output VCF/BCF file with provenance, opt-in `INFO`, and `FORMAT/RNC` metadata.
+    /// Creates a new output `.vcf.gz`/`.bgz` or `.bcf` file with provenance, opt-in `INFO`,
+    /// and `FORMAT/RNC` metadata.
     pub fn create_with_metadata(
         output_path: &Path,
         contigs: &[ContigInfo],
@@ -2667,37 +2259,22 @@ impl CohortVcfWriter {
         metadata: &HeaderMetadata,
     ) -> Result<Self> {
         let _ = bgzf_compression_level(compression_level)?;
-        let output_format = OutputFormat::from_path(output_path);
+        let output_format = OutputFormat::from_path(output_path)?;
 
         let file = File::create(output_path)
             .with_context(|| format!("failed to create output file {}", output_path.display()))?;
         let mut inner = BufWriter::with_capacity(4 * 1024 * 1024, file);
 
-        let compressed_offset = match output_format {
-            OutputFormat::VcfText => {
-                let header_bytes = format_vcf_header_with_metadata(contigs, sample_names, metadata);
-                inner.write_all(&header_bytes)?;
-                header_bytes.len() as u64
-            }
-            OutputFormat::VcfBgzf => {
-                let header_bytes = format_vcf_header_with_metadata(contigs, sample_names, metadata);
-                let compressed_header =
-                    compress_bgzf_chunk_with_level(&header_bytes, compression_level)?;
-                inner.write_all(&compressed_header)?;
-                compressed_header.len() as u64
-            }
-            OutputFormat::Bcf => {
-                let bcf_header = format_bcf_header_with_metadata(contigs, sample_names, metadata);
-                let compressed_header =
-                    compress_bgzf_chunk_with_level(&bcf_header, compression_level)?;
-                inner.write_all(&compressed_header)?;
-                compressed_header.len() as u64
-            }
+        let header_bytes = match output_format {
+            OutputFormat::VcfBgzf => format_vcf_header_with_metadata(contigs, sample_names, metadata),
+            OutputFormat::Bcf => format_bcf_header_with_metadata(contigs, sample_names, metadata),
         };
+        let compressed_header = compress_bgzf_chunk_with_level(&header_bytes, compression_level)?;
+        inner.write_all(&compressed_header)?;
+        let compressed_offset = compressed_header.len() as u64;
 
         // BCF2 binary files cannot use Tabix (.tbi) line-based indexing; automatically use CSI (.bcf.csi)
         let effective_index_format = match (output_format, index_format) {
-            (OutputFormat::VcfText, _) => OutputIndexFormat::None,
             (OutputFormat::Bcf, OutputIndexFormat::Tbi) => OutputIndexFormat::Csi,
             (_, fmt) => fmt,
         };
@@ -2711,21 +2288,12 @@ impl CohortVcfWriter {
             last_sync_offset: 0,
             last_evict_offset: 0,
             last_sweep_offset: 0,
-            output_sync_file_range: false,
             indexer,
         })
     }
 
-    /// Configures whether output page cache reclamation initiates `sync_file_range(SYNC_FILE_RANGE_WRITE)`
-    /// every 32 MiB on Linux (default `false`).
-    #[inline]
-    pub fn set_output_sync_file_range(&mut self, enabled: bool) {
-        self.output_sync_file_range = enabled;
-    }
-
-    /// Initiates 4 MiB-aligned writeback (when enabled) on each newly written 32 MiB output chunk
-    /// while evicting clean pages at a 256 MiB trailing cursor plus a secondary 1.5 GiB sweep cursor
-    /// to catch late-flushed dirty pages.
+    /// Evicts clean output pages at a 256 MiB trailing cursor plus a secondary 1.5 GiB sweep cursor
+    /// on Linux so large cohort runs do not bloat the node/cgroup page cache.
     #[inline]
     fn maybe_reclaim_output_cache(&mut self) {
         #[cfg(target_os = "linux")]
@@ -2738,22 +2306,11 @@ impl CohortVcfWriter {
                 self.last_sync_offset,
                 self.last_evict_offset,
                 self.last_sweep_offset,
-                self.output_sync_file_range,
             ) else {
                 return;
             };
             use std::os::unix::io::AsRawFd;
             let fd = self.inner.get_ref().as_raw_fd();
-            if let Some((offset, len)) = plan.sync_range {
-                unsafe {
-                    let _ = libc::sync_file_range(
-                        fd,
-                        offset as _,
-                        len as _,
-                        libc::SYNC_FILE_RANGE_WRITE,
-                    );
-                }
-            }
             if let Some((offset, len)) = plan.evict_range {
                 unsafe {
                     let _ = libc::posix_fadvise(
@@ -2784,21 +2341,14 @@ impl CohortVcfWriter {
                 self.last_sync_offset,
                 self.last_evict_offset,
                 self.last_sweep_offset,
-                self.output_sync_file_range,
             );
         }
     }
 
-    /// Returns the detected [`OutputFormat`] (`VcfText`, `VcfBgzf`, or `Bcf`) for this writer.
+    /// Returns the detected [`OutputFormat`] (`VcfBgzf` or `Bcf`) for this writer.
     #[inline]
     pub fn output_format(&self) -> OutputFormat {
         self.output_format
-    }
-
-    /// Returns whether this writer expects BGZF-compressed window chunks.
-    #[inline]
-    pub fn is_bgzf_compressed(&self) -> bool {
-        self.output_format.is_bgzf_compressed()
     }
 
     /// Appends a pre-encoded `EncodedWindowChunk` to the output stream, updates the on-the-fly
@@ -2854,22 +2404,10 @@ impl CohortVcfWriter {
         Ok(())
     }
 
-    /// Appends a raw pre-encoded (or pre-compressed BGZF) window byte slice to the output stream.
-    pub fn write_window_chunk(&mut self, chunk: &[u8]) -> Result<()> {
-        if !chunk.is_empty() {
-            self.inner.write_all(chunk)?;
-            self.compressed_offset += chunk.len() as u64;
-            self.maybe_reclaim_output_cache();
-        }
-        Ok(())
-    }
-
-    /// Appends the final 28-byte BGZF EOF marker (if BGZF-compressed), flushes the VCF/BCF file,
+    /// Appends the final 28-byte BGZF EOF marker, flushes the VCF/BCF file,
     /// and writes the on-the-fly `.tbi` or `.csi` index file if enabled.
     pub fn finish_with_index(mut self) -> Result<Option<PathBuf>> {
-        if self.is_bgzf_compressed() {
-            self.inner.write_all(&BGZF_EOF_BLOCK)?;
-        }
+        self.inner.write_all(&BGZF_EOF_BLOCK)?;
         self.inner.flush()?;
         #[cfg(target_os = "linux")]
         {
@@ -2889,7 +2427,7 @@ impl CohortVcfWriter {
         }
     }
 
-    /// Appends the final 28-byte BGZF EOF marker (if BGZF-compressed), flushes the file,
+    /// Appends the final 28-byte BGZF EOF marker, flushes the file,
     /// and writes any configured index file.
     pub fn finish(self) -> Result<()> {
         let _ = self.finish_with_index()?;
@@ -2921,9 +2459,15 @@ mod tests {
             }];
             let samples = vec!["HG001".to_string(), "HG002".to_string()];
 
-            let mut writer =
-                CohortVcfWriter::create_with_index(&out_path, &contigs, &samples, index_format)?;
-            assert!(writer.is_bgzf_compressed());
+            let mut writer = CohortVcfWriter::create_with_metadata(
+                &out_path,
+                &contigs,
+                &samples,
+                index_format,
+                DEFAULT_BGZF_COMPRESSION_LEVEL,
+                &HeaderMetadata::default(),
+            )?;
+            assert_eq!(writer.output_format(), OutputFormat::VcfBgzf);
 
             let rec1 = MergedSiteRecord {
                 site: UnifiedSite {
@@ -3024,8 +2568,26 @@ mod tests {
             };
 
             // Compress two windows independently and concatenate them with on-the-fly indexing
-            let chunk1 = encode_indexed_window_records("chr1", &[rec1], true)?;
-            let chunk2 = encode_indexed_window_records("chr1", &[rec2], true)?;
+            let chunk1 = encode_indexed_window_records_for_format_with_options(
+                0,
+                "chr1",
+                &[rec1],
+                OutputFormat::VcfBgzf,
+                DEFAULT_BGZF_COMPRESSION_LEVEL,
+                BcfStringMap::default(),
+                VariantIdMode::None,
+                0,
+            )?;
+            let chunk2 = encode_indexed_window_records_for_format_with_options(
+                0,
+                "chr1",
+                &[rec2],
+                OutputFormat::VcfBgzf,
+                DEFAULT_BGZF_COMPRESSION_LEVEL,
+                BcfStringMap::default(),
+                VariantIdMode::None,
+                0,
+            )?;
 
             writer.write_encoded_window("chr1", &chunk1)?;
             writer.write_encoded_window("chr1", &chunk2)?;
@@ -3086,9 +2648,16 @@ mod tests {
         let samples = vec!["HG001".to_string(), "HG002".to_string()];
 
         // Even when created with default Tbi, a .bcf path automatically upgrades to .bcf.csi
-        let mut writer = CohortVcfWriter::create(&out_path, &contigs, &samples)?;
+        let mut writer = CohortVcfWriter::create_with_metadata(
+            &out_path,
+            &contigs,
+            &samples,
+            OutputIndexFormat::Tbi,
+            DEFAULT_BGZF_COMPRESSION_LEVEL,
+            &HeaderMetadata::default(),
+        )?;
         assert_eq!(writer.output_format(), OutputFormat::Bcf);
-        assert!(writer.is_bgzf_compressed());
+        assert!(OutputFormat::from_path(Path::new("cohort.vcf")).is_err());
 
         let rec1 = MergedSiteRecord {
             site: UnifiedSite {
@@ -3188,10 +2757,26 @@ mod tests {
             info_aq: smallvec![120],
         };
 
-        let chunk1 =
-            encode_indexed_window_records_for_format(0, "chr1", &[rec1], OutputFormat::Bcf)?;
-        let chunk2 =
-            encode_indexed_window_records_for_format(0, "chr1", &[rec2], OutputFormat::Bcf)?;
+        let chunk1 = encode_indexed_window_records_for_format_with_options(
+            0,
+            "chr1",
+            &[rec1],
+            OutputFormat::Bcf,
+            DEFAULT_BGZF_COMPRESSION_LEVEL,
+            BcfStringMap::default(),
+            VariantIdMode::None,
+            0,
+        )?;
+        let chunk2 = encode_indexed_window_records_for_format_with_options(
+            0,
+            "chr1",
+            &[rec2],
+            OutputFormat::Bcf,
+            DEFAULT_BGZF_COMPRESSION_LEVEL,
+            BcfStringMap::default(),
+            VariantIdMode::None,
+            0,
+        )?;
 
         writer.write_encoded_window("chr1", &chunk1)?;
         writer.write_encoded_window("chr1", &chunk2)?;
@@ -3317,6 +2902,7 @@ mod tests {
         let samples = vec!["HG001".to_string(), "HG002".to_string()];
 
         // Out-of-range level must fail cleanly.
+        assert!(bgzf_compression_level(10).is_err());
         assert!(bgzf_compression_level(13).is_err());
 
         let mut s0 = PackedWindowBuffer::new();
@@ -3442,12 +3028,13 @@ mod tests {
         assert_eq!(c2.index_entries[0].local_start_vpos.uncompressed(), 0);
 
         let out_path = dir.path().join("reused.bcf");
-        let mut writer = CohortVcfWriter::create_with_options(
+        let mut writer = CohortVcfWriter::create_with_metadata(
             &out_path,
             &contigs,
             &samples,
             OutputIndexFormat::Csi,
             1,
+            &HeaderMetadata::default(),
         )?;
         writer.write_encoded_window("chr1", &c0)?;
         writer.write_encoded_window("chr1", &c1)?;
@@ -3484,30 +3071,23 @@ mod tests {
         let mib = 1024 * 1024u64;
 
         // Below 32 MiB interval -> no action
-        assert_eq!(
-            plan_output_cache_reclaim(31 * mib, 0, 0, 0, true),
-            None
-        );
+        assert_eq!(plan_output_cache_reclaim(31 * mib, 0, 0, 0), None);
 
-        // 35 MiB written -> aligns down to 32 MiB, syncs [0, 32 MiB), no eviction yet (< 256 MiB)
-        let p1 = plan_output_cache_reclaim(35 * mib, 0, 0, 0, true).unwrap();
-        assert_eq!(p1.sync_range, Some((0, 32 * mib)));
+        // 35 MiB written -> aligns down to 32 MiB, no eviction yet (< 256 MiB)
+        let p1 = plan_output_cache_reclaim(35 * mib, 0, 0, 0).unwrap();
         assert_eq!(p1.evict_range, None);
         assert_eq!(p1.sweep_range, None);
         assert_eq!(p1.next_sync_offset, 32 * mib);
 
-        // At 265 MiB with sync_file_range disabled -> aligns to 264 MiB, evicts [0, 8 MiB)
-        let p2 = plan_output_cache_reclaim(265 * mib, 224 * mib, 0, 0, false).unwrap();
-        assert_eq!(p2.sync_range, None);
+        // At 265 MiB -> aligns to 264 MiB, evicts [0, 8 MiB)
+        let p2 = plan_output_cache_reclaim(265 * mib, 224 * mib, 0, 0).unwrap();
         assert_eq!(p2.evict_range, Some((0, 8 * mib)));
         assert_eq!(p2.sweep_range, None);
         assert_eq!(p2.next_sync_offset, 264 * mib);
         assert_eq!(p2.next_evict_offset, 8 * mib);
 
-        // At 1600 MiB -> syncs [1568, 1600), evicts [1312, 1344), sweeps [32, 64)
-        let p3 = plan_output_cache_reclaim(1600 * mib, 1568 * mib, 1312 * mib, 32 * mib, true)
-            .unwrap();
-        assert_eq!(p3.sync_range, Some((1568 * mib, 32 * mib)));
+        // At 1600 MiB -> evicts [1312, 1344), sweeps [32, 64)
+        let p3 = plan_output_cache_reclaim(1600 * mib, 1568 * mib, 1312 * mib, 32 * mib).unwrap();
         assert_eq!(p3.evict_range, Some((1312 * mib, 32 * mib)));
         assert_eq!(p3.sweep_range, Some((32 * mib, 32 * mib)));
         assert_eq!(p3.next_sweep_offset, 64 * mib);
@@ -3626,27 +3206,34 @@ mod tests {
             assert_eq!(dec, exact_payload);
         }
 
-        let chunk1 = encode_indexed_window_records_for_format_with_level(
+        let chunk1 = encode_indexed_window_records_for_format_with_options(
             0,
             "chr1",
             &[rec_small, rec_big],
             OutputFormat::Bcf,
             4,
+            BcfStringMap::default(),
+            VariantIdMode::None,
+            0,
         )?;
-        let chunk2 = encode_indexed_window_records_for_format_with_level(
+        let chunk2 = encode_indexed_window_records_for_format_with_options(
             0,
             "chr1",
             &[rec_tail],
             OutputFormat::Bcf,
             1,
+            BcfStringMap::default(),
+            VariantIdMode::None,
+            0,
         )?;
 
-        let mut writer = CohortVcfWriter::create_with_options(
+        let mut writer = CohortVcfWriter::create_with_metadata(
             &out_path,
             &contigs,
             &samples,
             OutputIndexFormat::Csi,
             4,
+            &HeaderMetadata::default(),
         )?;
         writer.write_encoded_window("chr1", &chunk1)?;
         writer.write_encoded_window("chr1", &chunk2)?;
@@ -3788,7 +3375,7 @@ mod tests {
         ];
         let metadata = HeaderMetadata {
             extra_header_lines: vec![
-                "##GLobster_version=0.7.0".to_string(),
+                "##GLobster_version=0.8.0".to_string(),
                 "##DeepVariant_version=1.10.0".to_string(),
             ],
             extra_info: ExtraInfoFlags::ALL,
@@ -3936,29 +3523,31 @@ mod tests {
         let records = vec![rec1, rec2];
         let dict = BcfStringMap::new(ExtraInfoFlags::ALL, true);
 
-        for (out_path, fmt) in [
-            (&vcf_path, OutputFormat::VcfBgzf),
-            (&bcf_path, OutputFormat::Bcf),
-        ] {
-            let mut writer = CohortVcfWriter::create_with_metadata(
-                out_path,
-                &contigs,
-                &sample_names,
-                OutputIndexFormat::Csi,
-                4,
-                &metadata,
-            )?;
-            let chunk = encode_indexed_window_records_for_format_with_dict(
-                0,
-                "chr1",
-                &records,
-                fmt,
-                4,
-                dict,
-            )?;
-            writer.write_encoded_window("chr1", &chunk)?;
-            writer.finish()?;
-        }
+            for (path, fmt) in [
+                (&vcf_path, OutputFormat::VcfBgzf),
+                (&bcf_path, OutputFormat::Bcf),
+            ] {
+                let mut writer = CohortVcfWriter::create_with_metadata(
+                    path,
+                    &contigs,
+                    &sample_names,
+                    OutputIndexFormat::Csi,
+                    4,
+                    &metadata,
+                )?;
+                let chunk = encode_indexed_window_records_for_format_with_options(
+                    0,
+                    "chr1",
+                    &records,
+                    fmt,
+                    4,
+                    dict,
+                    VariantIdMode::None,
+                    0,
+                )?;
+                writer.write_encoded_window("chr1", &chunk)?;
+                writer.finish()?;
+            }
 
         // Verify VCF text formatting & noodles::vcf roundtrip
         let vcf_file = File::open(&vcf_path)?;
@@ -4183,12 +3772,13 @@ mod tests {
             let vcf_path = dir.path().join(format!("{}.vcf.gz", mode.as_cli_str()));
             let bcf_path = dir.path().join(format!("{}.bcf", mode.as_cli_str()));
             for (path, fmt) in [(&vcf_path, OutputFormat::VcfBgzf), (&bcf_path, OutputFormat::Bcf)] {
-                let mut writer = CohortVcfWriter::create_with_options(
+                let mut writer = CohortVcfWriter::create_with_metadata(
                     path,
                     &contigs,
                     &samples,
                     OutputIndexFormat::None,
                     4,
+                    &HeaderMetadata::default(),
                 )?;
                 let chunk = encode_indexed_window_records_for_format_with_options(
                     0,

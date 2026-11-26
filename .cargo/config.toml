@@ -1,10 +1,20 @@
 [alias]
-build-zen4 = [
+build-portable = [
     "build",
-    "--profile",
-    "zen4",
-    "--target",
-    "x86_64-unknown-linux-gnu",
+    "--release",
     "--config",
-    "target.x86_64-unknown-linux-gnu.rustflags=['-C', 'target-cpu=znver4']",
+    "target.x86_64-unknown-linux-gnu.rustflags=[]",
+    "--config",
+    "target.x86_64-unknown-linux-musl.rustflags=[]",
+    "--config",
+    "target.x86_64-apple-darwin.rustflags=[]",
 ]
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

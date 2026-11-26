@@ -2,11 +2,11 @@
 
 ## Prerequisites
 
-- **Rust toolchain supporting Rust 2024 edition** (`rustc >= 1.85`).
+- **Rust toolchain supporting Rust 2024 edition** (`rustc >= 1.89`).
 
 ## Build from Source
 
-Standard release build (compiles for the current host CPU; safe to build and run across heterogeneous login/compute nodes):
+Standard release build (on `x86_64` Linux/macOS targets, [`.cargo/config.toml`](../.cargo/config.toml) enables **`x86-64-v3`** — AVX2/BMI2/FMA, supported by Intel Haswell+ and AMD Zen 1+–Zen 4 without AVX-512 assumptions; on `aarch64`, it uses the native baseline):
 
 ```bash
 git clone https://github.com/ASLeonard/GLobster.git
@@ -16,15 +16,23 @@ cargo build --release
 
 The compiled binary is written to `target/release/globster`.
 
-## Cross-Building for AMD Zen 4 (AVX-512)
-
-On HPC clusters where the login node is older Intel hardware and compute nodes are **AMD Zen 4**, building natively for `znver4` on the login node can trigger `Illegal instruction` inside proc-macros or `build.rs`. Use the `build-zen4` Cargo alias configured in [`.cargo/config.toml`](../.cargo/config.toml):
+For single-microarchitecture or local source builds targeting the current host CPU (including AVX-512 on Zen 4 / modern Intel):
 
 ```bash
-cargo build-zen4
+RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
-This runs `cargo build --profile zen4 --target x86_64-unknown-linux-gnu` with `-C target-cpu=znver4` applied strictly to the target binary while keeping host build scripts and proc-macros portable for the login node. The resulting binary is at `target/x86_64-unknown-linux-gnu/zen4/globster`.
+## Baseline Fallback (`x86_64` Without AVX2)
+
+If you need a pre-AVX2 `x86_64` baseline binary (SSE2-only, e.g. for legacy pre-2013 nodes), use the `build-portable` Cargo alias configured in [`.cargo/config.toml`](../.cargo/config.toml):
+
+```bash
+cargo build-portable
+```
+
+This runs `cargo build --release` with the `x86-64-v3` target `rustflags` cleared, writing the baseline binary to `target/release/globster`.
+
+> **HPC / Parallel Filesystem Staging:** When running on Lustre, GPFS, or NFS, copy the `globster` binary onto node-local storage (`$TMPDIR` or `/tmp`) in your batch script before launching to prevent executable `.text` page eviction under heavy I/O — see [Memory & I/O Architecture](memory-and-io.md#4-linux-page-cache-hygiene--hpc--lustre-tuning).
 
 ## Install Locally
 
