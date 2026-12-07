@@ -1731,7 +1731,7 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             return;
         }
 
-        let (gt, del_local_idx) = project_spanning_variant_pl_with_ploidy(
+        let (gt, _) = project_spanning_variant_pl_with_ploidy(
             span_var,
             site.pos,
             &site.alt_alleles,
@@ -1749,14 +1749,21 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
         call.vaf.clear();
 
         if !span_var.ad.is_empty() {
+            let mut ref_ad_sum = span_var.ad[0];
+            let mut del_ad_sum = 0u16;
+            for (s_idx, s_alt) in span_var.alt_alleles.iter().enumerate() {
+                let a_ad = span_var.ad.get(s_idx + 1).copied().unwrap_or(0);
+                if allele_deletes_pos(span_var.pos, &span_var.ref_allele, s_alt, site.pos) {
+                    del_ad_sum = del_ad_sum.saturating_add(a_ad);
+                } else {
+                    ref_ad_sum = ref_ad_sum.saturating_add(a_ad);
+                }
+            }
             call.ad.reserve(1 + k_cohort);
-            call.ad.push(span_var.ad[0]);
+            call.ad.push(ref_ad_sum);
             for c_alt in &site.alt_alleles {
                 if c_alt.as_slice() == b"*" {
-                    let del_ad = del_local_idx
-                        .and_then(|idx| span_var.ad.get(idx).copied())
-                        .unwrap_or(0);
-                    call.ad.push(del_ad);
+                    call.ad.push(del_ad_sum);
                 } else {
                     call.ad.push(0);
                 }
@@ -1764,12 +1771,16 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
         }
 
         if !span_var.vaf.is_empty() {
+            let mut del_vaf_sum = 0.0f32;
+            for (s_idx, s_alt) in span_var.alt_alleles.iter().enumerate() {
+                if allele_deletes_pos(span_var.pos, &span_var.ref_allele, s_alt, site.pos) {
+                    del_vaf_sum += span_var.vaf.get(s_idx).copied().unwrap_or(0.0);
+                }
+            }
+            let del_vaf = del_vaf_sum.clamp(0.0, 1.0);
             call.vaf.reserve(k_cohort);
             for c_alt in &site.alt_alleles {
                 if c_alt.as_slice() == b"*" {
-                    let del_vaf = del_local_idx
-                        .and_then(|idx| span_var.vaf.get(idx - 1).copied())
-                        .unwrap_or(0.0);
                     call.vaf.push(del_vaf);
                 } else {
                     call.vaf.push(0.0);
@@ -5225,4 +5236,106 @@ mod tests {
         assert!(ri.exc_het.is_some());
         assert_eq!(ri.hp, Some(1));
     }
+
+    #[test]
+    fn test_multiallelic_spanning_deletion_ad_vaf_and_pl() {
+        // S0 has upstream multiallelic 1|2 at 34856194 (allele 1 deletes 34856201, allele 2 is non-deleting)
+        let mut s0 = PackedWindowBuffer::new();
+        s0.variants.push(VariantRecord {
+            pos: 34_856_194,
+            qual: 91.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
+            alt_alleles: smallvec![
+                AlleleBytes::from_slice(b"A"),
+                AlleleBytes::from_slice(b"AAACAAAAAAAC"),
+            ],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            phased: true,
+            gq: 48,
+            dp: 33,
+            min_dp: None,
+            ad: smallvec![6, 11, 15, 0],
+            vaf: smallvec![0.333333, 0.454545, 0.0],
+            pl: smallvec![72, 36, 66, 30, 0, 58, 990, 990, 990, 990],
+            ps: Some(34_825_202),
+        });
+        s0.ref_blocks
+            .push(RefBlock::new(34_856_203, 34_856_250, 30, 50, 500, 50, 0));
+
+        // S1 has upstream 1/2 where BOTH alleles delete 34856201, plus SNP at 34856201 in S2
+        let mut s1 = PackedWindowBuffer::new();
+        s1.variants.push(VariantRecord {
+            pos: 34_856_194,
+            qual: 80.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
+            alt_alleles: smallvec![
+                AlleleBytes::from_slice(b"A"),
+                AlleleBytes::from_slice(b"AA"),
+            ],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            phased: false,
+            gq: 40,
+            dp: 30,
+            min_dp: None,
+            ad: smallvec![2, 14, 14, 0],
+            vaf: smallvec![0.4667, 0.4667, 0.0],
+            pl: smallvec![80, 45, 50, 40, 0, 48, 990, 990, 990, 990],
+            ps: None,
+        });
+        s1.ref_blocks
+            .push(RefBlock::new(34_856_203, 34_856_250, 30, 50, 500, 50, 0));
+
+        let mut s2 = PackedWindowBuffer::new();
+        s2.ref_blocks
+            .push(RefBlock::new(34_856_190, 34_856_200, 30, 50, 500, 50, 0));
+        s2.variants.push(VariantRecord {
+            pos: 34_856_201,
+            qual: 50.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"A"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"AAAAC")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 36,
+            dp: 29,
+            min_dp: None,
+            ad: smallvec![23, 5, 0],
+            vaf: smallvec![0.1724, 0.0],
+            pl: smallvec![15, 0, 23, 990, 990, 990],
+            ps: None,
+        });
+        s2.ref_blocks
+            .push(RefBlock::new(34_856_202, 34_856_250, 30, 50, 500, 50, 0));
+
+        let merged = genotype_window_with_config(
+            &[s0, s1, s2],
+            34_856_000,
+            34_856_300,
+            None,
+            None,
+            &FilterConfig::default(),
+            &DefaultDeepVariantAggregator,
+        );
+        let site_201 = merged.iter().find(|r| r.site.pos == 34_856_201).unwrap();
+        assert_eq!(site_201.site.alt_alleles.len(), 2);
+        assert_eq!(site_201.site.alt_alleles[1].as_slice(), b"*");
+
+        // S0: GT=2|0, AD=[6+15=21, 0, 11], PL=[30, 990, 990, 0, 990, 66]
+        let c0 = site_201.samples.get(0);
+        assert_eq!(c0.gt, [GenotypeAllele::allele(2), GenotypeAllele::REF]);
+        assert_eq!(c0.ad.as_slice(), &[21, 0, 11]);
+        assert_eq!(c0.pl.as_slice(), &[30, 990, 990, 0, 990, 66]);
+
+        // S1: GT=2/2, AD=[2, 0, 14+14=28], VAF[1]=0.9334, PL(2/2)=0
+        let c1 = site_201.samples.get(1);
+        assert_eq!(c1.gt, [GenotypeAllele::allele(2), GenotypeAllele::allele(2)]);
+        assert_eq!(c1.ad.as_slice(), &[2, 0, 28]);
+        assert!((c1.vaf[1] - 0.9334).abs() < 1e-4);
+        assert_eq!(c1.pl[diploid_pl_index(2, 2)], 0);
+        assert_eq!(c1.pl.iter().copied().min(), Some(0));
+    }
+
+    #[test]
 }
