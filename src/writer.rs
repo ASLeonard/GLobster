@@ -1616,11 +1616,52 @@ pub fn format_bcf_site_record_with_options(
     if !record.samples.is_empty() {
         let cols = &record.samples;
 
-        // GT (Type::Int8(max_ploidy))
+        // GT (Type::Int8(max_ploidy) when <= 62 ALTs, upgrading to Type::Int16(max_ploidy) above 62
+        // so allele index >= 63 does not collide with Int8::MISSING 0x80 / Int8::EOV 0x81 or wrap u8).
         // Per VCF v4.5 / BCF v2.2 (§ 6.3.3.9), the phasing bit (0x01) on allele 0 is explicit:
         // - Called haploid genotypes (`0`, `1`) carry bit 0 = 1; missing `.` is 0x00.
         // - Phased diploid genotypes (`a|b`) carry bit 0 = 1 on BOTH alleles (`a` and `b`).
-        if cols.max_ploidy == 1 {
+        let use_int16_gt = record.site.alt_alleles.len() > 62;
+        if use_int16_gt {
+            if cols.max_ploidy == 1 {
+                out.extend_from_slice(&[0x11, dict.fmt_gt, 0x12]);
+                out.reserve(cols.len() * 2);
+                for &g in &cols.gt0 {
+                    let code: u16 = match g.index() {
+                        Some(idx) => (((idx as u16) + 1) << 1) | 0x01,
+                        None => 0,
+                    };
+                    out.extend_from_slice(&code.to_le_bytes());
+                }
+            } else {
+                out.extend_from_slice(&[0x11, dict.fmt_gt, 0x22]);
+                out.reserve(cols.len() * 4);
+                for i in 0..cols.len() {
+                    let g0 = cols.gt0[i];
+                    let g1 = cols.gt1[i];
+                    if g1.is_none() {
+                        let a0: u16 = match g0.index() {
+                            Some(idx) => (((idx as u16) + 1) << 1) | 0x01,
+                            None => 0,
+                        };
+                        out.extend_from_slice(&a0.to_le_bytes());
+                        out.extend_from_slice(&0x8001u16.to_le_bytes()); // Int16::EndOfVector
+                    } else {
+                        let phased = u16::from(if cols.any_phased { cols.phased[i] } else { 0 });
+                        let a0: u16 = match g0.index() {
+                            Some(idx) => (((idx as u16) + 1) << 1) | phased,
+                            None => 0,
+                        };
+                        let a1: u16 = match g1.index() {
+                            Some(idx) => (((idx as u16) + 1) << 1) | phased,
+                            None => 0,
+                        };
+                        out.extend_from_slice(&a0.to_le_bytes());
+                        out.extend_from_slice(&a1.to_le_bytes());
+                    }
+                }
+            }
+        } else if cols.max_ploidy == 1 {
             out.extend_from_slice(&[0x11, dict.fmt_gt, 0x11]);
             out.reserve(cols.len());
             out.extend(cols.gt0.iter().map(|&g| match g.index() {
@@ -3812,6 +3853,227 @@ mod tests {
                 })
                 .collect();
             assert_eq!(b_ids, expected_ids);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_bcf_gt_int16_roundtrip_above_62_alts() -> Result<()> {
+        use crate::schema::AlleleBytes;
+        use noodles::bcf;
+        use noodles::vcf;
+        use noodles::vcf::variant::RecordBuf;
+        use noodles::vcf::variant::record::Samples as _;
+        use noodles::vcf::variant::record::samples::Sample as _;
+        use noodles::vcf::variant::record::samples::keys::key;
+        use noodles::vcf::variant::record::samples::series::Value;
+        use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
+
+        let decode_gt = |hdr: &vcf::Header, rb: &RecordBuf| -> Vec<String> {
+            rb.samples()
+                .iter()
+                .map(|sample| {
+                    let Some(Ok(Some(Value::Genotype(gt)))) = sample.get(hdr, key::GENOTYPE)
+                    else {
+                        panic!("missing GT");
+                    };
+                    let mut out = String::new();
+                    for (i, res) in gt.iter().enumerate() {
+                        let (allele, phasing) = res.unwrap();
+                        if i > 0 {
+                            out.push(match phasing {
+                                Phasing::Phased => '|',
+                                Phasing::Unphased => '/',
+                            });
+                        }
+                        match allele {
+                            Some(idx) => out.push_str(&idx.to_string()),
+                            None => out.push('.'),
+                        }
+                    }
+                    out
+                })
+                .collect()
+        };
+
+        let dir = tempdir()?;
+        let contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr1".to_string(),
+            length: Some(100_000),
+        }];
+        let dict = BcfStringMap::default();
+
+        // Test both 65 ALTs (crossing idx=63 Int8::MISSING/EOV boundary) and 130 ALTs (crossing idx=127/128 u8 wrap)
+        // across diploid, phased, haploid-only, and mixed-ploidy records.
+        for num_alts in [65usize, 130usize] {
+            let mut alts = smallvec![];
+            for k in 1..=num_alts {
+                let mut seq = vec![b'A'];
+                seq.extend(std::iter::repeat_n(b'C', k));
+                alts.push(AlleleBytes::from_slice(&seq));
+            }
+            let site = UnifiedSite {
+                pos: 1000,
+                ref_allele: AlleleBytes::from_slice(b"A"),
+                alt_alleles: alts,
+                uncalled_alts: smallvec![],
+                qual: 60.0,
+            };
+
+            let mut specs: Vec<([GenotypeAllele; 2], bool, &str)> = vec![
+                ([GenotypeAllele::REF, GenotypeAllele::allele(62)], false, "0/62"),
+                ([GenotypeAllele::REF, GenotypeAllele::allele(63)], false, "0/63"),
+                ([GenotypeAllele::allele(62), GenotypeAllele::allele(63)], false, "62/63"),
+                ([GenotypeAllele::REF, GenotypeAllele::allele(64)], true, "0|64"),
+                ([GenotypeAllele::allele(63), GenotypeAllele::allele(65)], true, "63|65"),
+                ([GenotypeAllele::allele(63), GenotypeAllele::NONE], true, "63"),
+                ([GenotypeAllele::MISSING, GenotypeAllele::MISSING], false, "./."),
+                ([GenotypeAllele::MISSING, GenotypeAllele::NONE], false, "."),
+            ];
+            if num_alts >= 130 {
+                specs.push(([GenotypeAllele::REF, GenotypeAllele::allele(127)], false, "0/127"));
+                specs.push(([GenotypeAllele::REF, GenotypeAllele::allele(128)], false, "0/128"));
+                specs.push(([GenotypeAllele::allele(63), GenotypeAllele::allele(130)], true, "63|130"));
+                specs.push(([GenotypeAllele::allele(130), GenotypeAllele::NONE], true, "130"));
+            }
+
+            let sample_names: Vec<String> = (0..specs.len()).map(|i| format!("S{i}")).collect();
+            let calls: Vec<SampleGenotypeCall> = specs
+                .iter()
+                .map(|&(gt, phased, _)| SampleGenotypeCall {
+                    gt,
+                    phased,
+                    ft: Some(FilterStatus::Pass),
+                    gq: Some(30),
+                    dp: Some(20),
+                    min_dp: None,
+                    ad: smallvec![],
+                    vaf: smallvec![],
+                    pl: smallvec![],
+                    ps: None,
+                    rnc: [NoCallReason::None; 2],
+                })
+                .collect();
+
+            let mixed_rec = MergedSiteRecord {
+                site: site.clone(),
+                filter: SiteFilter::PASS,
+                info_ns: calls.len() as u32,
+                info_an: calls.len() as u32 * 2,
+                info_ac: smallvec![1; num_alts],
+                info_af: smallvec![0.01; num_alts],
+                info_aq: smallvec![30; num_alts],
+                info_dp: 200,
+                rich_info: RichInfoFields::default(),
+                samples: SampleColumns::from_calls(calls.len(), calls),
+            };
+
+            let bcf_path = dir.path().join(format!("gt_int16_{num_alts}.bcf"));
+            let mut writer = CohortVcfWriter::create_with_metadata(
+                &bcf_path,
+                &contigs,
+                &sample_names,
+                OutputIndexFormat::None,
+                4,
+                &HeaderMetadata::default(),
+            )?;
+            let chunk = encode_indexed_window_records_for_format_with_options(
+                0,
+                "chr1",
+                &[mixed_rec],
+                OutputFormat::Bcf,
+                4,
+                dict,
+                VariantIdMode::None,
+                0,
+            )?;
+            writer.write_encoded_window("chr1", &chunk)?;
+            writer.finish()?;
+
+            let mut reader = bcf::io::Reader::new(File::open(&bcf_path)?);
+            let hdr = reader.read_header()?;
+            let raw = reader.records().next().unwrap()?;
+            let rb = RecordBuf::try_from_variant_record(&hdr, &raw)?;
+            let got = decode_gt(&hdr, &rb);
+            let expected: Vec<String> = specs.iter().map(|s| s.2.to_string()).collect();
+            assert_eq!(got, expected, "mixed-ploidy Int16 GT mismatch for {num_alts} ALTs");
+
+            // Also verify haploid-only (max_ploidy == 1) Int16 GT path
+            let hap_calls: Vec<SampleGenotypeCall> = vec![
+                (GenotypeAllele::REF, "0"),
+                (GenotypeAllele::allele(62), "62"),
+                (GenotypeAllele::allele(63), "63"),
+                (GenotypeAllele::allele(num_alts as u8), &num_alts.to_string()),
+                (GenotypeAllele::MISSING, "."),
+            ]
+            .into_iter()
+            .map(|(g0, _)| SampleGenotypeCall {
+                gt: [g0, GenotypeAllele::NONE],
+                phased: true,
+                ft: Some(FilterStatus::Pass),
+                gq: Some(30),
+                dp: Some(20),
+                min_dp: None,
+                ad: smallvec![],
+                vaf: smallvec![],
+                pl: smallvec![],
+                ps: None,
+                rnc: [NoCallReason::None; 2],
+            })
+            .collect();
+            let hap_names: Vec<String> = (0..hap_calls.len()).map(|i| format!("H{i}")).collect();
+            let hap_rec = MergedSiteRecord {
+                site,
+                filter: SiteFilter::PASS,
+                info_ns: 4,
+                info_an: 4,
+                info_ac: smallvec![1; num_alts],
+                info_af: smallvec![0.25; num_alts],
+                info_aq: smallvec![30; num_alts],
+                info_dp: 80,
+                rich_info: RichInfoFields::default(),
+                samples: SampleColumns::from_calls(hap_calls.len(), hap_calls),
+            };
+            let hap_bcf = dir.path().join(format!("gt_int16_hap_{num_alts}.bcf"));
+            let mut hwriter = CohortVcfWriter::create_with_metadata(
+                &hap_bcf,
+                &contigs,
+                &hap_names,
+                OutputIndexFormat::None,
+                4,
+                &HeaderMetadata::default(),
+            )?;
+            let hchunk = encode_indexed_window_records_for_format_with_options(
+                0,
+                "chr1",
+                &[hap_rec],
+                OutputFormat::Bcf,
+                4,
+                dict,
+                VariantIdMode::None,
+                0,
+            )?;
+            hwriter.write_encoded_window("chr1", &hchunk)?;
+            hwriter.finish()?;
+
+            let mut hreader = bcf::io::Reader::new(File::open(&hap_bcf)?);
+            let hhdr = hreader.read_header()?;
+            let hraw = hreader.records().next().unwrap()?;
+            let hrb = RecordBuf::try_from_variant_record(&hhdr, &hraw)?;
+            let hgot = decode_gt(&hhdr, &hrb);
+            assert_eq!(
+                hgot,
+                vec![
+                    "0".to_string(),
+                    "62".to_string(),
+                    "63".to_string(),
+                    num_alts.to_string(),
+                    ".".to_string()
+                ],
+                "haploid-only Int16 GT mismatch for {num_alts} ALTs"
+            );
         }
 
         Ok(())
