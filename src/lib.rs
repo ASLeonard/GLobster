@@ -1916,6 +1916,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         ),
         extra_info: config.filter_config.extra_info,
         emit_rnc: config.filter_config.emit_rnc,
+        local_alleles: config.filter_config.local_alleles,
     };
     let mut vcf_writer = CohortVcfWriter::create_with_metadata(
         &config.output_vcf,
@@ -2686,6 +2687,7 @@ fn run_pvcf_update_pipeline(
         ),
         extra_info: config.filter_config.extra_info,
         emit_rnc: config.filter_config.emit_rnc,
+        local_alleles: config.filter_config.local_alleles,
     };
     let mut vcf_writer = CohortVcfWriter::create_with_metadata(
         &config.output_vcf,
@@ -2891,9 +2893,10 @@ fn run_pvcf_update_pipeline(
 
         // Phase 4: Parallel Micro-Window clean update + dirty re-genotyping + BGZF compression
         let t_geno = Instant::now();
-        let dict = crate::writer::BcfStringMap::new(
+        let dict = crate::writer::BcfStringMap::new_with_local_alleles(
             config.filter_config.extra_info,
             config.filter_config.emit_rnc,
+            config.filter_config.local_alleles,
         );
         let build_window_records = |w_idx: usize| -> Result<Vec<MergedSiteRecord>> {
             let win_id = start_win + (w_idx as u32);

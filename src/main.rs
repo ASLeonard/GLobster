@@ -184,6 +184,10 @@ struct Cli {
     #[arg(long = "id-mode", value_enum, default_value_t = CliVariantIdMode::Allele)]
     id_mode: CliVariantIdMode,
 
+    /// Emit VCF v4.5 Local Alleles (FORMAT/LAA, LAD, LVAF, LPL) instead of dense AD/VAF/PL (default: off, emits VCF v4.4).
+    #[arg(long = "local-alleles")]
+    local_alleles: bool,
+
     /// Write a CSI (`.csi`) index instead of the default Tabix (`.tbi`) index for `.vcf.gz` output.
     #[arg(long = "csi", conflicts_with = "no_index")]
     csi: bool,
@@ -314,6 +318,7 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
         emit_rnc: cli.rnc,
         extra_info,
         id_mode: cli.id_mode.into(),
+        local_alleles: cli.local_alleles,
     })
 }
 
@@ -538,6 +543,7 @@ mod tests {
             "--rnc",
             "--info",
             "MAF,HWE,HP",
+            "--local-alleles",
             "-o",
             "out.vcf.gz",
         ]);
@@ -545,6 +551,7 @@ mod tests {
         assert_eq!(filter_opts.min_sample_dp, 12);
         assert_eq!(filter_opts.min_sample_gq, 20);
         assert!(filter_opts.emit_rnc);
+        assert!(filter_opts.local_alleles);
         assert!(filter_opts.extra_info.contains(ExtraInfoFlags::MAF));
         assert!(filter_opts.extra_info.contains(ExtraInfoFlags::HWE));
         assert!(filter_opts.extra_info.contains(ExtraInfoFlags::HP));

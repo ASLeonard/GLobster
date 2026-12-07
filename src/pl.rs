@@ -738,7 +738,7 @@ pub(crate) fn project_variant_record_pl_with_mapping(
             if allele_matches_padded(&var.ref_allele, s_alt, cohort_ref, c_alt) {
                 matched_local = Some(s_idx + 1);
                 if cohort_allele_idx < GenotypeAllele::NONE.0 as usize {
-                    sample_to_cohort[s_idx + 1] = GenotypeAllele::allele(cohort_allele_idx as u8);
+                    sample_to_cohort[s_idx + 1] = GenotypeAllele::allele(cohort_allele_idx as u16);
                 }
                 break;
             }
@@ -755,6 +755,81 @@ pub(crate) fn project_variant_record_pl_with_mapping(
         true,
         out_pl,
     )
+}
+
+/// Projects a sample's `VariantRecord` (`GT`, `LAA`, and `LPL`) directly into its localized
+/// subset of cohort alternate alleles (`out_laa`, sorted 1-based cohort `ALT` indices),
+/// populating `local_to_sample` (`[0, s_idx_for_laa_0, ...]`) for `LAD`/`LVAF` extraction.
+///
+/// Only alleles that are called in `var.gt` or have positive `AD`/`VAF` support are localized
+/// into `out_laa`, avoiding `O(K)` / `O(K^2)` dense buffer allocations on high-multiallelic sites.
+pub(crate) fn project_variant_local_pl_with_ploidy(
+    var: &VariantRecord,
+    cohort_ref: &[u8],
+    cohort_alts: &[AlleleBytes],
+    target_ploidy: u8,
+    out_laa: &mut SmallVec<[u16; 2]>,
+    out_pl: &mut SmallVec<[u16; 6]>,
+    local_to_sample: &mut SmallVec<[usize; 4]>,
+) -> [GenotypeAllele; 2] {
+    out_laa.clear();
+    out_pl.clear();
+    local_to_sample.clear();
+    if target_ploidy == 0 {
+        return [GenotypeAllele::MISSING, GenotypeAllele::NONE];
+    }
+
+    let m_s = var.alt_alleles.len();
+    let mut sample_to_cohort: SmallVec<[GenotypeAllele; 4]> = SmallVec::with_capacity(m_s + 1);
+    sample_to_cohort.push(GenotypeAllele::REF);
+    sample_to_cohort.resize(m_s + 1, GenotypeAllele::MISSING);
+
+    let mut matched_pairs: SmallVec<[(u16, usize); 4]> = SmallVec::new();
+    for (s_idx, s_alt) in var.alt_alleles.iter().enumerate() {
+        for (c_idx, c_alt) in cohort_alts.iter().enumerate() {
+            let cohort_allele_idx = c_idx + 1;
+            if allele_matches_padded(&var.ref_allele, s_alt, cohort_ref, c_alt) {
+                if cohort_allele_idx < GenotypeAllele::NONE.0 as usize {
+                    let c_u16 = cohort_allele_idx as u16;
+                    sample_to_cohort[s_idx + 1] = GenotypeAllele::allele(c_u16);
+                    let in_gt = var.gt[0].index() == Some(s_idx + 1)
+                        || (!var.is_haploid() && var.gt[1].index() == Some(s_idx + 1));
+                    let has_ad = var.ad.get(s_idx + 1).copied().unwrap_or(0) > 0;
+                    let has_vaf = var.vaf.get(s_idx).copied().unwrap_or(0.0) > 0.0;
+                    if in_gt || has_ad || has_vaf {
+                        matched_pairs.push((c_u16, s_idx + 1));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    matched_pairs.sort_unstable_by_key(|&(c_u16, _)| c_u16);
+    matched_pairs.dedup_by_key(|pair| pair.0);
+
+    local_to_sample.push(0); // REF -> 0
+    for &(c_u16, s_one_based) in &matched_pairs {
+        out_laa.push(c_u16);
+        local_to_sample.push(s_one_based);
+    }
+
+    let total_local_alleles = 1 + out_laa.len();
+    let remapped_gt = project_pl_from_mapping(
+        var,
+        total_local_alleles,
+        target_ploidy,
+        &sample_to_cohort,
+        local_to_sample,
+        false,
+        out_pl,
+    );
+    let is_missing_gt =
+        remapped_gt[0].is_missing() && (target_ploidy == 1 || remapped_gt[1].is_missing());
+    if out_laa.is_empty() && is_missing_gt {
+        out_pl.clear();
+    }
+    remapped_gt
 }
 
 /// Projects an upstream spanning deletion `VariantRecord` (`span_var.pos < target_pos`)
@@ -785,7 +860,7 @@ pub fn project_spanning_variant_pl_with_ploidy(
         .map(|idx| idx + 1);
     let star_allele = star_cohort_idx
         .filter(|&idx| idx < GenotypeAllele::NONE.0 as usize)
-        .map(|idx| GenotypeAllele::allele(idx as u8))
+        .map(|idx| GenotypeAllele::allele(idx as u16))
         .unwrap_or(GenotypeAllele::MISSING);
 
     // Identify which concrete local alleles (0..=m_s) delete `target_pos` vs. carry REF at `target_pos`
