@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use crate::index::{TargetInterval, TargetRegions};
-use crate::schema::{PackedWindowBuffer, RefBlock};
+use crate::schema::{PackedWindowBuffer, VariantRecord};
 
 /// Biological sex / karyotype of a sample for sex-chromosome (`chrX` / `chrY`) ploidy determination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -207,83 +207,70 @@ impl PloidyConfig {
         self.haploid_contigs.contains(contig)
     }
 
-    /// Returns true if `[start_pos, end_pos]` on `contig` overlaps a Pseudoautosomal Region (`--par-bed`).
+    /// Returns true if 1-based position `pos` on `contig` falls inside a Pseudoautosomal Region (`--par-bed`).
     #[inline]
-    pub fn is_par(&self, contig: &str, start_pos: u32, end_pos: u32) -> bool {
+    pub fn is_par_pos(&self, contig: &str, pos: u32) -> bool {
         if let Some(custom) = &self.custom_par_regions {
             return custom
                 .contig_intervals(contig)
-                .is_some_and(|ivs| ivs.iter().any(|iv| iv.overlaps(start_pos, end_pos)));
+                .is_some_and(|ivs| ivs.iter().any(|iv| iv.start <= pos && pos <= iv.end));
         }
         false
     }
 
-    /// Validates that sample records in `window` on `contig` match the configured haploid ploidy.
+    /// Returns true if output site position `start_pos` on `contig` lies inside a Pseudoautosomal
+    /// Region (`--par-bed`).
     ///
-    /// Fails when `--haploid-contigs` or `--sex-map` (for male non-PAR `X`/`Y` regions) is configured
-    /// but the upstream gVCF contains diploid records in those haploid regions.
+    /// Evaluated at `start_pos` rather than interval overlap `[start_pos, end_pos]` so a record
+    /// straddling a PAR boundary does not leak diploid ploidy outside PAR.
+    #[inline]
+    pub fn is_par(&self, contig: &str, start_pos: u32, _end_pos: u32) -> bool {
+        self.is_par_pos(contig, start_pos)
+    }
+
+    /// Validates that sample records in `window` on `contig` are compatible with the configured
+    /// haploid ploidy.
+    ///
+    /// Accepts both native haploid records (`0`, `1`, `.`) and DeepVariant sex-aware homozygous
+    /// diploid records (`0/0`, `1/1`, `./.` RefBlocks and variants, which are coerced to haploid),
+    /// while rejecting heterozygous diploid calls (`0/1`, `1/2`, `0/.`, etc.) in configured haploid
+    /// regions.
     pub fn validate_sample_window(
         &self,
         contig: &str,
         sample_name: &str,
         window: &PackedWindowBuffer,
     ) -> Result<()> {
-        if self.is_haploid_contig(contig) {
-            if let Some(v) = window.variants.iter().find(|v| !v.is_haploid()) {
-                bail!(
-                    "sample '{}' has diploid variant record at {}:{} on configured haploid contig '{}' \
-                     (upstream gVCF must be called with haploid ploidy when --haploid-contigs is used)",
-                    sample_name,
-                    contig,
-                    v.pos,
-                    contig
-                );
-            }
-            if let Some(b) = window
-                .ref_blocks
+        if self.is_haploid_contig(contig)
+            && let Some(v) = window
+                .variants
                 .iter()
-                .find(|b| is_non_empty_diploid_ref_block(b))
-            {
-                bail!(
-                    "sample '{}' has diploid reference block at {}:{}-{} on configured haploid contig '{}' \
-                     (upstream gVCF must be called with haploid ploidy when --haploid-contigs is used)",
-                    sample_name,
-                    contig,
-                    b.start,
-                    b.end,
-                    contig
-                );
-            }
+                .find(|v| is_heterozygous_diploid_variant(v))
+        {
+            bail!(
+                "sample '{}' has heterozygous diploid variant record at {}:{} on configured haploid contig '{}' \
+                 (upstream gVCF must be called haploid/sex-aware when --haploid-contigs is used)",
+                sample_name,
+                contig,
+                v.pos,
+                contig
+            );
         }
 
         if (is_x_contig(contig) || is_y_contig(contig))
             && self.get_sample_sex(sample_name) == SampleSex::Male
-        {
-            if let Some(v) = window
+            && let Some(v) = window
                 .variants
                 .iter()
-                .find(|v| !self.is_par(contig, v.pos, v.end_pos()) && !v.is_haploid())
-            {
-                bail!(
-                    "male sample '{}' has diploid variant record at {}:{} outside PAR \
-                     (upstream gVCF was not called sex-aware or --par-bed is missing/incomplete)",
-                    sample_name,
-                    contig,
-                    v.pos
-                );
-            }
-            if let Some(b) = window.ref_blocks.iter().find(|b| {
-                !self.is_par(contig, b.start, b.end) && is_non_empty_diploid_ref_block(b)
-            }) {
-                bail!(
-                    "male sample '{}' has diploid reference block at {}:{}-{} outside PAR \
-                     (upstream gVCF was not called sex-aware or --par-bed is missing/incomplete)",
-                    sample_name,
-                    contig,
-                    b.start,
-                    b.end
-                );
-            }
+                .find(|v| !self.is_par_pos(contig, v.pos) && is_heterozygous_diploid_variant(v))
+        {
+            bail!(
+                "male sample '{}' has heterozygous diploid variant record at {}:{} outside PAR \
+                 (upstream gVCF was not called sex-aware or --par-bed is missing/incomplete)",
+                sample_name,
+                contig,
+                v.pos
+            );
         }
 
         Ok(())
@@ -296,9 +283,23 @@ impl PloidyConfig {
     }
 }
 
+/// Returns true if `v` is a diploid variant record with a heterozygous (or half-missing) genotype.
+///
+/// DeepVariant `--haploid_contigs` encodes haploid non-PAR calls using homozygous diploid syntax
+/// (`0/0`, `1/1`, `./.`), which coerces unambiguously to haploid (`0`, `1`, `.`), whereas
+/// heterozygous calls (`0/1`, `1/2`, `0/.`) indicate non-sex-aware upstream calling or missing PAR.
 #[inline]
-fn is_non_empty_diploid_ref_block(b: &RefBlock) -> bool {
-    !b.is_haploid() && (b.dp > 0 || b.min_dp > 0 || b.pl_00 > 0 || b.pl_01 > 0 || b.pl_11 > 0)
+fn is_heterozygous_diploid_variant(v: &VariantRecord) -> bool {
+    if v.is_haploid() {
+        return false;
+    }
+    if v.gt[0].is_missing() && v.gt[1].is_missing() {
+        return false;
+    }
+    if v.gt[0].is_missing() || v.gt[1].is_missing() {
+        return true;
+    }
+    v.gt[0] != v.gt[1]
 }
 
 /// Pre-classified contig type for fast inner-loop ploidy lookups.
@@ -361,10 +362,10 @@ impl ContigPloidyContext {
     }
 
     #[inline]
-    fn is_par(&self, start_pos: u32, end_pos: u32) -> bool {
+    fn is_par(&self, start_pos: u32, _end_pos: u32) -> bool {
         self.par_intervals
             .iter()
-            .any(|iv| iv.overlaps(start_pos, end_pos))
+            .any(|iv| iv.start <= start_pos && start_pos <= iv.end)
     }
 
     #[inline]
@@ -429,7 +430,9 @@ impl ContigPloidyContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{AlleleBytes, FilterStatus, GenotypeAllele, REF_FLAG_HAPLOID, VariantRecord};
+    use crate::schema::{
+        AlleleBytes, FilterStatus, GenotypeAllele, REF_FLAG_HAPLOID, RefBlock, VariantRecord,
+    };
     use smallvec::smallvec;
     use std::fs;
     use tempfile::tempdir;
@@ -518,7 +521,7 @@ HG005,unknown
         cfg.set_sample_sex("MALE_1", SampleSex::Male);
         cfg.set_sample_sex("FEMALE_1", SampleSex::Female);
 
-        let diploid_var = VariantRecord {
+        let het_diploid_var = VariantRecord {
             pos: 5_000_000,
             qual: 50.0,
             filter: FilterStatus::Pass,
@@ -534,22 +537,62 @@ HG005,unknown
             pl: smallvec![400, 0, 400, 450, 450, 900],
             ps: None,
         };
+        let hom_diploid_var = VariantRecord {
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            pl: smallvec![52, 99, 0, 990, 990, 990],
+            ..het_diploid_var.clone()
+        };
+        let missing_diploid_var = VariantRecord {
+            gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+            ..het_diploid_var.clone()
+        };
+        let half_missing_diploid_var = VariantRecord {
+            gt: [GenotypeAllele::REF, GenotypeAllele::MISSING],
+            ..het_diploid_var.clone()
+        };
+        let multiallelic_het_var = VariantRecord {
+            alt_alleles: smallvec![
+                AlleleBytes::from_slice(b"G"),
+                AlleleBytes::from_slice(b"T")
+            ],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            pl: smallvec![400, 350, 400, 350, 0, 400, 990, 990, 990, 990],
+            ..het_diploid_var.clone()
+        };
         let haploid_var = VariantRecord {
             gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
             pl: smallvec![400, 0, 900],
-            ..diploid_var.clone()
+            ..het_diploid_var.clone()
         };
 
-        // Diploid variant on male non-PAR chrX fails; inside PAR succeeds
+        // Heterozygous (0/1, 1/2) and half-missing (0/.) diploid variants on male non-PAR chrX fail
         let mut male_nonpar_buf = PackedWindowBuffer::new();
-        male_nonpar_buf.variants.push(diploid_var.clone());
+        male_nonpar_buf.variants.push(het_diploid_var.clone());
         assert!(cfg.validate_sample_window("chrX", "MALE_1", &male_nonpar_buf).is_err());
 
+        let mut male_multi_het_buf = PackedWindowBuffer::new();
+        male_multi_het_buf.variants.push(multiallelic_het_var);
+        assert!(cfg.validate_sample_window("chrX", "MALE_1", &male_multi_het_buf).is_err());
+
+        let mut male_half_missing_buf = PackedWindowBuffer::new();
+        male_half_missing_buf.variants.push(half_missing_diploid_var);
+        assert!(cfg.validate_sample_window("chrX", "MALE_1", &male_half_missing_buf).is_err());
+
+        // Inside PAR, heterozygous diploid variant succeeds
         let mut male_par_buf = PackedWindowBuffer::new();
-        let mut par_var = diploid_var.clone();
+        let mut par_var = het_diploid_var.clone();
         par_var.pos = 500_000;
         male_par_buf.variants.push(par_var);
         cfg.validate_sample_window("chrX", "MALE_1", &male_par_buf)?;
+
+        // DeepVariant 1.10.0-style sex-aware male non-PAR chrX (0/0 RefBlocks + 1/1 and ./. variants) succeeds
+        let mut male_dv_sex_aware_buf = PackedWindowBuffer::new();
+        male_dv_sex_aware_buf.variants.push(hom_diploid_var.clone());
+        male_dv_sex_aware_buf.variants.push(missing_diploid_var);
+        male_dv_sex_aware_buf
+            .ref_blocks
+            .push(RefBlock::new(2_781_480, 2_781_926, 17, 9959, 539, 50, 0));
+        cfg.validate_sample_window("chrX", "MALE_1", &male_dv_sex_aware_buf)?;
 
         // Native haploid variant and haploid RefBlock on male non-PAR chrX succeed
         let mut male_hap_buf = PackedWindowBuffer::new();
@@ -559,33 +602,56 @@ HG005,unknown
             .push(RefBlock::new(5_000_001, 5_000_100, 20, 40, 40, 40, REF_FLAG_HAPLOID));
         cfg.validate_sample_window("chrX", "MALE_1", &male_hap_buf)?;
 
-        // Non-empty diploid RefBlock on male non-PAR chrY fails, whereas zero-depth block passes
+        // DeepVariant-style 0/0 RefBlock on male non-PAR chrY succeeds; 0/1 het on chrY fails
         let mut male_y_diploid_rb = PackedWindowBuffer::new();
         male_y_diploid_rb
             .ref_blocks
-            .push(RefBlock::new(10_000_000, 10_001_000, 10, 30, 300, 30, 0));
-        assert!(cfg.validate_sample_window("chrY", "MALE_1", &male_y_diploid_rb).is_err());
+            .push(RefBlock::new(10_000_000, 10_001_000, 10, 9959, 300, 30, 0));
+        cfg.validate_sample_window("chrY", "MALE_1", &male_y_diploid_rb)?;
 
-        let mut male_y_empty_rb = PackedWindowBuffer::new();
-        male_y_empty_rb
-            .ref_blocks
-            .push(RefBlock::new(1, 25_000, 0, 0, 0, 1, 0));
-        cfg.validate_sample_window("chrY", "MALE_1", &male_y_empty_rb)?;
+        let mut male_y_het = PackedWindowBuffer::new();
+        male_y_het.variants.push(het_diploid_var.clone());
+        assert!(cfg.validate_sample_window("chrY", "MALE_1", &male_y_het).is_err());
 
         // Female diploid records on chrX and chrY succeed (chrY is zero-ploidy, not haploid)
         cfg.validate_sample_window("chrX", "FEMALE_1", &male_nonpar_buf)?;
-        cfg.validate_sample_window("chrY", "FEMALE_1", &male_y_diploid_rb)?;
+        cfg.validate_sample_window("chrY", "FEMALE_1", &male_y_het)?;
 
-        // Configured haploid contig chrM rejects diploid variant or non-empty diploid RefBlock
-        let mut chrm_diploid_var = PackedWindowBuffer::new();
-        chrm_diploid_var.variants.push(diploid_var);
-        assert!(cfg.validate_sample_window("chrM", "FEMALE_1", &chrm_diploid_var).is_err());
-
-        let mut chrm_diploid_rb = PackedWindowBuffer::new();
-        chrm_diploid_rb
+        // Configured haploid contig chrM allows 1/1 and 0/0 RefBlocks, rejects 0/1 het
+        let mut chrm_hom_buf = PackedWindowBuffer::new();
+        chrm_hom_buf.variants.push(hom_diploid_var);
+        chrm_hom_buf
             .ref_blocks
-            .push(RefBlock::new(1, 1000, 50, 40, 400, 40, 0));
-        assert!(cfg.validate_sample_window("chrM", "FEMALE_1", &chrm_diploid_rb).is_err());
+            .push(RefBlock::new(1, 1000, 50, 9959, 400, 40, 0));
+        cfg.validate_sample_window("chrM", "FEMALE_1", &chrm_hom_buf)?;
+
+        let mut chrm_het_var = PackedWindowBuffer::new();
+        chrm_het_var.variants.push(het_diploid_var.clone());
+        assert!(cfg.validate_sample_window("chrM", "FEMALE_1", &chrm_het_var).is_err());
+
+        // PAR boundary leak check: deletion starting at 9999 (before PAR1 10001..=2781479)
+        // crossing into PAR1 must evaluate at pos=9999 (non-PAR -> Haploid for Male, het rejected)
+        assert!(!cfg.is_par("chrX", 9_999, 10_003));
+        assert!(cfg.is_par("chrX", 10_001, 10_005));
+        assert!(!cfg.is_par("chrX", 2_781_480, 2_781_500));
+        assert!(cfg.is_par("chrX", 2_781_479, 2_781_485));
+
+        let mut par_straddle_het = PackedWindowBuffer::new();
+        let mut straddle_var = het_diploid_var;
+        straddle_var.pos = 9_999;
+        straddle_var.ref_allele = AlleleBytes::from_slice(b"ACGTA");
+        par_straddle_het.variants.push(straddle_var);
+        assert!(cfg.validate_sample_window("chrX", "MALE_1", &par_straddle_het).is_err());
+
+        let ctx = cfg.for_contig("chrX", &["MALE_1".to_string()]);
+        assert_eq!(
+            ctx.effective_ploidy_for_sample(0, 2_781_479, 2_781_500, false),
+            EffectivePloidy::Diploid
+        );
+        assert_eq!(
+            ctx.effective_ploidy_for_sample(0, 2_781_480, 2_781_500, false),
+            EffectivePloidy::Haploid
+        );
 
         Ok(())
     }

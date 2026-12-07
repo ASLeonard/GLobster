@@ -551,13 +551,18 @@ pub fn project_ref_block_pl_with_ploidy(
             out_pl.resize(len, 0);
             return;
         }
-        // In a haploid RefBlock (or diploid RefBlock coerced to haploid), compare REF (`pl_00`) vs
-        // non-REF (`pl_11`, falling back to `pl_01` if `pl_11 == 0`) and re-normalize to 0.
+        // In a native haploid RefBlock, compare REF (`pl_00`) vs non-REF (`pl_11`, falling back
+        // to `pl_01` if `pl_11 == 0`). For a coerced diploid RefBlock, use `pl_11` directly so
+        // ambiguous diploid `PL=0,990,0` projects to `[0, 0]` rather than `[0, 990]`.
         let pl_ref = block.pl_00;
-        let pl_non_ref = if block.pl_11 > 0 {
-            block.pl_11
+        let pl_non_ref = if block.is_haploid() {
+            if block.pl_11 > 0 {
+                block.pl_11
+            } else {
+                block.pl_01
+            }
         } else {
-            block.pl_01
+            block.pl_11
         };
         let base = pl_ref.min(pl_non_ref);
         out_pl.push(pl_ref - base);
@@ -1208,6 +1213,26 @@ mod tests {
         assert_eq!(agg_gap.pl_array(), [0, 0, 0]);
     }
 
+    #[test]
+    fn test_haploid_ref_block_pl_coercion_and_native_fallback() {
+        // 1. DeepVariant sex-aware diploid RefBlock: PL=0,9959,539 -> haploid [0, 539]
+        let dv_block = RefBlock::new(2_781_480, 2_781_926, 17, 9959, 539, 50, 0);
+        let mut out_pl = SmallVec::new();
+        project_ref_block_pl_with_ploidy(&dv_block, 1, 1, &mut out_pl);
+        assert_eq!(out_pl.as_slice(), &[0, 539]);
+
+        // 2. Ambiguous diploid RefBlock: PL=0,990,0 -> haploid [0, 0] (NOT [0, 990])
+        let ambig_block = RefBlock::new(2_844_628, 2_844_700, 3, 990, 0, 0, 0);
+        project_ref_block_pl_with_ploidy(&ambig_block, 1, 1, &mut out_pl);
+        assert_eq!(out_pl.as_slice(), &[0, 0]);
+
+        // 3. Native haploid RefBlock with pl_01=45, pl_11=0 -> falls back to pl_01 -> [0, 45]
+        let native_hap = RefBlock::new(5_000_001, 5_000_100, 20, 45, 0, 40, REF_FLAG_HAPLOID);
+        project_ref_block_pl_with_ploidy(&native_hap, 1, 1, &mut out_pl);
+        assert_eq!(out_pl.as_slice(), &[0, 45]);
+    }
+
+    #[test]
     #[test]
     fn test_missing_ref_block_preserves_nonzero_pl00_and_unseen_nocall_zeroes_pl() {
         // 1-bp `./.` RefBlock with PL = [29, 0, 2369] and GQ = 0

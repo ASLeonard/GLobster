@@ -5381,4 +5381,179 @@ mod tests {
     }
 
     #[test]
+    fn test_dv_sex_aware_non_par_chrx_and_par_straddle_genotyping() {
+        use crate::ploidy::SampleSex;
+        let mut ploidy_cfg = PloidyConfig::new();
+        let mut par = crate::index::TargetRegions::new();
+        par.add_region_str("chrX:10001-2781479").unwrap();
+        ploidy_cfg.custom_par_regions = Some(par);
+        ploidy_cfg.set_sample_sex("MALE_1", SampleSex::Male);
+        ploidy_cfg.set_sample_sex("FEMALE_1", SampleSex::Female);
+
+        // Male has:
+        // - PAR-boundary-straddling diploid RefBlock 2781470..=2781500 (PL=0,42,659)
+        // - Ambiguous non-PAR RefBlock 2781501..=2781926 (PL=0,990,0)
+        // - Non-PAR homozygous diploid variant at 2781927 (1/1, PL=52,99,0,990,990,990)
+        // - Non-PAR DeepVariant RefBlock 2781928..=2782000 (PL=0,9959,539)
+        let mut male = PackedWindowBuffer::new();
+        male.ref_blocks
+            .push(RefBlock::new(2_781_470, 2_781_500, 25, 42, 659, 42, 0));
+        male.ref_blocks
+            .push(RefBlock::new(2_781_501, 2_781_926, 3, 990, 0, 0, 0));
+        male.variants.push(VariantRecord {
+            pos: 2_781_927,
+            qual: 52.5,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"A"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 52,
+            dp: 28,
+            min_dp: None,
+            ad: smallvec![0, 28, 0],
+            vaf: smallvec![1.0, 0.0],
+            pl: smallvec![52, 99, 0, 990, 990, 990],
+            ps: None,
+        });
+        male.ref_blocks
+            .push(RefBlock::new(2_781_928, 2_782_000, 17, 9959, 539, 50, 0));
+
+        // Female has:
+        // - het variant at 2781479 (PAR1 end)
+        // - het variant at 2781480 (non-PAR start, overlapped by male's PAR-straddling RefBlock)
+        // - RefBlock across 2781481..=2781926
+        // - het variant at 2781927
+        // - het variant at 2781930 (overlapped by male's 2781928..=2782000 RefBlock)
+        let mut female = PackedWindowBuffer::new();
+        female.variants.push(VariantRecord {
+            pos: 2_781_479,
+            qual: 45.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"C"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 40,
+            dp: 30,
+            min_dp: None,
+            ad: smallvec![15, 15, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![400, 0, 420, 450, 450, 900],
+            ps: None,
+        });
+        female.variants.push(VariantRecord {
+            pos: 2_781_480,
+            qual: 45.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"G"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 40,
+            dp: 30,
+            min_dp: None,
+            ad: smallvec![15, 15, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![400, 0, 420, 450, 450, 900],
+            ps: None,
+        });
+        female
+            .ref_blocks
+            .push(RefBlock::new(2_781_481, 2_781_926, 30, 50, 500, 50, 0));
+        female.variants.push(VariantRecord {
+            pos: 2_781_927,
+            qual: 50.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"A"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 42,
+            dp: 30,
+            min_dp: None,
+            ad: smallvec![15, 15, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![420, 0, 440, 460, 460, 900],
+            ps: None,
+        });
+        female
+            .ref_blocks
+            .push(RefBlock::new(2_781_928, 2_781_929, 30, 50, 500, 50, 0));
+        female.variants.push(VariantRecord {
+            pos: 2_781_930,
+            qual: 45.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"T"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"C")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 40,
+            dp: 30,
+            min_dp: None,
+            ad: smallvec![15, 15, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![400, 0, 420, 450, 450, 900],
+            ps: None,
+        });
+        // Also place a female variant at 2781600 to probe male's ambiguous PL=0,990,0 RefBlock
+        female.variants.insert(
+            2,
+            VariantRecord {
+                pos: 2_781_600,
+                qual: 45.0,
+                filter: FilterStatus::Pass,
+                ref_allele: AlleleBytes::from_slice(b"A"),
+                alt_alleles: smallvec![AlleleBytes::from_slice(b"C")],
+                gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+                phased: false,
+                gq: 40,
+                dp: 30,
+                min_dp: None,
+                ad: smallvec![15, 15, 0],
+                vaf: smallvec![0.5, 0.0],
+                pl: smallvec![400, 0, 420, 450, 450, 900],
+                ps: None,
+            },
+        );
+
+        let sample_names = vec!["MALE_1".to_string(), "FEMALE_1".to_string()];
+        let recs = genotype_window_with_config(
+            &[male, female],
+            2_781_000,
+            2_782_100,
+            None,
+            Some(("chrX", &sample_names, &ploidy_cfg)),
+            &FilterConfig::default(),
+            &DefaultDeepVariantAggregator,
+        );
+        assert_eq!(recs.len(), 5);
+
+        // 2781479 (PAR1 end): male is diploid 0/0, PL=[0,42,659]
+        let m_par = recs[0].samples.get(0);
+        assert_eq!(m_par.gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
+        assert_eq!(m_par.pl.as_slice(), &[0, 42, 659]);
+
+        // 2781480 (outside PAR1, covered by same male RefBlock): male must be HAPLOID 0, PL=[0,659]
+        let m_nonpar = recs[1].samples.get(0);
+        assert_eq!(m_nonpar.gt, [GenotypeAllele::REF, GenotypeAllele::NONE]);
+        assert_eq!(m_nonpar.pl.as_slice(), &[0, 659]);
+
+        // 2781600 (male ambiguous RefBlock PL=0,990,0): haploid 0, PL=[0,0] (not [0,990])
+        let m_ambig = recs[2].samples.get(0);
+        assert_eq!(m_ambig.gt, [GenotypeAllele::REF, GenotypeAllele::NONE]);
+        assert_eq!(m_ambig.pl.as_slice(), &[0, 0]);
+
+        // 2781927 (male 1/1 variant): haploid 1, PL=[52,0]
+        let m_var = recs[3].samples.get(0);
+        assert_eq!(m_var.gt, [GenotypeAllele::allele(1), GenotypeAllele::NONE]);
+        assert_eq!(m_var.pl.as_slice(), &[52, 0]);
+
+        // 2781930 (male RefBlock PL=0,9959,539): haploid 0, PL=[0,539]
+        let m_rb = recs[4].samples.get(0);
+        assert_eq!(m_rb.gt, [GenotypeAllele::REF, GenotypeAllele::NONE]);
+        assert_eq!(m_rb.pl.as_slice(), &[0, 539]);
+    }
+
+    #[test]
 }

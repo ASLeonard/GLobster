@@ -17,9 +17,9 @@
 
 | Flag | Description | Default |
 | :--- | :--- | :--- |
-| `-S`, `--sex-map`, `--ped <FILE>` | Sample sex map (`sample\tsex` with `M`/`F`/`1`/`2`) or 6-column PLINK `.ped`/`.fam` (requires sex-aware upstream gVCFs) | Unknown sex |
+| `-S`, `--sex-map`, `--ped <FILE>` | Sample sex map (`sample\tsex` with `M`/`F`/`1`/`2`) or 6-column PLINK `.ped`/`.fam` (accepts native haploid and DeepVariant sex-aware homozygous `0/0`/`1/1` records; rejects heterozygous diploid calls outside PAR) | Unknown sex |
 | `--par-bed <FILE>` | Custom 0-based half-open BED defining Pseudoautosomal Regions (`PAR1`, `PAR2`) on `chrX`/`chrY` | None |
-| `--haploid-contigs <CONTIGS>` | Comma-separated contigs that are always haploid across all samples (requires haploid upstream gVCF records) | None |
+| `--haploid-contigs <CONTIGS>` | Comma-separated contigs that are always haploid across all samples (accepts native haploid and DeepVariant homozygous `0/0`/`1/1` records; rejects heterozygous diploid calls) | None |
 | `--min-qual <FLOAT>` | Minimum cohort `QUAL` required for `PASS` (`LowQual` otherwise) | `0.0` |
 | `--min-aq <INT>` | Minimum max(`INFO/AQ`) required for `PASS` (`0` = disabled) | `0` |
 | `--min-dp <INT>` | Minimum cohort `INFO/DP` required for `PASS` (`LowDP` otherwise; `0` = disabled) | `0` |

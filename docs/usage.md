@@ -57,7 +57,7 @@ globster \
   -o cohort.bcf
 ```
 
-> **Explicit-only ploidy:** GLobster assumes no genome build, PAR coordinates, or default `chrM`/`MT` haploidy unless explicitly provided via `--sex-map`/`--ped`, `--par-bed`, or `--haploid-contigs`. Native gVCF ploidy is preserved, and when `--sex-map` or `--haploid-contigs` is given, diploid records in configured haploid regions are rejected instead of being silently coerced to missing `.`.
+> **Explicit-only ploidy:** GLobster assumes no genome build, PAR coordinates, or default `chrM`/`MT` haploidy unless explicitly provided via `--sex-map`/`--ped`, `--par-bed`, or `--haploid-contigs`. Native gVCF ploidy is preserved, and when `--sex-map` or `--haploid-contigs` is given, both native haploid records (`0`/`1`/`.`) and DeepVariant sex-aware homozygous diploid records (`0/0`/`1/1`/`./.`) are coerced to haploid, while heterozygous diploid calls (`0/1`, `1/2`, etc.) in configured haploid regions are rejected.
 
 ---
 
