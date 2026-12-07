@@ -30,13 +30,11 @@ impl UnifiedSite {
         self.pos + (self.ref_allele.len() as u32).saturating_sub(1)
     }
 
-    /// Returns the maximum number of distinct single-base homopolymer indel alleles (across both
-    /// called `alt_alleles` and pruned `uncalled_alts`) that expand or contract the same 1-bp
-    /// nucleotide motif (`A`, `C`, `G`, or `T`).
+    /// Returns the maximum number of distinct called single-base homopolymer indel alleles in
+    /// `alt_alleles` that expand or contract the same 1-bp nucleotide motif (`A`, `C`, `G`, or `T`).
     ///
-    /// PacBio HiFi polymerase stutter artifacts typically produce `>= 2` alleles of varying length
-    /// for the same single-base motif (either across samples in `ALT` or as uncalled pileup
-    /// candidates in `INFO/UNCALLED`).
+    /// Pruned `uncalled_alts` (`INFO/UNCALLED`) are intentionally excluded so benign uncalled
+    /// pileup candidates do not trigger `FILTER=Homopolymer`.
     pub fn max_homopolymer_indel_alleles(&self) -> usize {
         let mut counts = [0usize; 4]; // [A, C, G, T]
         let mut record_base = |b: u8| {
@@ -52,16 +50,6 @@ impl UnifiedSite {
 
         for alt in &self.alt_alleles {
             if let Some(base) = homopolymer_indel_base(&self.ref_allele, alt) {
-                record_base(base);
-            }
-        }
-
-        for u_alt in &self.uncalled_alts {
-            let (u_ref, u_seq) = match u_alt.iter().position(|&b| b == b'>') {
-                Some(sep) => (&u_alt[..sep], &u_alt[sep + 1..]),
-                None => (self.ref_allele.as_slice(), u_alt.as_slice()),
-            };
-            if let Some(base) = homopolymer_indel_base(u_ref, u_seq) {
                 record_base(base);
             }
         }
@@ -977,5 +965,29 @@ mod tests {
 
         assert_eq!(res_sites[2].pos, 300);
         assert!(span_for(2).is_empty());
+    }
+
+    #[test]
+    fn test_max_homopolymer_indel_alleles_excludes_uncalled_alts() {
+        let site_only_one_called = UnifiedSite {
+            pos: 105_364,
+            ref_allele: AlleleBytes::from_slice(b"CA"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"C")],
+            uncalled_alts: smallvec![AlleleBytes::from_slice(b"CAA")],
+            qual: 50.0,
+        };
+        assert_eq!(site_only_one_called.max_homopolymer_indel_alleles(), 1);
+
+        let site_two_called = UnifiedSite {
+            pos: 105_364,
+            ref_allele: AlleleBytes::from_slice(b"CA"),
+            alt_alleles: smallvec![
+                AlleleBytes::from_slice(b"C"),
+                AlleleBytes::from_slice(b"CAA"),
+            ],
+            uncalled_alts: smallvec![AlleleBytes::from_slice(b"CAAA")],
+            qual: 50.0,
+        };
+        assert_eq!(site_two_called.max_homopolymer_indel_alleles(), 2);
     }
 }

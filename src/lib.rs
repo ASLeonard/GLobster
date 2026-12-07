@@ -3563,7 +3563,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
         // - pos=1000: PASS phased site (0|1 with PS=950 in S1 and uncalled candidate T, RefBlock with DP=29, MIN_DP=25 in S2) -> FILTER=PASS, DP=59, UNCALLED=T
         // - pos=2000: LowQual variant call (QUAL=12, DP=10, NS=2, AN=4, AC=1, AF=0.25) -> FILTER=LowQual;LowDP, S1 FT=LowQual
         // - pos=3000: PASS variant record with GT=0/0 (AC=0 across cohort) -> FILTER=RefCall
-        // - pos=3400: PacBio homopolymer stutter indel (REF=C, ALT=CA,CAA,<*> with GT=0/1 in S1) -> FILTER=Homopolymer, ALT=CA, UNCALLED=CAA
+        // - pos=3400: PacBio homopolymer stutter indel (REF=C, ALT=CA,CAA,<*> with GT=1/2 in S1) -> FILTER=Homopolymer, ALT=CA,CAA
         // - pos=4000: PASS variant in S1 (QUAL=50, DP=30), S2 missing (NS=1/2 = 0.5 < 0.8) -> FILTER=LowCallRate
         let s1_vcf = "\
 ##fileformat=VCFv4.2
@@ -3572,7 +3572,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
 chr1\t1000\t.\tA\tG,T,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL:PS\t0|1:50:30:15,15,0,0:0.5,0,0:600,0,580,610,605,900,650,620,910,990:950
 chr1\t2000\t.\tC\tT,<*>\t12.0\tLowQual\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:12:5:3,2,0:0.4,0:120,0,100,140,130,300
 chr1\t3000\t.\tG\tA,<*>\t25.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/0:25:20:20,0,0:0,0:0,25,250,30,260,300
-chr1\t3400\t.\tC\tCA,CAA,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:40:24:11,10,3,0:0.4167,0.125,0:380,0,350,390,370,700,420,400,720,990
+chr1\t3400\t.\tC\tCA,CAA,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/2:40:24:4,10,10,0:0.4167,0.4167,0:380,350,360,370,0,340,420,400,410,990
 chr1\t4000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:500,0,480,550,520,990
 ";
 
@@ -3690,7 +3690,7 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
         );
         assert_eq!(
             lines[3],
-            "chr1\t3400\tchr1_3400_C_CA\tC\tCA\t45.0\tHomopolymer\tDP=46;NS=2;AN=4;AC=1;AF=0.25;AQ=380;UNCALLED=CAA\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:40:24:.:11,10:0.4167:380,0,350:PASS\t0/0:40:22:22:.:.:0,40,400:PASS"
+            "chr1\t3400\tchr1_3400_C_CA;chr1_3400_C_CAA\tC\tCA,CAA\t45.0\tHomopolymer\tDP=46;NS=2;AN=4;AC=1,1;AF=0.25,0.25;AQ=340,350\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1/2:40:24:.:4,10,10:0.4167,0.4167:380,350,360,370,0,340:PASS\t0/0:40:22:22:.:.:0,40,400,40,400,400:PASS"
         );
         assert_eq!(
             lines[4],
@@ -3721,7 +3721,7 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
         );
         assert!(
             bcf_lines[3].starts_with(
-                "chr1\t3400\tchr1_3400_C_CA\tC\tCA\t45\tHomopolymer\tDP=46;NS=2;AN=4;AC=1;AF=0.25;AQ=380;UNCALLED=CAA\t"
+                "chr1\t3400\tchr1_3400_C_CA;chr1_3400_C_CAA\tC\tCA,CAA\t45\tHomopolymer\tDP=46;NS=2;AN=4;AC=1,1;AF=0.25,0.25;AQ=340,350\t"
             )
         );
         assert!(

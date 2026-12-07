@@ -459,7 +459,7 @@ pub fn format_vcf_header_with_metadata(
     }
     if metadata.extra_info.contains(ExtraInfoFlags::HP) {
         out.extend_from_slice(
-            b"##INFO=<ID=HP,Number=1,Type=Integer,Description=\"Maximum number of same-motif 1-bp homopolymer indel alleles across ALT and UNCALLED\">\n",
+            b"##INFO=<ID=HP,Number=1,Type=Integer,Description=\"Maximum number of same-motif 1-bp homopolymer indel alleles across called ALT alleles\">\n",
         );
     }
     out.extend_from_slice(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");

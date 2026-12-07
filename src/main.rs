@@ -148,10 +148,10 @@ struct Cli {
     #[arg(long = "min-call-rate", default_value_t = 0.0, value_name = "FLOAT")]
     min_call_rate: f32,
 
-    /// Minimum number of single-base homopolymer indel alleles (across ALT and INFO/UNCALLED) of the same 1-bp motif that triggers FILTER=Homopolymer (0 = disabled).
+    /// Minimum number of called single-base homopolymer indel ALT alleles of the same 1-bp motif that triggers FILTER=Homopolymer (0 = disabled; note: fixed allele-count cutoffs scale with cohort size).
     #[arg(
         long = "max-homopolymer-alleles",
-        default_value_t = 2,
+        default_value_t = 0,
         value_name = "N"
     )]
     max_homopolymer_alleles: usize,

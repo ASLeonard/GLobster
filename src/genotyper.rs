@@ -33,7 +33,7 @@ impl SiteFilter {
     pub const LOW_DP: Self = Self(1 << 2);
     /// Fraction of eligible samples with called genotypes (`INFO/NS`) is below `min_call_rate`.
     pub const LOW_CALL_RATE: Self = Self(1 << 3);
-    /// Site has single-base homopolymer indel alleles (across `ALT` + `INFO/UNCALLED`) at or above `max_homopolymer_alleles`.
+    /// Site has called single-base homopolymer indel `ALT` alleles at or above `max_homopolymer_alleles`.
     pub const HOMOPOLYMER: Self = Self(1 << 4);
 
     /// Returns true if the site passed all filters (`PASS`).
@@ -296,8 +296,8 @@ pub struct FilterConfig {
     /// Minimum fraction (`0.0..=1.0`) of eligible samples with a called genotype (`INFO/NS`)
     /// required for `PASS` (sites below this are marked `LowCallRate`).
     pub min_call_rate: f32,
-    /// Minimum number of single-base homopolymer indel alleles (across called `ALT` and pruned
-    /// `INFO/UNCALLED`) of the same 1-bp motif that triggers `FILTER=Homopolymer` (`0` = disabled, default `2`).
+    /// Minimum number of called single-base homopolymer indel `ALT` alleles of the same 1-bp
+    /// motif that triggers `FILTER=Homopolymer` (`0` = disabled, default `0`).
     pub max_homopolymer_alleles: usize,
     /// Minimum maximum per-allele Phred quality (`INFO/AQ`) required for `PASS` (`0` = disabled, default `0`).
     pub min_aq: u32,
@@ -321,7 +321,7 @@ impl Default for FilterConfig {
             min_qual: 0.0,
             min_dp: 0,
             min_call_rate: 0.0,
-            max_homopolymer_alleles: 2,
+            max_homopolymer_alleles: 0,
             min_aq: 0,
             spanning_deletions: true,
             min_sample_dp: 0,
@@ -3055,7 +3055,7 @@ pub(crate) fn finalize_merged_site(
         None
     };
 
-    // 5. Homopolymer: multi-allele single-base homopolymer indel stutter ladder (`ALT` + `UNCALLED`)
+    // 5. Homopolymer: multi-allele called single-base homopolymer indel stutter ladder
     if filter_config.max_homopolymer_alleles > 0
         && hp_alleles.unwrap_or(0) >= filter_config.max_homopolymer_alleles
     {
@@ -3345,9 +3345,31 @@ mod tests {
             ps: None,
         });
 
-        // Sample 1 has a RefBlock only for 1..=250 (missing at pos=300) and a homopolymer stutter indel at pos=220
+        // Sample 1 has a RefBlock only for 1..=250 (missing at pos=300),
+        // an uncalled homopolymer candidate at pos=210 (1 called + 1 uncalled -> NOT Homopolymer),
+        // and a 2-called homopolymer stutter indel at pos=220 (`1/2` -> Homopolymer when enabled)
         let mut s1 = PackedWindowBuffer::new();
-        s1.ref_blocks.push(RefBlock::new(1, 219, 6, 30, 300, 30, 0));
+        s1.ref_blocks.push(RefBlock::new(1, 209, 6, 30, 300, 30, 0));
+        s1.variants.push(VariantRecord {
+            pos: 210,
+            qual: 45.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"CA"),
+            alt_alleles: smallvec![
+                AlleleBytes::from_slice(b"C"),
+                AlleleBytes::from_slice(b"CAA")
+            ],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 40,
+            dp: 22,
+            min_dp: None,
+            ad: smallvec![10, 12, 0, 0],
+            vaf: smallvec![0.5455, 0.0, 0.0],
+            pl: smallvec![350, 0, 320, 360, 340, 700, 400, 380, 720, 900],
+            ps: None,
+        });
+        s1.ref_blocks.push(RefBlock::new(212, 219, 6, 30, 300, 30, 0));
         s1.variants.push(VariantRecord {
             pos: 220,
             qual: 45.0,
@@ -3357,14 +3379,14 @@ mod tests {
                 AlleleBytes::from_slice(b"CA"),
                 AlleleBytes::from_slice(b"CAA")
             ],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
             phased: false,
             gq: 40,
             dp: 22,
             min_dp: None,
-            ad: smallvec![10, 9, 3, 0],
-            vaf: smallvec![0.4091, 0.1364, 0.0],
-            pl: smallvec![350, 0, 320, 360, 340, 700, 400, 380, 720, 900],
+            ad: smallvec![2, 10, 10, 0],
+            vaf: smallvec![0.4545, 0.4545, 0.0],
+            pl: smallvec![380, 350, 360, 370, 0, 340, 420, 400, 410, 990],
             ps: None,
         });
         s1.ref_blocks
@@ -3391,7 +3413,7 @@ mod tests {
             &filter_cfg,
             &DefaultDeepVariantAggregator,
         );
-        assert_eq!(merged.len(), 4);
+        assert_eq!(merged.len(), 5);
 
         // pos=100: LowQual + LowDP (DP = 8 + 6 = 14 < 15, QUAL = 12 < 20, no PASS sample)
         assert_eq!(
@@ -3408,22 +3430,42 @@ mod tests {
         assert_eq!(merged[1].info_af.as_slice(), &[0.0]);
         assert_eq!(merged[1].info_aq.as_slice(), &[0]);
 
-        // pos=220: Homopolymer stutter indel (called CA + uncalled CAA -> 2 homopolymer 'A' alleles) -> Homopolymer
-        assert_eq!(merged[2].site.pos, 220);
-        assert_eq!(merged[2].filter, SiteFilter::HOMOPOLYMER);
+        // pos=210: 1 called deletion C + 1 uncalled CAA -> count = 1 < 2 -> PASS
+        assert_eq!(merged[2].site.pos, 210);
+        assert_eq!(merged[2].filter, SiteFilter::PASS);
         assert_eq!(merged[2].site.alt_alleles.len(), 1);
-        assert_eq!(merged[2].site.alt_alleles[0].as_slice(), b"CA");
         assert_eq!(merged[2].site.uncalled_alts.len(), 1);
         assert_eq!(merged[2].site.uncalled_alts[0].as_slice(), b"CAA");
-        assert_eq!(merged[2].info_aq.as_slice(), &[350]);
+
+        // pos=220: 2 called homopolymer ALTs (CA, CAA) -> Homopolymer when max_homopolymer_alleles=2
+        assert_eq!(merged[3].site.pos, 220);
+        assert_eq!(merged[3].filter, SiteFilter::HOMOPOLYMER);
+        assert_eq!(merged[3].site.alt_alleles.len(), 2);
+        assert_eq!(merged[3].site.alt_alleles[0].as_slice(), b"CA");
+        assert_eq!(merged[3].site.alt_alleles[1].as_slice(), b"CAA");
+        assert!(merged[3].site.uncalled_alts.is_empty());
+        assert_eq!(merged[3].info_aq.as_slice(), &[340, 350]);
 
         // pos=300: Sample 1 is missing -> NS=1 out of 2 samples (call_rate=0.5 < 1.0) -> LowCallRate
-        assert_eq!(merged[3].filter, SiteFilter::LOW_CALL_RATE);
-        assert_eq!(merged[3].info_ns, 1);
-        assert_eq!(merged[3].info_an, 2);
-        assert_eq!(merged[3].info_ac.as_slice(), &[1]);
-        assert_eq!(merged[3].info_af.as_slice(), &[0.5]);
-        assert_eq!(merged[3].info_aq.as_slice(), &[500]);
+        assert_eq!(merged[4].filter, SiteFilter::LOW_CALL_RATE);
+        assert_eq!(merged[4].info_ns, 1);
+        assert_eq!(merged[4].info_an, 2);
+        assert_eq!(merged[4].info_ac.as_slice(), &[1]);
+        assert_eq!(merged[4].info_af.as_slice(), &[0.5]);
+        assert_eq!(merged[4].info_aq.as_slice(), &[500]);
+
+        // Verify FilterConfig::default() keeps multi-allelic homopolymers as PASS
+        let default_merged = genotype_window_with_config(
+            &samples,
+            1,
+            1000,
+            None,
+            None,
+            &FilterConfig::default(),
+            &DefaultDeepVariantAggregator,
+        );
+        assert_eq!(default_merged[2].filter, SiteFilter::PASS);
+        assert_eq!(default_merged[3].filter, SiteFilter::PASS);
 
         // Verify min_aq marks pos=100 (AQ=120) and pos=200 (AQ=0) LowQual when min_aq=200
         let aq_cfg = FilterConfig {
@@ -3448,6 +3490,7 @@ mod tests {
         assert!(aq_merged[1].filter.contains(SiteFilter::LOW_QUAL));
         assert!(!aq_merged[2].filter.contains(SiteFilter::LOW_QUAL));
         assert!(!aq_merged[3].filter.contains(SiteFilter::LOW_QUAL));
+        assert!(!aq_merged[4].filter.contains(SiteFilter::LOW_QUAL));
     }
 
     #[test]
