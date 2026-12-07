@@ -31,6 +31,8 @@ globster --pVCF cohort_N.vcf.gz -L all_N_plus_M_gvcfs.txt -o cohort_N_plus_M.vcf
 globster --pVCF cohort_N.bcf new1.g.vcf.gz new2.g.vcf.gz -o cohort_N_plus_M.bcf
 ```
 
+> **Incremental missingness trade-off:** Because population VCFs do not retain `<*>` reference blocks, Fast pVCF-Only Mode leaves omitted existing samples as `./.` at brand-new singleton sites discovered in the new samples. Use Exact Sparse Lookup Mode (passing existing gVCFs alongside `--pVCF`) when complete `0/0` fill-in at novel sites is required.
+
 ### Target Regions & Indexing
 
 ```bash
@@ -63,7 +65,7 @@ globster \
 
 ## Variant Normalization, `PL` Projection & Output Schema
 
-- **DeepVariant `1.10+` & Legacy gVCFs:** Supports both `GT:GQ:MIN_DP:MED_DP:PL` and `GT:GQ:MIN_DP:PL` reference blocks, preserving non-zero `PL[0]` and `GQ` on `./.` `<*>` reference blocks while zeroing `PL` on `./.` variant records whose alleles map solely to `<*>`.
+- **DeepVariant `1.10+` & Legacy gVCFs:** Supports both `GT:GQ:MIN_DP:MED_DP:PL` and `GT:GQ:MIN_DP:PL` reference blocks, mapping `MED_DP` to `FORMAT/DP` on `RefBlock`s when present (while preserving `MIN_DP` in `FORMAT/MIN_DP`), preserving non-zero `PL[0]` and `GQ` on `./.` `<*>` reference blocks, and zeroing `PL` on `./.` variant records whose alleles map solely to `<*>`.
 - **`<*>` `PL` Projection & Normalization:** Projects sample-local diploid and haploid `PL` vectors (`[REF, ALT_1, ..., ALT_m, <*>]`) into the unified cohort allele space `[REF, ALT_1, ..., ALT_K]` via VCF v4.5 colexicographical indexing. Uncalled `ALT` alleles are pruned and preserved in `INFO/UNCALLED`, shared right-suffixes are trimmed, mixed SNPs/indels normalize via local `REF` extension without an external FASTA, and spanning deletions (`*`) are projected across overlapping downstream sites and window boundaries.
 - **Output Standards:** Emits **VCF v4.5** or **BCF v2.2** (with explicit first-allele `GT` phasing bits and enforced within-sample `FORMAT/PS` consistency).
   - **`ID`:** Configurable via `--id-mode` (`allele` default: right-trimmed `<CHROM>_<POS>_<REF>_<ALT>` joined by `;` on multiallelic sites; `none` for `.`; `hash` for deterministic `v_<20 base36>` IDs; `sequential` for 1-based integers `1, 2, 3, ...`)

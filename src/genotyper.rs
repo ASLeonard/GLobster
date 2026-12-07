@@ -1937,6 +1937,30 @@ pub(crate) fn merge_compound_het_spanning_del(
         return;
     }
 
+    let star_allele = GenotypeAllele::allele(star_idx as u8);
+    let hap_deletes = |g: GenotypeAllele| -> bool {
+        let Some(local_idx) = g.index() else {
+            return false;
+        };
+        if local_idx == 0 {
+            return false;
+        }
+        span_var
+            .alt_alleles
+            .get(local_idx - 1)
+            .is_some_and(|alt| {
+                allele_deletes_pos(span_var.pos, &span_var.ref_allele, alt, site.pos)
+            })
+    };
+    let span_del_hap0 = hap_deletes(span_var.gt[0]);
+    let span_del_hap1 = !span_var.is_haploid() && hap_deletes(span_var.gt[1]);
+    let del_hap_count = usize::from(span_del_hap0) + usize::from(span_del_hap1);
+    let existing_star_count =
+        usize::from(call.gt[0] == star_allele) + usize::from(call.gt[1] == star_allele);
+    if existing_star_count >= del_hap_count.max(1) {
+        return;
+    }
+
     let mut del_local_idx: Option<usize> = None;
     for (s_idx, s_alt) in span_var.alt_alleles.iter().enumerate() {
         let local_idx = s_idx + 1;
@@ -1964,14 +1988,10 @@ pub(crate) fn merge_compound_het_spanning_del(
     }
     call.gq = call.gq.map(|g| g.min(span_var.gq));
 
-    let star_allele = GenotypeAllele::allele(star_idx as u8);
     let var_ref_hap0 = call.gt[0] == GenotypeAllele::REF && call.gt[1] != GenotypeAllele::REF;
     let var_ref_hap1 = call.gt[1] == GenotypeAllele::REF && call.gt[0] != GenotypeAllele::REF;
-    let span_ref_hap0 =
-        span_var.gt[0] == GenotypeAllele::REF && span_var.gt[1] != GenotypeAllele::REF;
-    let span_ref_hap1 =
-        span_var.gt[1] == GenotypeAllele::REF && span_var.gt[0] != GenotypeAllele::REF;
-    let opposite_haps = (var_ref_hap0 && span_ref_hap1) || (var_ref_hap1 && span_ref_hap0);
+    let opposite_haps = (var_ref_hap0 && span_del_hap0 && !span_del_hap1)
+        || (var_ref_hap1 && span_del_hap1 && !span_del_hap0);
     let phase_compatible = call.phased
         && span_var.phased
         && var.ps.is_some()
@@ -2285,6 +2305,7 @@ fn genotype_sample_call_into<A: FormatAggregator>(
     filter_config: &FilterConfig,
     aggregator: &A,
 ) {
+    let mut pending_evidence: Option<(FilterStatus, EffectivePloidy)> = None;
     let ploidy = if var_cursor < variants.len() && variants[var_cursor].pos == site_pos {
         let var = &variants[var_cursor];
         let ploidy =
@@ -2293,7 +2314,7 @@ fn genotype_sample_call_into<A: FormatAggregator>(
             .any(|alt_idx| is_local_allele_called(var, alt_idx + 1, ploidy));
 
         if !var_has_called_alt && let Some((span_var, span_ploidy)) = active_span_del {
-            record_site_evidence(evidence, span_var.filter, span_ploidy);
+            pending_evidence = Some((span_var.filter, span_ploidy));
             aggregator.fill_from_spanning_variant_with_ploidy(
                 &merged.site,
                 span_var,
@@ -2302,7 +2323,7 @@ fn genotype_sample_call_into<A: FormatAggregator>(
             );
             span_ploidy
         } else {
-            record_site_evidence(evidence, var.filter, ploidy);
+            pending_evidence = Some((var.filter, ploidy));
             aggregator.fill_from_variant_record_with_ploidy(&merged.site, var, ploidy, call);
             if !var_has_called_alt && var.end_pos() < site_end {
                 reconcile_short_uncalled_span(
@@ -2328,7 +2349,7 @@ fn genotype_sample_call_into<A: FormatAggregator>(
             ploidy
         }
     } else if let Some((span_var, span_ploidy)) = active_span_del {
-        record_site_evidence(evidence, span_var.filter, span_ploidy);
+        pending_evidence = Some((span_var.filter, span_ploidy));
         aggregator.fill_from_spanning_variant_with_ploidy(
             &merged.site,
             span_var,
@@ -2357,7 +2378,16 @@ fn genotype_sample_call_into<A: FormatAggregator>(
         ploidy
     };
 
+    let was_called_before = !call.gt[0].is_missing()
+        && (ploidy == EffectivePloidy::Haploid || !call.gt[1].is_missing());
     apply_sample_masking(call, ploidy, filter_config);
+    let is_called_after = !call.gt[0].is_missing()
+        && (ploidy == EffectivePloidy::Haploid || !call.gt[1].is_missing());
+    if let Some((ev_filter, ev_ploidy)) = pending_evidence
+        && !(was_called_before && !is_called_after)
+    {
+        record_site_evidence(evidence, ev_filter, ev_ploidy);
+    }
     record_sample_call_into_merged(merged, evidence, rich_accum, call, ploidy, k);
 }
 
@@ -5556,4 +5586,153 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_compound_het_spanning_del_idempotent_and_multiallelic_phasing() {
+        let site = UnifiedSite {
+            pos: 34_856_201,
+            ref_allele: AlleleBytes::from_slice(b"A"),
+            alt_alleles: smallvec![
+                AlleleBytes::from_slice(b"G"),
+                AlleleBytes::from_slice(b"*"),
+            ],
+            uncalled_alts: smallvec![],
+            qual: 60.0,
+        };
+        let local_var = VariantRecord {
+            pos: 34_856_201,
+            qual: 50.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"A"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: true,
+            gq: 40,
+            dp: 30,
+            min_dp: None,
+            ad: smallvec![15, 15, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![400, 0, 420, 450, 450, 900],
+            ps: Some(500),
+        };
+
+        // (a) Idempotency: existing `0/*` call must NOT become `*/*`
+        let het_del_span = VariantRecord {
+            pos: 34_856_194,
+            qual: 80.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::REF],
+            phased: true,
+            gq: 45,
+            dp: 32,
+            min_dp: None,
+            ad: smallvec![16, 16, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![360, 0, 340, 390, 370, 800],
+            ps: Some(500),
+        };
+        let mut already_star_call = SampleGenotypeCall {
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(2)],
+            phased: false,
+            ft: Some(FilterStatus::Pass),
+            gq: Some(45),
+            dp: Some(32),
+            min_dp: None,
+            ad: smallvec![16, 0, 16],
+            vaf: smallvec![0.0, 0.5],
+            pl: smallvec![360, 990, 990, 0, 990, 340],
+            ps: None,
+            rnc: [NoCallReason::None; 2],
+        };
+        let pl_before = already_star_call.pl.clone();
+        merge_compound_het_spanning_del(
+            &mut already_star_call,
+            &site,
+            &local_var,
+            &het_del_span,
+            EffectivePloidy::Diploid,
+            EffectivePloidy::Diploid,
+        );
+        assert_eq!(
+            already_star_call.gt,
+            [GenotypeAllele::REF, GenotypeAllele::allele(2)]
+        );
+        assert_eq!(already_star_call.pl, pl_before);
+
+        // (b) Multiallelic phased `1|2` upstream (allele 1 deletes 34856201, allele 2 is non-deleting)
+        //     + local phased `0|1` on opposite hap -> preserves `*|1` (`2|1`) and `PS=500`
+        let multiallelic_phased_span = VariantRecord {
+            pos: 34_856_194,
+            qual: 91.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
+            alt_alleles: smallvec![
+                AlleleBytes::from_slice(b"A"),
+                AlleleBytes::from_slice(b"AAACAAAAAAAC"),
+            ],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            phased: true,
+            gq: 48,
+            dp: 33,
+            min_dp: None,
+            ad: smallvec![6, 11, 15, 0],
+            vaf: smallvec![0.3333, 0.4545, 0.0],
+            pl: smallvec![72, 36, 66, 30, 0, 58, 990, 990, 990, 990],
+            ps: Some(500),
+        };
+        let mut trans_call = SampleGenotypeCall {
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: true,
+            ft: Some(FilterStatus::Pass),
+            gq: Some(40),
+            dp: Some(30),
+            min_dp: None,
+            ad: smallvec![15, 15, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![400, 0, 420, 450, 450, 900],
+            ps: Some(500),
+            rnc: [NoCallReason::None; 2],
+        };
+        merge_compound_het_spanning_del(
+            &mut trans_call,
+            &site,
+            &local_var,
+            &multiallelic_phased_span,
+            EffectivePloidy::Diploid,
+            EffectivePloidy::Diploid,
+        );
+        assert_eq!(trans_call.gt, [GenotypeAllele::allele(2), GenotypeAllele::allele(1)]);
+        assert!(trans_call.phased);
+        assert_eq!(trans_call.ps, Some(500));
+
+        // (c) Cis conflict: `0|1` del on hap 1 + local `0|1` on hap 1 -> drops phase to `/` and clears PS
+        let cis_span = VariantRecord {
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            ..het_del_span
+        };
+        let mut cis_call = SampleGenotypeCall {
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: true,
+            ft: Some(FilterStatus::Pass),
+            gq: Some(40),
+            dp: Some(30),
+            min_dp: None,
+            ad: smallvec![15, 15, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![400, 0, 420, 450, 450, 900],
+            ps: Some(500),
+            rnc: [NoCallReason::None; 2],
+        };
+        merge_compound_het_spanning_del(
+            &mut cis_call,
+            &site,
+            &local_var,
+            &cis_span,
+            EffectivePloidy::Diploid,
+            EffectivePloidy::Diploid,
+        );
+        assert_eq!(cis_call.gt, [GenotypeAllele::allele(1), GenotypeAllele::allele(2)]);
+        assert!(!cis_call.phased);
+        assert_eq!(cis_call.ps, None);
+    }
 }

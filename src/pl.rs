@@ -128,8 +128,7 @@ pub fn allele_deletes_pos(
         return false;
     }
     if sample_alt == b"*" {
-        let end_pos = var_pos + (sample_ref.len() as u32).saturating_sub(1);
-        return target_pos <= end_pos;
+        return false;
     }
     if sample_alt.starts_with(b"<") {
         return false;
@@ -1233,6 +1232,13 @@ mod tests {
     }
 
     #[test]
+    fn test_allele_deletes_pos_ignores_symbolic_star() {
+        // A `*` allele from an upstream deletion never defines a new deletion span.
+        assert!(!allele_deletes_pos(1000, b"ACGTACGT", b"*", 1002));
+        // Concrete deletion still deletes covered positions.
+        assert!(allele_deletes_pos(1000, b"ACGTACGT", b"A", 1002));
+    }
+
     #[test]
     fn test_missing_ref_block_preserves_nonzero_pl00_and_unseen_nocall_zeroes_pl() {
         // 1-bp `./.` RefBlock with PL = [29, 0, 2369] and GQ = 0

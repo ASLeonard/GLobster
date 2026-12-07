@@ -1295,6 +1295,7 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
             if eff_ploidy != EffectivePloidy::Zero {
                 evidence.2 += 1;
             }
+            let mut sample_masked = false;
             if mask_existing {
                 let old_gt = call.gt;
                 let old_rnc = call.rnc;
@@ -1302,8 +1303,12 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
                 if call.gt != old_gt || (filter_config.emit_rnc && call.rnc != old_rnc) {
                     merged.samples.gt0[s_idx] = call.gt[0];
                     merged.samples.gt1[s_idx] = call.gt[1];
-                    merged.samples.phased[s_idx] = u8::from(call.phased);
-                    merged.samples.ps[s_idx] = call.ps.map(|v| v as i32).unwrap_or(-1);
+                    if merged.samples.any_phased {
+                        merged.samples.phased[s_idx] = u8::from(call.phased);
+                    }
+                    if merged.samples.has_ps {
+                        merged.samples.ps[s_idx] = call.ps.map(|v| v as i32).unwrap_or(-1);
+                    }
                     if merged.samples.rnc_enabled && call.rnc != [NoCallReason::None; 2] {
                         if !merged.samples.has_rnc {
                             merged.samples.rnc.resize(merged.samples.num_samples, 0);
@@ -1314,6 +1319,7 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
                     }
                     if call.gt != old_gt {
                         masked_any_existing = true;
+                        sample_masked = true;
                     }
                 }
             }
@@ -1327,7 +1333,7 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
                     .gt
                     .iter()
                     .any(|g| matches!(g.index(), Some(idx) if idx >= 1));
-            if is_variant_call {
+            if is_variant_call && !sample_masked {
                 record_site_evidence(
                     &mut evidence,
                     call.ft.unwrap_or(FilterStatus::Pass),
@@ -1350,7 +1356,8 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
                 );
             }
         }
-        if !merged.filter.contains(SiteFilter::REF_CALL)
+        if !masked_any_existing
+            && !merged.filter.contains(SiteFilter::REF_CALL)
             && !merged.filter.contains(SiteFilter::LOW_QUAL)
         {
             evidence.0 = true;
@@ -1472,10 +1479,46 @@ pub fn synthesize_existing_sample_window_buffer(
             continue;
         }
 
+        let star_idx = rec
+            .site
+            .alt_alleles
+            .iter()
+            .position(|a| a.as_slice() == b"*")
+            .map(|i| i + 1);
         let has_called_alt = call
             .gt
             .iter()
             .any(|g| matches!(g.index(), Some(idx) if idx >= 1));
+        let has_called_non_star_alt = call
+            .gt
+            .iter()
+            .any(|g| matches!(g.index(), Some(idx) if idx >= 1 && Some(idx) != star_idx));
+        let has_called_star = star_idx.is_some_and(|si| {
+            call.gt.iter().any(|g| g.index() == Some(si))
+        });
+
+        // Omit redundant downstream `*`-only records (`0/*`, `*/*`, `*`) when an upstream
+        // deletion already present in `buf.variants` spans `rec.site.pos`, preventing double
+        // `*` injection during dirty-interval re-genotyping.
+        if has_called_star && !has_called_non_star_alt {
+            let covered_by_upstream_del = buf.variants.iter().any(|v| {
+                v.pos < rec.site.pos
+                    && v.end_pos() >= rec.site.pos
+                    && has_called_spanning_deletion(
+                        v,
+                        rec.site.pos,
+                        if v.is_haploid() {
+                            EffectivePloidy::Haploid
+                        } else {
+                            EffectivePloidy::Diploid
+                        },
+                    )
+            });
+            if covered_by_upstream_del {
+                continue;
+            }
+        }
+
         let is_ref_block_call = call.ad.is_empty() && call.vaf.is_empty() && !has_called_alt;
 
         if is_ref_block_call {
@@ -1564,7 +1607,7 @@ pub fn synthesize_existing_sample_window_buffer(
 
             buf.variants.push(VariantRecord {
                 pos: rec.site.pos,
-                qual: rec.site.qual,
+                qual: if has_called_alt { rec.site.qual } else { 0.0 },
                 filter: call.ft.unwrap_or(FilterStatus::Pass),
                 ref_allele: rec.site.ref_allele.clone(),
                 alt_alleles: rec.site.alt_alleles.iter().cloned().collect(),
@@ -1582,6 +1625,44 @@ pub fn synthesize_existing_sample_window_buffer(
     }
 
     buf
+}
+
+/// Preserves `INFO/UNCALLED` alleles from `base_records` (sorted by `pos`) onto dirty
+/// re-genotyped `recs` in `--pVCF` Strategy 3 mode when original existing gVCFs were omitted.
+pub fn preserve_base_pvcf_uncalled_alts(
+    recs: &mut [MergedSiteRecord],
+    base_records: &[MergedSiteRecord],
+) {
+    for rec in recs.iter_mut() {
+        if rec.info_ac.iter().all(|&ac| ac == 0) {
+            continue;
+        }
+        let Ok(b_idx) = base_records.binary_search_by_key(&rec.site.pos, |r| r.site.pos) else {
+            continue;
+        };
+        let base = &base_records[b_idx];
+        if base.site.uncalled_alts.is_empty() {
+            continue;
+        }
+        for u_alt in &base.site.uncalled_alts {
+            let (u_ref, u_seq) = match u_alt.iter().position(|&b| b == b'>') {
+                Some(sep) => (&u_alt[..sep], &u_alt[sep + 1..]),
+                None => (base.site.ref_allele.as_slice(), u_alt.as_slice()),
+            };
+            if u_seq == b"*"
+                || u_seq == u_ref
+                || rec.site.alt_alleles.iter().any(|c_alt| {
+                    allele_matches_padded(u_ref, u_seq, &rec.site.ref_allele, c_alt)
+                })
+            {
+                continue;
+            }
+            let formatted = format_uncalled_alt(u_ref, u_seq, &rec.site.ref_allele);
+            if !rec.site.uncalled_alts.contains(&formatted) {
+                rec.site.uncalled_alts.push(formatted);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2047,5 +2128,317 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=5000\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,50,500
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn test_pvcf_strategy3_spanning_deletion_parity_wgs_locus() -> Result<()> {
+        use crate::{MergeConfig, PloidyConfig, run_merge_pipeline};
+        use noodles::bgzf;
+        use std::io::Read as _;
+
+        let dir = tempdir()?;
+        let hg003_path = dir.path().join("HG003.g.vcf.gz");
+        let hg004_path = dir.path().join("HG004.g.vcf.gz");
+        let hg002_path = dir.path().join("HG002.g.vcf.gz");
+
+        let ref32 = "ACGTACGTACGTACGTACGTACGTACGTACGT"; // 38882300..=38882331 (ends with T at 38882331)
+        let ref25 = "TTTACGTACGTACGTACGTACGTAC"; // 38882331..=38882355 (pos 38882331=T, 38882333=T)
+
+        let hg003_vcf = format!(
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=50000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG003
+chr1\t38882000\t.\tN\t<*>\t0\t.\tEND=38882299\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38882300\t.\t{ref32}\tA,<*>\t65.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:55:30:15,15,0:0.5,0:600,0,580,650,620,990
+chr1\t38882301\t.\tN\t<*>\t0\t.\tEND=38882332\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:45:20:25:0,45,450
+chr1\t38882333\t.\tT\tA,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:28:14,14,0:0.5,0:500,0,480,550,520,990
+chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+"
+        );
+        let hg004_vcf = format!(
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=50000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG004
+chr1\t38882000\t.\tN\t<*>\t0\t.\tEND=38882330\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38882331\t.\t{ref25}\tT,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:58:32:16,16,0:0.5,0:650,0,620,700,680,990
+chr1\t38882332\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+"
+        );
+        let hg002_vcf = format!(
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=50000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002
+chr1\t38882000\t.\tN\t<*>\t0\t.\tEND=38882299\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38882300\t.\t{ref32}\tA,<*>\t90.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:65:34:0,34,0:1,0:900,102,0,920,120,990
+chr1\t38882301\t.\tN\t<*>\t0\t.\tEND=38882332\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:45:20:25:0,45,450
+chr1\t38882333\t.\tT\tA,<*>\t88.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:62:32:0,32,0:1,0:880,96,0,900,110,990
+chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+"
+        );
+
+        write_indexed_gvcf_from_str(&hg003_path, &hg003_vcf)?;
+        write_indexed_gvcf_from_str(&hg004_path, &hg004_vcf)?;
+        write_indexed_gvcf_from_str(&hg002_path, &hg002_vcf)?;
+
+        // 1. Batch 3-sample merge
+        let batch_out = dir.path().join("batch.vcf.gz");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![hg003_path.clone(), hg004_path.clone(), hg002_path.clone()],
+            output_vcf: batch_out.clone(),
+            base_pvcf: None,
+            index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
+            ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
+            macro_region_size: 100_000_000,
+            window_size: 100_000,
+            memory_budget_bytes: None,
+            verbose: false,
+            io_config: crate::IoConfig::default(),
+        })?;
+
+        // 2. Parents 2-sample merge -> Strategy 3 incremental 2+1 merge (only HG002 gVCF passed)
+        let parents_out = dir.path().join("parents.vcf.gz");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![hg003_path, hg004_path],
+            output_vcf: parents_out.clone(),
+            base_pvcf: None,
+            index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
+            ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
+            macro_region_size: 100_000_000,
+            window_size: 100_000,
+            memory_budget_bytes: None,
+            verbose: false,
+            io_config: crate::IoConfig::default(),
+        })?;
+
+        let inc_out = dir.path().join("inc_s3.vcf.gz");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![hg002_path],
+            output_vcf: inc_out.clone(),
+            base_pvcf: Some(parents_out),
+            index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
+            ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
+            macro_region_size: 100_000_000,
+            window_size: 100_000,
+            memory_budget_bytes: None,
+            verbose: false,
+            io_config: crate::IoConfig::default(),
+        })?;
+
+        type SiteSummary = (String, String, String, Vec<String>);
+        let extract_site_summary = |path: &Path| -> Result<Vec<SiteSummary>> {
+            let mut text = String::new();
+            bgzf::io::Reader::new(File::open(path)?).read_to_string(&mut text)?;
+            Ok(text
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(|l| {
+                    let f: Vec<&str> = l.split('\t').collect();
+                    let gts = f[9..]
+                        .iter()
+                        .map(|s| s.split(':').next().unwrap().to_string())
+                        .collect();
+                    (f[1].to_string(), f[3].to_string(), f[4].to_string(), gts)
+                })
+                .collect())
+        };
+
+        let batch_sites = extract_site_summary(&batch_out)?;
+        let inc_sites = extract_site_summary(&inc_out)?;
+        assert_eq!(batch_sites.len(), 3);
+        assert_eq!(inc_sites, batch_sites, "Strategy 3 must match 3-sample batch merge");
+        assert_eq!(
+            batch_sites[0],
+            (
+                "38882300".to_string(),
+                ref32.to_string(),
+                "A".to_string(),
+                vec!["0/1".to_string(), "0/0".to_string(), "1/1".to_string()]
+            )
+        );
+        assert_eq!(
+            batch_sites[1],
+            (
+                "38882331".to_string(),
+                ref25.to_string(),
+                "T,*".to_string(),
+                vec!["0/2".to_string(), "0/1".to_string(), "2/2".to_string()]
+            )
+        );
+        assert_eq!(
+            batch_sites[2],
+            (
+                "38882333".to_string(),
+                "T".to_string(),
+                "A,*".to_string(),
+                vec!["0/1".to_string(), "0/2".to_string(), "1/1".to_string()]
+            )
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_pvcf_strategy3_minor_fixes_uncalled_qual_and_clean_masking() {
+        // 1. preserve_base_pvcf_uncalled_alts keeps surviving UNCALLED alleles and drops promoted ALTs
+        let base_rec = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 100,
+                ref_allele: smallvec![b'A'],
+                alt_alleles: smallvec![smallvec![b'T']],
+                uncalled_alts: smallvec![smallvec![b'G'], smallvec![b'C']],
+                qual: 50.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 1,
+            info_an: 2,
+            info_ac: smallvec![1],
+            info_af: smallvec![0.5],
+            info_aq: smallvec![400],
+            info_dp: 20,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls(
+                1,
+                vec![SampleGenotypeCall {
+                    gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+                    phased: false,
+                    ft: Some(FilterStatus::Pass),
+                    gq: Some(40),
+                    dp: Some(20),
+                    min_dp: None,
+                    ad: smallvec![10, 10],
+                    vaf: smallvec![0.5],
+                    pl: smallvec![400, 0, 420],
+                    ps: None,
+                    rnc: [NoCallReason::None; 2],
+                }],
+            ),
+        };
+        let mut dirty_rec = base_rec.clone();
+        dirty_rec.site.alt_alleles.push(smallvec![b'G']); // G promoted to ALT
+        dirty_rec.site.uncalled_alts.clear();
+        dirty_rec.info_ac.push(1);
+        preserve_base_pvcf_uncalled_alts(std::slice::from_mut(&mut dirty_rec), &[base_rec]);
+        assert_eq!(dirty_rec.site.uncalled_alts.len(), 1);
+        assert_eq!(dirty_rec.site.uncalled_alts[0].as_slice(), b"C");
+
+        // 2. synthesize_existing_sample_window_buffer sets qual=0.0 on 0/0 records carrying AD/VAF
+        let site_with_00_ad = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 200,
+                ref_allele: smallvec![b'C'],
+                alt_alleles: smallvec![smallvec![b'A']],
+                uncalled_alts: smallvec![],
+                qual: 80.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 1,
+            info_an: 2,
+            info_ac: smallvec![0],
+            info_af: smallvec![0.0],
+            info_aq: smallvec![0],
+            info_dp: 25,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls(
+                1,
+                vec![SampleGenotypeCall {
+                    gt: [GenotypeAllele::REF, GenotypeAllele::REF],
+                    phased: false,
+                    ft: Some(FilterStatus::Pass),
+                    gq: Some(35),
+                    dp: Some(25),
+                    min_dp: None,
+                    ad: smallvec![25, 0],
+                    vaf: smallvec![0.0],
+                    pl: smallvec![0, 35, 350],
+                    ps: None,
+                    rnc: [NoCallReason::None; 2],
+                }],
+            ),
+        };
+        let synth = synthesize_existing_sample_window_buffer(&[site_with_00_ad], &[], 0, 1, 1000);
+        assert_eq!(synth.variants.len(), 1);
+        assert_eq!(synth.variants[0].qual, 0.0);
+
+        // 3. Clean-site masking of the only PASS carrier leaves LowQual carrier -> FILTER=LowQual
+        let clean_base = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 300,
+                ref_allele: smallvec![b'G'],
+                alt_alleles: smallvec![smallvec![b'T']],
+                uncalled_alts: smallvec![],
+                qual: 45.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 2,
+            info_an: 4,
+            info_ac: smallvec![2],
+            info_af: smallvec![0.5],
+            info_aq: smallvec![300],
+            info_dp: 35,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls(
+                2,
+                vec![
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+                        phased: false,
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(30),
+                        dp: Some(5), // Masked by min_sample_dp = 20
+                        min_dp: None,
+                        ad: smallvec![2, 3],
+                        vaf: smallvec![0.6],
+                        pl: smallvec![100, 0, 90],
+                        ps: None,
+                        rnc: [NoCallReason::None; 2],
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+                        phased: false,
+                        ft: Some(FilterStatus::LowQual),
+                        gq: Some(35),
+                        dp: Some(30), // Unmasked, LowQual
+                        min_dp: None,
+                        ad: smallvec![15, 15],
+                        vaf: smallvec![0.5],
+                        pl: smallvec![300, 0, 280],
+                        ps: None,
+                        rnc: [NoCallReason::None; 2],
+                    },
+                ],
+            ),
+        };
+        let mut s2_new = PackedWindowBuffer::new();
+        s2_new
+            .ref_blocks
+            .push(RefBlock::new(1, 500, 30, 50, 500, 50, 0));
+        let mask_cfg = FilterConfig {
+            min_sample_dp: 20,
+            ..FilterConfig::default()
+        };
+        let updated = update_clean_sites_with_new_samples(
+            &[clean_base],
+            &[],
+            &[s2_new],
+            1000,
+            None,
+            None,
+            None,
+            &mask_cfg,
+            &DefaultDeepVariantAggregator,
+        );
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].filter, SiteFilter::LOW_QUAL);
+        assert_eq!(updated[0].info_ns, 2);
+        assert_eq!(updated[0].info_ac.as_slice(), &[1]);
     }
 }

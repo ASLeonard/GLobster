@@ -491,6 +491,14 @@ pub fn unify_window_sites_with_carriers(
             // 3. Minimally right-trim shared trailing bases across `cohort_ref` and `cohort_alts`
             trim_common_allele_suffix(&mut cohort_ref, &mut cohort_alts);
 
+            // Keep symbolic spanning deletion (`*`) deterministically last in `ALT` across batch and `--pVCF` modes
+            if let Some(star_pos) = cohort_alts.iter().position(|a| a.as_slice() == b"*")
+                && star_pos + 1 < cohort_alts.len()
+            {
+                let star = cohort_alts.remove(star_pos);
+                cohort_alts.push(star);
+            }
+
             // 4. Record any pruned uncalled candidate ALT alleles for `INFO/UNCALLED`
             let mut uncalled_alts: SmallVec<[AlleleBytes; 1]> = SmallVec::new();
             if !used_uncalled_fallback && any_uncalled {

@@ -34,8 +34,9 @@ use crate::index::{
 };
 use crate::ploidy::{ContigPloidyContext, PloidyConfig};
 use crate::pvcf::{
-    BasePvcfDataset, classify_window_dirty_intervals, read_pvcf_macro_region,
-    synthesize_existing_sample_window_buffer, update_clean_sites_with_new_samples,
+    BasePvcfDataset, classify_window_dirty_intervals, preserve_base_pvcf_uncalled_alts,
+    read_pvcf_macro_region, synthesize_existing_sample_window_buffer,
+    update_clean_sites_with_new_samples,
 };
 use crate::schema::PackedWindowBuffer;
 use crate::unifier::{UnifiedWindow, unify_window_sites_with_carriers};
@@ -2923,8 +2924,10 @@ fn run_pvcf_update_pipeline(
                 Vec::new()
             } else {
                 let mut sample_buffers = dirty_existing[w_idx].clone();
+                let mut any_synthesized_existing = false;
                 for (s_idx, gvcf_opt) in existing_gvcfs.iter().enumerate() {
                     if gvcf_opt.is_none() {
+                        any_synthesized_existing = true;
                         sample_buffers[s_idx] = synthesize_existing_sample_window_buffer(
                             &pvcf_data.window_records[w_idx],
                             &pvcf_data.spanning_records[w_idx],
@@ -2945,6 +2948,9 @@ fn run_pvcf_update_pipeline(
                     &config.filter_config,
                     &aggregator,
                 );
+                if any_synthesized_existing {
+                    preserve_base_pvcf_uncalled_alts(&mut recs, &pvcf_data.window_records[w_idx]);
+                }
                 if let Some(targets) = win_targets.as_deref() {
                     recs.retain(|r| {
                         overlaps_sorted_intervals(targets, r.site.pos, r.site.end_pos())
