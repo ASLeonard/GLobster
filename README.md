@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/ASLeonard/GLobster/actions/workflows/ci.yml/badge.svg)](https://github.com/ASLeonard/GLobster/actions/workflows/ci.yml)
 
-Fast, clean-room Rust merger for indexed **DeepVariant gVCFs** (`.g.vcf.gz`) into squared-off **VCF v4.5 / BCF v2.2** cohorts at 1,000+ whole-genome scale.
+Fast, clean-room Rust merger for indexed **DeepVariant gVCFs** (`.g.vcf.gz`) into squared-off **VCF v4.4 / v4.5 / BCF v2.2** cohorts at 1,000+ whole-genome scale.
 
 > **v0.8.0:** See [CHANGELOG.md](CHANGELOG.md) for release notes and recent performance updates.
 
@@ -17,7 +17,7 @@ Fast, clean-room Rust merger for indexed **DeepVariant gVCFs** (`.g.vcf.gz`) int
 - **Throughput-First with Opt-In Memory Budgets:** Uses fast `100 kb` windows and `4 MiB × 1` read rings by default, or scales windows, batch width, and read rings to fit `--memory-budget <SIZE|auto>`.
 - **Incremental `N+M` Updates (`--pVCF`):** Updates existing cohorts in $O(M)$ time via sparse index lookups or fast pVCF-only merging.
 - **Strict Explicit Ploidy:** Supports `--sex-map`/`--ped`, `--par-bed`, and `--haploid-contigs` without hidden genome-build or `chrM` assumptions.
-- **Masking, Provenance & Rich Annotations:** Opt-in `--min-sample-dp`/`--min-sample-gq` genotype masking, conditional `FORMAT/RNC` no-call reason codes (`--rnc`), opt-in population `INFO` annotations (`--info`), and heterogeneity-safe DeepVariant caller provenance headers.
+- **Masking, Provenance & Rich Annotations:** Opt-in `--min-sample-dp`/`--min-sample-gq` genotype masking, conditional `FORMAT/RNC` no-call reason codes (`--rnc`), opt-in population `INFO` annotations (`--info`), `--local-alleles` VCF v4.5 `LAA`/`LAD`/`LVAF`/`LPL` encoding (supporting up to 65,533 cohort `ALT` alleles without quadratic `PL` blowup), and heterogeneity-safe DeepVariant caller provenance headers.
 
 ## Quick Start
 
