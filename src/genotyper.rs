@@ -1875,11 +1875,11 @@ pub(crate) fn expand_local_call_to_dense(
             dense_pl.resize(len, 0);
         } else {
             let gq_u16 = u16::from(call.gq.unwrap_or(0));
-            let p11 = gq_u16.saturating_mul(10).min(990);
             if ploidy == EffectivePloidy::Haploid {
                 dense_pl.push(0);
-                dense_pl.resize(total_alleles, p11);
+                dense_pl.resize(total_alleles, gq_u16.min(990));
             } else {
+                let p11 = gq_u16.saturating_mul(10).min(990);
                 dense_pl.reserve(diploid_pl_count(total_alleles));
                 dense_pl.push(0);
                 for k in 1..total_alleles {
@@ -2547,6 +2547,10 @@ pub(crate) fn reconcile_short_uncalled_span(
     window_end: u32,
     local_alleles: bool,
 ) {
+    if ploidy == EffectivePloidy::Zero {
+        return;
+    }
+
     let agg_block = aggregate_ref_blocks_with_variants(
         ref_blocks_tail,
         variants_tail,
@@ -3232,7 +3236,7 @@ fn genotype_sample_call_into<A: FormatAggregator>(
             } else {
                 aggregator.fill_from_variant_record_with_ploidy(&merged.site, var, ploidy, call);
             }
-            if !var_has_called_alt && var.end_pos() < site_end {
+            if ploidy != EffectivePloidy::Zero && !var_has_called_alt && var.end_pos() < site_end {
                 reconcile_short_uncalled_span(
                     call,
                     &merged.site,
@@ -7224,6 +7228,136 @@ mod tests {
                     local.pl.capacity()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_zero_ploidy_chr_y_female_spurious_nocall_and_refblock_stays_dot() {
+        use crate::TargetRegions;
+        use crate::ploidy::SampleSex;
+
+        let mut s_male = PackedWindowBuffer::new();
+        s_male.variants.push(VariantRecord {
+            pos: 100,
+            qual: 45.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"ATGC"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
+            phased: false,
+            gq: 42,
+            dp: 25,
+            min_dp: None,
+            ad: smallvec![0, 25, 0],
+            vaf: smallvec![1.0, 0.0],
+            pl: smallvec![300, 0],
+            ps: None,
+        });
+
+        let mut s_female = PackedWindowBuffer::new();
+        s_female.variants.push(VariantRecord {
+            pos: 100,
+            qual: 0.0,
+            filter: FilterStatus::NoCall,
+            ref_allele: AlleleBytes::from_slice(b"A"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+            phased: false,
+            gq: 0,
+            dp: 0,
+            min_dp: None,
+            ad: SmallVec::new(),
+            vaf: SmallVec::new(),
+            pl: smallvec![0, 0, 0, 0, 0, 0],
+            ps: None,
+        });
+        s_female
+            .ref_blocks
+            .push(RefBlock::new(101, 110, 20, 30, 300, 30, 18));
+
+        let samples = vec![s_male, s_female];
+        let sample_names = vec!["S_MALE".to_string(), "S_FEMALE".to_string()];
+        let mut sex_cfg = PloidyConfig::new();
+        sex_cfg.custom_par_regions = Some(TargetRegions::new());
+        sex_cfg.set_sample_sex("S_MALE", SampleSex::Male);
+        sex_cfg.set_sample_sex("S_FEMALE", SampleSex::Female);
+        let ctx_y = ContigPloidyContext::new("chrY", &sample_names, &sex_cfg);
+
+        for local_alleles in [false, true] {
+            let cfg = FilterConfig {
+                emit_rnc: true,
+                extra_info: ExtraInfoFlags::ALL,
+                local_alleles,
+                ..FilterConfig::default()
+            };
+
+            let mut unindexed_recs = Vec::new();
+            for_each_genotyped_site_with_context(
+                &samples,
+                1,
+                200,
+                None,
+                Some(&ctx_y),
+                &cfg,
+                &DefaultDeepVariantAggregator,
+                |rec| {
+                    unindexed_recs.push(rec.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            let indexed = unify_window_sites_with_carriers(
+                &samples,
+                1,
+                200,
+                None,
+                Some(&ctx_y),
+                cfg.spanning_deletions,
+            );
+            let mut indexed_recs = Vec::new();
+            for_each_genotyped_site_slice_indexed(
+                &samples,
+                &indexed,
+                0,
+                indexed.sites.len(),
+                200,
+                Some(&ctx_y),
+                &cfg,
+                &DefaultDeepVariantAggregator,
+                |rec| {
+                    indexed_recs.push(rec.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            for recs in [&unindexed_recs, &indexed_recs] {
+                assert_eq!(recs.len(), 1);
+                let rec = &recs[0];
+                assert!(
+                    rec.site.uncalled_alts.is_empty(),
+                    "zero-ploidy sample should not contribute INFO/UNCALLED: {:?}",
+                    rec.site.uncalled_alts
+                );
+                let female_call = rec.samples.get(1);
+                assert_eq!(
+                    female_call.gt,
+                    [GenotypeAllele::MISSING, GenotypeAllele::NONE]
+                );
+                assert_eq!(
+                    female_call.rnc,
+                    [NoCallReason::ZeroPloidy, NoCallReason::None]
+                );
+                assert_eq!(female_call.gq, None);
+                assert_eq!(female_call.dp, None);
+                assert_eq!(female_call.min_dp, None);
+                assert!(female_call.pl.is_empty());
+                assert!(female_call.ad.is_empty());
+                assert!(female_call.vaf.is_empty());
+                assert!(female_call.laa.is_empty());
+            }
+            assert_eq!(unindexed_recs[0], indexed_recs[0]);
         }
     }
 }

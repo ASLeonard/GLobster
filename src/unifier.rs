@@ -503,6 +503,9 @@ pub fn unify_window_sites_with_carriers(
             let mut uncalled_alts: SmallVec<[AlleleBytes; 1]> = SmallVec::new();
             if !used_uncalled_fallback && any_uncalled {
                 for cand in records {
+                    if cand.eff_ploidy == EffectivePloidy::Zero {
+                        continue;
+                    }
                     let r = record_ref(cand);
                     for (alt_idx, alt) in r.alt_alleles.iter().enumerate() {
                         if is_local_allele_called(r, alt_idx + 1, cand.eff_ploidy)

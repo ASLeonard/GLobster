@@ -4651,7 +4651,7 @@ mod tests {
         };
 
         let num_alts = 35_000usize;
-        let bases = [b'A', b'C', b'G', b'T'];
+        let bases = *b"ACGT";
         let alts: SmallVec<[smallvec::SmallVec<[u8; 8]>; 2]> = (0..num_alts)
             .map(|i| {
                 let mut v = Vec::with_capacity(10);

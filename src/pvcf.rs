@@ -2835,4 +2835,82 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
 
         Ok(())
     }
+
+    #[test]
+    fn test_pvcf_haploid_ref_local_to_dense_pl() {
+        use crate::PloidyConfig;
+        use crate::genotyper::ExtraInfoFlags;
+
+        let local_rec = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 1000,
+                ref_allele: smallvec![b'A'],
+                alt_alleles: smallvec![smallvec![b'C'], smallvec![b'G']],
+                uncalled_alts: smallvec![],
+                qual: 60.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 2,
+            info_an: 2,
+            info_ac: smallvec![1, 0],
+            info_af: smallvec![0.5, 0.0],
+            info_aq: smallvec![400, 0],
+            info_dp: 50,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls_with_mode(
+                2,
+                vec![
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(45),
+                        dp: Some(25),
+                        laa: smallvec![1],
+                        ad: smallvec![0, 25],
+                        vaf: smallvec![1.0],
+                        pl: smallvec![400, 0],
+                        ..SampleGenotypeCall::default()
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::NONE],
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(40),
+                        dp: Some(25),
+                        min_dp: Some(20),
+                        ..SampleGenotypeCall::default()
+                    },
+                ],
+                true,
+            ),
+        };
+
+        let mut s3_buf = PackedWindowBuffer::new();
+        let mut s3_rb = RefBlock::new(1, 2000, 25, 35, 350, 35, 20);
+        s3_rb.flags |= crate::schema::REF_FLAG_HAPLOID;
+        s3_buf.ref_blocks.push(s3_rb);
+
+        let sample_names = vec!["S1".to_string(), "S2".to_string(), "S3".to_string()];
+        let mut hap_cfg = PloidyConfig::new();
+        hap_cfg.add_haploid_contigs_str("chrM");
+        let ctx_m = ContigPloidyContext::new("chrM", &sample_names, &hap_cfg);
+
+        let dense_cfg = FilterConfig {
+            local_alleles: false,
+            extra_info: ExtraInfoFlags::ALL,
+            ..FilterConfig::default()
+        };
+        let upd_to_dense = update_clean_sites_with_new_samples(
+            std::slice::from_ref(&local_rec),
+            &[],
+            std::slice::from_ref(&s3_buf),
+            10_000,
+            None,
+            None,
+            Some(&ctx_m),
+            &dense_cfg,
+            &DefaultDeepVariantAggregator,
+        );
+        assert!(!upd_to_dense[0].samples.local_alleles);
+        assert_eq!(upd_to_dense[0].samples.get(1).pl.as_slice(), &[0, 40, 40]);
+    }
 }
