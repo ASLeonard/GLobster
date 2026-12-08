@@ -1429,6 +1429,29 @@ fn write_bcf_soa_u16_vectors(
     num_samples: usize,
     max_val: u16,
 ) {
+    write_bcf_soa_u16_vectors_with_lengths(
+        out,
+        data,
+        stride,
+        max_len,
+        num_samples,
+        max_val,
+        None,
+    );
+}
+
+fn write_bcf_soa_u16_vectors_with_lengths(
+    out: &mut Vec<u8>,
+    data: &[u16],
+    stride: usize,
+    max_len: usize,
+    num_samples: usize,
+    max_val: u16,
+    lengths: Option<&[u16]>,
+) {
+    const BCF_I32_MISSING: [u8; 4] = 0x8000_0000u32.to_le_bytes();
+    const BCF_I32_EOV: [u8; 4] = 0x8000_0001u32.to_le_bytes();
+
     if stride == 0 {
         if max_val <= 127 {
             write_bcf_type_descriptor(out, 1, max_len);
@@ -1439,13 +1462,22 @@ fn write_bcf_soa_u16_vectors(
                     out.push(0x81);
                 }
             }
-        } else {
+        } else if max_val <= i16::MAX as u16 {
             write_bcf_type_descriptor(out, 2, max_len);
             out.reserve(num_samples * max_len * 2);
             for _ in 0..num_samples {
                 out.extend_from_slice(&0x8000u16.to_le_bytes());
                 for _ in 1..max_len {
                     out.extend_from_slice(&0x8001u16.to_le_bytes());
+                }
+            }
+        } else {
+            write_bcf_type_descriptor(out, 3, max_len);
+            out.reserve(num_samples * max_len * 4);
+            for _ in 0..num_samples {
+                out.extend_from_slice(&BCF_I32_MISSING);
+                for _ in 1..max_len {
+                    out.extend_from_slice(&BCF_I32_EOV);
                 }
             }
         }
@@ -1461,7 +1493,7 @@ fn write_bcf_soa_u16_vectors(
                 out.extend(row[..max_len].iter().map(|&v| (v as u8) | ((v >> 8) as u8)));
             }
         }
-    } else {
+    } else if max_val <= i16::MAX as u16 {
         write_bcf_type_descriptor(out, 2, max_len);
         if max_len == stride {
             #[cfg(target_endian = "little")]
@@ -1481,6 +1513,39 @@ fn write_bcf_soa_u16_vectors(
                 #[cfg(not(target_endian = "little"))]
                 for &v in &row[..max_len] {
                     out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    } else {
+        write_bcf_type_descriptor(out, 3, max_len);
+        out.reserve(num_samples * max_len * 4);
+        if let Some(lens) = lengths {
+            for (s_idx, row) in data.chunks_exact(stride).enumerate() {
+                let len = usize::from(lens[s_idx]).min(max_len);
+                if len == 0 {
+                    if max_len > 0 {
+                        out.extend_from_slice(&BCF_I32_MISSING);
+                        for _ in 1..max_len {
+                            out.extend_from_slice(&BCF_I32_EOV);
+                        }
+                    }
+                } else {
+                    for &v in &row[..len] {
+                        out.extend_from_slice(&u32::from(v).to_le_bytes());
+                    }
+                    for _ in len..max_len {
+                        out.extend_from_slice(&BCF_I32_EOV);
+                    }
+                }
+            }
+        } else {
+            for row in data.chunks_exact(stride) {
+                for &v in &row[..max_len] {
+                    match v {
+                        0x8000 => out.extend_from_slice(&BCF_I32_MISSING),
+                        0x8001 => out.extend_from_slice(&BCF_I32_EOV),
+                        _ => out.extend_from_slice(&u32::from(v).to_le_bytes()),
+                    }
                 }
             }
         }
@@ -1869,13 +1934,14 @@ pub fn format_bcf_site_record_with_options(
         // LAA (Number=., Integer, only when local_alleles is enabled)
         if cols.local_alleles {
             out.extend_from_slice(&[0x11, dict.fmt_laa]);
-            write_bcf_soa_u16_vectors(
+            write_bcf_soa_u16_vectors_with_lengths(
                 out,
                 &cols.laa_data,
                 cols.laa_stride,
                 cols.max_laa_len,
                 cols.len(),
                 cols.max_laa,
+                Some(&cols.laa_len),
             );
         }
 
@@ -4549,6 +4615,232 @@ mod tests {
             // Site 2: all-empty LAA parses cleanly
             let r1 = &parsed[1];
             assert!(int_vec(r1, 0, "LAA").is_empty(), "{label} site 2 LAA");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_alleles_above_32767_alts_bcf_int32_laa_roundtrip() -> Result<()> {
+        use noodles::bcf;
+        use noodles::bgzf;
+        use noodles::vcf;
+        use noodles::vcf::variant::RecordBuf;
+        use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
+        use noodles::vcf::variant::record_buf::samples::sample::value::{
+            Array as SampleArray, Value as SampleValue,
+        };
+        use smallvec::SmallVec;
+        use std::io::BufRead as _;
+
+        let dir = tempdir()?;
+        let contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr1".to_string(),
+            length: Some(1_000_000),
+        }];
+        let samples = vec![
+            "S_REF".to_string(),
+            "S_32767".to_string(),
+            "S_SENTINEL".to_string(),
+            "S_35000".to_string(),
+        ];
+        let local_meta = HeaderMetadata {
+            local_alleles: true,
+            ..HeaderMetadata::default()
+        };
+
+        let num_alts = 35_000usize;
+        let bases = [b'A', b'C', b'G', b'T'];
+        let alts: SmallVec<[smallvec::SmallVec<[u8; 8]>; 2]> = (0..num_alts)
+            .map(|i| {
+                let mut v = Vec::with_capacity(10);
+                v.push(b'A');
+                let mut n = i + 1;
+                while n > 0 {
+                    v.push(bases[n & 3]);
+                    n >>= 2;
+                }
+                v.into()
+            })
+            .collect();
+
+        let rec = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 1000,
+                ref_allele: smallvec![b'A'],
+                alt_alleles: alts,
+                uncalled_alts: smallvec![],
+                qual: 90.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 4,
+            info_an: 8,
+            info_ac: {
+                let mut ac = smallvec::smallvec![0u32; num_alts];
+                ac[32_766] = 1;
+                ac[32_767] = 1;
+                ac[32_768] = 1;
+                ac[34_999] = 1;
+                ac
+            },
+            info_af: {
+                let mut af = smallvec::smallvec![0.0f32; num_alts];
+                af[32_766] = 0.125;
+                af[32_767] = 0.125;
+                af[32_768] = 0.125;
+                af[34_999] = 0.125;
+                af
+            },
+            info_aq: smallvec::smallvec![300u32; num_alts],
+            info_dp: 100,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls_with_mode(
+                num_alts,
+                vec![
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::REF],
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(50),
+                        dp: Some(30),
+                        min_dp: Some(25),
+                        ..SampleGenotypeCall::default()
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::allele(32_767)],
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(45),
+                        dp: Some(30),
+                        laa: smallvec![32_767],
+                        ad: smallvec![15, 15],
+                        vaf: smallvec![0.5],
+                        pl: smallvec![400, 0, 420],
+                        ..SampleGenotypeCall::default()
+                    },
+                    SampleGenotypeCall {
+                        // Exact u16 BCF sentinel values: 32768 (0x8000) and 32769 (0x8001).
+                        gt: [
+                            GenotypeAllele::allele(32_768),
+                            GenotypeAllele::allele(32_769),
+                        ],
+                        phased: true,
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(55),
+                        dp: Some(26),
+                        laa: smallvec![32_768, 32_769],
+                        ad: smallvec![0, 12, 14],
+                        vaf: smallvec![0.4615, 0.5385],
+                        pl: smallvec![900, 800, 600, 800, 0, 700],
+                        ps: Some(500),
+                        ..SampleGenotypeCall::default()
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::allele(35_000)],
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(40),
+                        dp: Some(20),
+                        laa: smallvec![35_000],
+                        ad: smallvec![10, 10],
+                        vaf: smallvec![0.5],
+                        pl: smallvec![300, 0, 350],
+                        ..SampleGenotypeCall::default()
+                    },
+                ],
+                true,
+            ),
+        };
+
+        let recs = [rec];
+        let vcf_path = dir.path().join("local35k.vcf.gz");
+        let bcf_path = dir.path().join("local35k.bcf");
+        let dict = BcfStringMap::new_with_local_alleles(ExtraInfoFlags::NONE, false, true);
+
+        for (path, fmt) in [(&vcf_path, OutputFormat::VcfBgzf), (&bcf_path, OutputFormat::Bcf)] {
+            let mut writer = CohortVcfWriter::create_with_metadata(
+                path,
+                &contigs,
+                &samples,
+                OutputIndexFormat::None,
+                4,
+                &local_meta,
+            )?;
+            let chunk = encode_indexed_window_records_for_format_with_options(
+                0,
+                "chr1",
+                &recs,
+                fmt,
+                4,
+                dict,
+                VariantIdMode::None,
+                0,
+            )?;
+            writer.write_encoded_window("chr1", &chunk)?;
+            writer.finish()?;
+        }
+
+        let mut v_buf = std::io::BufReader::new(bgzf::io::Reader::new(File::open(&vcf_path)?));
+        let mut v_parser = vcf::header::Parser::default();
+        let mut line_buf = String::new();
+        while v_buf.read_line(&mut line_buf)? > 0 {
+            let trimmed = line_buf.trim_end_matches(&['\r', '\n'][..]);
+            let sanitized = crate::pvcf::sanitize_vcf45_local_number_line(trimmed);
+            let is_chrom = trimmed.starts_with("#CHROM\t");
+            v_parser.parse_partial(sanitized.as_bytes())?;
+            line_buf.clear();
+            if is_chrom {
+                break;
+            }
+        }
+        let v_hdr = v_parser.finish()?;
+        let mut v_reader = vcf::io::Reader::new(v_buf);
+        let v_recs: Vec<RecordBuf> = v_reader
+            .record_bufs(&v_hdr)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut b_reader = bcf::io::Reader::new(File::open(&bcf_path)?);
+        let (b_hdr, _) = crate::pvcf::read_bcf_header_vcf45_compat(&mut b_reader)?;
+        let mut b_recs = Vec::new();
+        for res in b_reader.records() {
+            b_recs.push(RecordBuf::try_from_variant_record(&b_hdr, &res?)?);
+        }
+
+        let int_vec = |rb: &RecordBuf, s_idx: usize, key: &str| -> Vec<Option<i32>> {
+            let sample = rb.samples().values().nth(s_idx).unwrap();
+            match sample.get(key).and_then(|v| v) {
+                Some(SampleValue::Integer(v)) => vec![Some(*v)],
+                Some(SampleValue::Array(SampleArray::Integer(vals))) => vals.clone(),
+                _ => vec![],
+            }
+        };
+
+        for (label, parsed) in [("vcf.gz", &v_recs), ("bcf", &b_recs)] {
+            assert_eq!(parsed.len(), 1, "{label}: expected 1 record");
+            let r0 = &parsed[0];
+            assert_eq!(r0.alternate_bases().as_ref().len(), num_alts);
+
+            assert!(int_vec(r0, 0, "LAA").is_empty(), "{label} S_REF LAA");
+            assert_eq!(int_vec(r0, 1, "LAA"), vec![Some(32_767)], "{label} S_32767 LAA");
+
+            let s2_gt = match r0.samples().values().nth(2).unwrap().get("GT").unwrap().unwrap() {
+                SampleValue::Genotype(g) => g.as_ref().to_vec(),
+                other => panic!("{label}: unexpected GT {other:?}"),
+            };
+            assert_eq!(s2_gt[0].position(), Some(32_768), "{label} S_SENTINEL GT0");
+            assert_eq!(s2_gt[1].position(), Some(32_769), "{label} S_SENTINEL GT1");
+            assert_eq!(s2_gt[1].phasing(), Phasing::Phased);
+            assert_eq!(
+                int_vec(r0, 2, "LAA"),
+                vec![Some(32_768), Some(32_769)],
+                "{label} S_SENTINEL LAA"
+            );
+
+            let s3_gt = match r0.samples().values().nth(3).unwrap().get("GT").unwrap().unwrap() {
+                SampleValue::Genotype(g) => g.as_ref().to_vec(),
+                other => panic!("{label}: unexpected GT {other:?}"),
+            };
+            assert_eq!(s3_gt[0].position(), Some(0));
+            assert_eq!(s3_gt[1].position(), Some(35_000), "{label} S_35000 GT1");
+            assert_eq!(int_vec(r0, 3, "LAA"), vec![Some(35_000)], "{label} S_35000 LAA");
         }
 
         Ok(())

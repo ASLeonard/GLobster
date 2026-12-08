@@ -1275,9 +1275,8 @@ impl SampleColumns {
                     }
                 } else {
                     for (j, &v) in call.laa.iter().enumerate() {
-                        let clamped = v.min(i16::MAX as u16);
-                        self.max_laa = self.max_laa.max(clamped);
-                        self.laa_data[base + j] = clamped;
+                        self.max_laa = self.max_laa.max(v);
+                        self.laa_data[base + j] = v;
                     }
                     for dst in &mut self.laa_data[base + laa_len..base + self.laa_stride] {
                         *dst = BCF_U16_EOV;
