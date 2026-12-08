@@ -1044,6 +1044,7 @@ impl SampleColumns {
             if local_alleles {
                 self.pl_len.resize(num_samples, 0);
                 self.pl_data.resize(num_samples * self.pl_stride, BCF_U16_EOV);
+                self.pl_data.fill(BCF_U16_EOV);
                 for row in self.pl_data.chunks_exact_mut(self.pl_stride) {
                     row[0] = BCF_U16_MISSING;
                 }
@@ -1349,19 +1350,6 @@ impl SampleColumns {
         r: PreparedAutosomalRef,
         num_alts: usize,
     ) {
-        let pl_len = diploid_pl_count(1 + num_alts);
-        if pl_len > self.pl_stride {
-            Self::widen_u16_stride_presized(
-                &mut self.pl_data,
-                &self.pl_len[..s_idx],
-                self.num_samples,
-                self.pl_stride,
-                pl_len,
-            );
-            self.pl_stride = pl_len;
-            self.ref_prefilled = false;
-        }
-
         self.max_ploidy = 2;
         self.ft[s_idx] = r.ft_byte;
         self.max_ft_len = self.max_ft_len.max(r.ft_len);
@@ -1406,6 +1394,19 @@ impl SampleColumns {
                 }
             }
             return;
+        }
+
+        let pl_len = diploid_pl_count(1 + num_alts);
+        if pl_len > self.pl_stride {
+            Self::widen_u16_stride_presized(
+                &mut self.pl_data,
+                &self.pl_len[..s_idx],
+                self.num_samples,
+                self.pl_stride,
+                pl_len,
+            );
+            self.pl_stride = pl_len;
+            self.ref_prefilled = false;
         }
 
         self.max_pl = self.max_pl.max(r.max_pl_val);
@@ -2351,8 +2352,24 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             .iter()
             .position(|a| a.as_slice() == b"*")
             .map(|i| i + 1)
+            .filter(|&idx| idx < GenotypeAllele::NONE.0 as usize)
         else {
-            self.fill_from_variant_record_local_with_ploidy(site, span_var, ploidy, call);
+            // `*` is absent (or unrepresentable in `u16` `GenotypeAllele`/`LAA`). In dense mode,
+            // `project_spanning_variant_pl_with_ploidy` maps every non-`*` cohort ALT identically,
+            // so evaluating a <=1-ALT proxy site and localizing matches dense bit-for-bit in O(1).
+            let mut proxy_alts = SmallVec::new();
+            if !site.alt_alleles.is_empty() {
+                proxy_alts.push(AlleleBytes::from_slice(b"N"));
+            }
+            let proxy_site = UnifiedSite {
+                pos: site.pos,
+                ref_allele: site.ref_allele.clone(),
+                alt_alleles: proxy_alts,
+                uncalled_alts: SmallVec::new(),
+                qual: site.qual,
+            };
+            self.fill_from_spanning_variant_with_ploidy(&proxy_site, span_var, ploidy, call);
+            localize_dense_call(call);
             return;
         };
 
@@ -2364,11 +2381,7 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             ploidy.as_u8(),
             &mut call.pl,
         );
-        let star_global = if star_idx < GenotypeAllele::NONE.0 as usize {
-            GenotypeAllele::allele(star_idx as u16)
-        } else {
-            GenotypeAllele::MISSING
-        };
+        let star_global = GenotypeAllele::allele(star_idx as u16);
         for g in &mut gt {
             if g.index() == Some(1) {
                 *g = star_global;
@@ -2381,9 +2394,7 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
         call.rnc = compute_variant_rnc(span_var, call.gt, ploidy, NoCallReason::SpanningDeletion);
 
         call.laa.clear();
-        if star_idx < GenotypeAllele::NONE.0 as usize {
-            call.laa.push(star_idx as u16);
-        }
+        call.laa.push(star_idx as u16);
         call.ad.clear();
         call.vaf.clear();
 
@@ -2399,12 +2410,10 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
                 }
             }
             call.ad.push(ref_ad_sum);
-            if !call.laa.is_empty() {
-                call.ad.push(del_ad_sum);
-            }
+            call.ad.push(del_ad_sum);
         }
 
-        if !span_var.vaf.is_empty() && !call.laa.is_empty() {
+        if !span_var.vaf.is_empty() {
             let mut del_vaf_sum = 0.0f32;
             for (s_idx, s_alt) in span_var.alt_alleles.iter().enumerate() {
                 if allele_deletes_pos(span_var.pos, &span_var.ref_allele, s_alt, site.pos) {
@@ -7004,6 +7013,216 @@ mod tests {
                     lf.samples.get(s_idx),
                     expected_local,
                     "sample {s_idx} mismatch at site {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_local_alleles_prepared_refblock_avoids_dense_pl_widening() {
+        let mut samples = Vec::new();
+        // 100 distinct insertion ALTs at pos=10 across 100 carrier samples, plus 4 refblock samples.
+        for i in 0..100usize {
+            let mut alt = vec![b'A'];
+            alt.extend(std::iter::repeat_n(b'C', i + 1));
+            let mut s = PackedWindowBuffer::new();
+            s.variants.push(VariantRecord {
+                pos: 10,
+                qual: 40.0,
+                filter: FilterStatus::Pass,
+                ref_allele: AlleleBytes::from_slice(b"A"),
+                alt_alleles: smallvec![AlleleBytes::from_slice(&alt)],
+                gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+                phased: false,
+                gq: 40,
+                dp: 30,
+                min_dp: None,
+                ad: smallvec![15, 15, 0],
+                vaf: smallvec![0.5, 0.0],
+                pl: smallvec![200, 0, 250, 990, 990, 990],
+                ps: None,
+            });
+            samples.push(s);
+        }
+        for _ in 0..4 {
+            let mut s = PackedWindowBuffer::new();
+            s.ref_blocks
+                .push(RefBlock::new(1, 50, 30, 40, 990, 255, 30));
+            samples.push(s);
+        }
+
+        let local_cfg = FilterConfig {
+            local_alleles: true,
+            ..FilterConfig::default()
+        };
+
+        let mut unindexed_recs = Vec::new();
+        for_each_genotyped_site_with_context(
+            &samples,
+            1,
+            50,
+            None,
+            None,
+            &local_cfg,
+            &DefaultDeepVariantAggregator,
+            |rec| {
+                unindexed_recs.push(rec.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let indexed = unify_window_sites_with_carriers(
+            &samples,
+            1,
+            50,
+            None,
+            None,
+            local_cfg.spanning_deletions,
+        );
+        let mut indexed_recs = Vec::new();
+        for_each_genotyped_site_slice_indexed(
+            &samples,
+            &indexed,
+            0,
+            indexed.sites.len(),
+            50,
+            None,
+            &local_cfg,
+            &DefaultDeepVariantAggregator,
+            |rec| {
+                indexed_recs.push(rec.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        for recs in [&unindexed_recs, &indexed_recs] {
+            assert_eq!(recs.len(), 1);
+            let rec = &recs[0];
+            assert_eq!(rec.site.alt_alleles.len(), 100);
+            // Local PLs should remain capped at biallelic length 3 (never widened to diploid(101)=5151).
+            assert!(
+                rec.samples.pl_stride <= 3,
+                "expected local pl_stride <= 3, got {}",
+                rec.samples.pl_stride
+            );
+            assert!(rec.samples.pl_data.len() <= samples.len() * 3);
+        }
+        assert_eq!(unindexed_recs[0], indexed_recs[0]);
+    }
+
+    #[test]
+    fn test_spanning_deletion_local_without_star_matches_dense_in_o1() {
+        let agg = DefaultDeepVariantAggregator;
+
+        // Build both a 2-ALT site (no `*`) and a 300-ALT site (no `*`).
+        let site_2 = UnifiedSite {
+            pos: 100,
+            ref_allele: AlleleBytes::from_slice(b"A"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"C"), AlleleBytes::from_slice(b"G")],
+            uncalled_alts: SmallVec::new(),
+            qual: 30.0,
+        };
+        let mut alts_300 = SmallVec::new();
+        for i in 0..300usize {
+            let mut alt = vec![b'A'];
+            alt.extend(std::iter::repeat_n(b'T', i + 1));
+            alts_300.push(AlleleBytes::from_slice(&alt));
+        }
+        let site_300 = UnifiedSite {
+            pos: 100,
+            ref_allele: AlleleBytes::from_slice(b"A"),
+            alt_alleles: alts_300,
+            uncalled_alts: SmallVec::new(),
+            qual: 30.0,
+        };
+
+        // 1) Diploid het deletion (0/1 at upstream pos=98: ATGC -> A), AD & VAF present.
+        let het_del = VariantRecord {
+            pos: 98,
+            qual: 35.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"ATGC"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 32,
+            dp: 24,
+            min_dp: Some(20),
+            ad: smallvec![12, 12, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![180, 0, 210, 990, 990, 990],
+            ps: None,
+        };
+        // 2) Diploid hom deletion (1/1), empty AD/VAF.
+        let hom_del = VariantRecord {
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            ad: SmallVec::new(),
+            vaf: SmallVec::new(),
+            pl: smallvec![350, 25, 0, 990, 990, 990],
+            ..het_del.clone()
+        };
+        // 3) Diploid multiallelic (1/2: alt 1 deletes pos=100, alt 2 is non-deleting SNV at pos=98).
+        let multi_del = VariantRecord {
+            pos: 98,
+            qual: 40.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"ATGC"),
+            alt_alleles: smallvec![
+                AlleleBytes::from_slice(b"A"),
+                AlleleBytes::from_slice(b"TTGC"),
+            ],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            phased: true,
+            gq: 28,
+            dp: 30,
+            min_dp: None,
+            ad: smallvec![5, 10, 15, 0],
+            vaf: smallvec![0.33, 0.50, 0.0],
+            pl: smallvec![200, 110, 120, 40, 0, 50, 990, 990, 990, 990],
+            ps: Some(98),
+        };
+        // 4) Haploid deletion (1), AD & VAF present.
+        let hap_del = VariantRecord {
+            pos: 98,
+            qual: 35.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"ATGC"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
+            phased: false,
+            gq: 30,
+            dp: 15,
+            min_dp: None,
+            ad: smallvec![1, 14, 0],
+            vaf: smallvec![0.93, 0.0],
+            pl: smallvec![250, 0, 990, 990, 990, 990],
+            ps: None,
+        };
+
+        let cases = [
+            (&het_del, EffectivePloidy::Diploid),
+            (&hom_del, EffectivePloidy::Diploid),
+            (&multi_del, EffectivePloidy::Diploid),
+            (&hap_del, EffectivePloidy::Haploid),
+        ];
+
+        for site in [&site_2, &site_300] {
+            for (span_var, ploidy) in cases {
+                let mut dense = SampleGenotypeCall::default();
+                agg.fill_from_spanning_variant_with_ploidy(site, span_var, ploidy, &mut dense);
+                localize_dense_call(&mut dense);
+
+                let mut local = SampleGenotypeCall::default();
+                agg.fill_from_spanning_variant_local_with_ploidy(site, span_var, ploidy, &mut local);
+
+                assert_eq!(local, dense);
+                assert!(local.rnc.contains(&NoCallReason::SpanningDeletion));
+                assert!(
+                    local.pl.capacity() <= 6,
+                    "expected O(1) stack-only PL capacity <= 6, got {}",
+                    local.pl.capacity()
                 );
             }
         }
