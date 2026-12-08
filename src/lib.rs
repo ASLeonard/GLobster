@@ -5202,6 +5202,41 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
         }
 
         // Phase 2: Incremental --pVCF update adding S3 (DV 1.10.0) in both VCF and BCF
+        // (a) Default emit_sample_headers=false omits ##SAMPLE/##META while keeping ##GLobster_input_profile counts
+        let upd_default_vcf = dir.path().join("upd_default.vcf.gz");
+        let upd_default_bcf = dir.path().join("upd_default.bcf");
+        for (base_in, upd_out) in [(&base_vcf, &upd_default_vcf), (&base_bcf, &upd_default_bcf)] {
+            let cfg = MergeConfig {
+                base_pvcf: Some(base_in.clone()),
+                input_gvcfs: vec![s3_path.clone()],
+                output_vcf: upd_out.clone(),
+                filter_config: filter_cfg,
+                ..MergeConfig::default()
+            };
+            run_merge_pipeline(&cfg)?;
+        }
+        {
+            let mut raw = String::new();
+            bgzf::io::Reader::new(std::fs::File::open(&upd_default_vcf)?).read_to_string(&mut raw)?;
+            assert!(!raw.contains("##DeepVariant_version="));
+            assert!(raw.contains("##GLobster_input_profile=<ID=P1,Count=2,DeepVariant_version=\"1.9.0\",reference=\"GRCh38.fa\">"));
+            assert!(raw.contains("##GLobster_input_profile=<ID=P2,Count=1,DeepVariant_version=\"1.10.0\",reference=\"GRCh38.fa\">"));
+            assert!(!raw.contains("##META=<ID=InputProfile"));
+            assert!(!raw.contains("##SAMPLE=<ID="));
+            for p in [&upd_default_vcf, &upd_default_bcf] {
+                let pvcf_ds = crate::pvcf::BasePvcfDataset::load(p)?;
+                assert_eq!(pvcf_ds.sample_provenance.len(), 3);
+                assert_eq!(pvcf_ds.sample_provenance[0].get("DeepVariant_version"), Some("1.9.0"));
+                assert_eq!(pvcf_ds.sample_provenance[1].get("DeepVariant_version"), Some("1.9.0"));
+                assert_eq!(pvcf_ds.sample_provenance[2].get("DeepVariant_version"), Some("1.10.0"));
+            }
+        }
+
+        // (b) Opt-in emit_sample_headers=true emits ##META and per-sample ##SAMPLE lines
+        let filter_cfg_samples = FilterConfig {
+            emit_sample_headers: true,
+            ..filter_cfg
+        };
         let upd_vcf = dir.path().join("upd.vcf.gz");
         let upd_bcf = dir.path().join("upd.bcf");
         for (base_in, upd_out) in [(&base_vcf, &upd_vcf), (&base_bcf, &upd_bcf)] {
@@ -5209,7 +5244,7 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
                 base_pvcf: Some(base_in.clone()),
                 input_gvcfs: vec![s3_path.clone()], // Strategy 3 pVCF-only + new sample
                 output_vcf: upd_out.clone(),
-                filter_config: filter_cfg,
+                filter_config: filter_cfg_samples,
                 ..MergeConfig::default()
             };
             run_merge_pipeline(&cfg)?;

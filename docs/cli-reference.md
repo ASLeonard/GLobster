@@ -34,6 +34,7 @@
 | `--min-sample-dp <INT>` | Mask individual sample genotypes with sample `DP` below this threshold to missing (`./.` or `.`; `0` = disabled) | `0` |
 | `--min-sample-gq <INT>` | Mask individual sample genotypes with sample `GQ` below this threshold to missing (`./.` or `.`; `0` = disabled) | `0` |
 | `--local-alleles` | Emit **VCF v4.5** with per-sample localized `FORMAT/LAA`, `LAD`, `LVAF`, `LPL` (`Number=LA`/`LR`/`LG`) instead of dense `AD`/`VAF`/`PL`, avoiding $O(K^2)$ `PL` expansion on high-multiallelic sites (both `.vcf.gz` and `.bcf`, plus `--pVCF` updates) | Off (`VCFv4.4` dense `AD`/`VAF`/`PL`) |
+| `--sample-headers` | Emit per-sample `##SAMPLE=<ID=...,InputProfile=...>` and `##META` header lines on heterogeneous cohorts (compact `##GLobster_input_profile` summaries are still emitted without it) | Off |
 | `--rnc` | Emit conditional per-sample `FORMAT/RNC` reason-for-no-call codes (`I`, `D`, `Q`, `M`, `P`, `-`, `L`, `C`, `Z`) on sites with at least one no-call reason | Off |
 | `--info <FIELDS>` | Comma-separated optional site-level `INFO` annotations (`NONE`, `ALL`, `MAF`, `F_MISSING`, `AC_Hom`, `AC_Het`, `AC_Hemi`, `HWE`, `ExcHet`, `AB`, `PASS_AC`, `HP`) | `NONE` |
 | `--id-mode <MODE>` | Variant `ID` format: `allele` (`<CHROM>_<POS>_<REF>_<ALT>`, `;`-separated on multiallelics), `none` (`.`), `hash` (`v_<20 base36>`), or `sequential` (`1,2,3,...`) | `allele` |

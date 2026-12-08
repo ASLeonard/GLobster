@@ -152,6 +152,7 @@ fn parse_structured_header_fields(inner: &str) -> Vec<(String, String)> {
 struct PvcfHeaderProvenanceCollector {
     top_level_entries: Vec<(String, String)>,
     profiles: std::collections::HashMap<String, SampleCallerProvenance>,
+    profile_counts: Vec<(String, usize)>,
     sample_profile_ids: std::collections::HashMap<String, String>,
 }
 
@@ -170,16 +171,20 @@ impl PvcfHeaderProvenanceCollector {
             .and_then(|s| s.strip_suffix('>'))
         {
             let mut id: Option<String> = None;
+            let mut count: usize = 0;
             let mut entries = Vec::new();
             for (k, v) in parse_structured_header_fields(inner) {
                 match k.as_str() {
                     "ID" => id = Some(v),
-                    "Count" => {}
+                    "Count" => count = v.parse::<usize>().unwrap_or(0),
                     "Caller" if v == "unknown" => {}
                     _ => entries.push((k, v)),
                 }
             }
             if let Some(pid) = id {
+                if count > 0 {
+                    self.profile_counts.push((pid.clone(), count));
+                }
                 self.profiles.insert(pid, SampleCallerProvenance { entries });
             }
         } else if let Some(inner) = line
@@ -202,7 +207,7 @@ impl PvcfHeaderProvenanceCollector {
     }
 
     fn into_sample_provenance(self, sample_names: &[String]) -> Vec<SampleCallerProvenance> {
-        if !self.profiles.is_empty() || !self.sample_profile_ids.is_empty() {
+        if !self.sample_profile_ids.is_empty() {
             sample_names
                 .iter()
                 .map(|name| {
@@ -213,6 +218,21 @@ impl PvcfHeaderProvenanceCollector {
                         .unwrap_or_default()
                 })
                 .collect()
+        } else if !self.profiles.is_empty() {
+            let mut out = Vec::with_capacity(sample_names.len());
+            for (pid, count) in &self.profile_counts {
+                let prov = self.profiles.get(pid).cloned().unwrap_or_default();
+                for _ in 0..*count {
+                    if out.len() == sample_names.len() {
+                        break;
+                    }
+                    out.push(prov.clone());
+                }
+            }
+            while out.len() < sample_names.len() {
+                out.push(SampleCallerProvenance::default());
+            }
+            out
         } else {
             let shared = SampleCallerProvenance {
                 entries: self.top_level_entries,
