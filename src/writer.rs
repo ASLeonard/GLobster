@@ -344,7 +344,7 @@ pub fn build_cohort_provenance_lines(
 
     if filter_config.emit_sample_headers {
         lines.push(format!(
-            "##META=<ID=InputProfile,Type=String,Number=1,Values=[{}]>",
+            "##META=<ID=InputProfile,Type=String,Number=1,Values=\"{}\">",
             profile_ids.join(", ")
         ));
         for ((sample_name, _), &p_idx) in samples.iter().zip(sample_profile_idx.iter()) {
@@ -374,7 +374,7 @@ pub fn format_vcf_header_with_metadata(
     if metadata.local_alleles {
         out.extend_from_slice(b"##fileformat=VCFv4.5\n");
     } else {
-        out.extend_from_slice(b"##fileformat=VCFv4.4\n");
+        out.extend_from_slice(b"##fileformat=VCFv4.2\n");
     }
     out.extend_from_slice(b"##source=GLobster\n");
     for line in &metadata.extra_header_lines {
@@ -2804,7 +2804,7 @@ mod tests {
             let mut decompressed = String::new();
             reader.read_to_string(&mut decompressed)?;
 
-            assert!(decompressed.contains("##fileformat=VCFv4.4\n"));
+            assert!(decompressed.contains("##fileformat=VCFv4.2\n"));
             assert!(decompressed.contains("##contig=<ID=chr1,length=100000>\n"));
             assert!(
                 decompressed.contains(
@@ -3555,7 +3555,7 @@ mod tests {
         };
         let lines_het = build_cohort_provenance_lines(&sample_provs, &cfg_with_samples);
         assert!(lines_het.iter().any(|l| {
-            l == "##META=<ID=InputProfile,Type=String,Number=1,Values=[P1, P2, P3]>"
+            l == "##META=<ID=InputProfile,Type=String,Number=1,Values=\"P1, P2, P3\">"
         }));
         assert!(lines_het.iter().any(|l| l == "##SAMPLE=<ID=S1,InputProfile=P1>"));
         assert!(lines_het.iter().any(|l| l == "##SAMPLE=<ID=S2,InputProfile=P2>"));
@@ -4284,13 +4284,13 @@ mod tests {
             "S_MISS".to_string(),
         ];
 
-        // 1. Default header stays VCFv4.4 with dense AD/VAF/PL and no LAA/LAD/LVAF/LPL
+        // 1. Default header stays VCFv4.2 with dense AD/VAF/PL and no LAA/LAD/LVAF/LPL
         let default_hdr = String::from_utf8(format_vcf_header_with_metadata(
             &contigs,
             &samples,
             &HeaderMetadata::default(),
         ))?;
-        assert!(default_hdr.starts_with("##fileformat=VCFv4.4\n"));
+        assert!(default_hdr.starts_with("##fileformat=VCFv4.2\n"));
         assert!(default_hdr.contains("##FORMAT=<ID=AD,Number=R"));
         assert!(!default_hdr.contains("##FORMAT=<ID=LAA"));
 

@@ -304,8 +304,8 @@ fn test_cli_synthetic_end_to_end_smoke() -> Result<()> {
     let (vcf_header, vcf_records) = read_vcf_gz_records(&vcf_out)?;
     assert_eq!(
         vcf_header.file_format(),
-        noodles::vcf::header::FileFormat::new(4, 4),
-        "default output must remain VCFv4.4 for compatibility"
+        noodles::vcf::header::FileFormat::new(4, 2),
+        "default output must be VCFv4.2 for downstream compatibility"
     );
     assert_eq!(
         vcf_header.sample_names().iter().map(String::as_str).collect::<Vec<_>>(),
@@ -522,7 +522,7 @@ fn test_cli_rnc_masking_rich_info_and_provenance() -> Result<()> {
     let mut vcf_sample_hdrs_raw = String::new();
     bgzf::io::Reader::new(File::open(&out_sample_hdrs)?).read_to_string(&mut vcf_sample_hdrs_raw)?;
     assert!(vcf_sample_hdrs_raw.contains("sample_headers=true"));
-    assert!(vcf_sample_hdrs_raw.contains("##META=<ID=InputProfile,Type=String,Number=1,Values=[P1, P2]>"));
+    assert!(vcf_sample_hdrs_raw.contains("##META=<ID=InputProfile,Type=String,Number=1,Values=\"P1, P2\">"));
     assert!(vcf_sample_hdrs_raw.contains("##SAMPLE=<ID=SYNTH_1,InputProfile=P1>"));
     assert!(vcf_sample_hdrs_raw.contains("##SAMPLE=<ID=SYNTH_2,InputProfile=P2>"));
 

@@ -184,7 +184,7 @@ struct Cli {
     #[arg(long = "id-mode", value_enum, default_value_t = CliVariantIdMode::Allele)]
     id_mode: CliVariantIdMode,
 
-    /// Emit VCF v4.5 Local Alleles (FORMAT/LAA, LAD, LVAF, LPL) instead of dense AD/VAF/PL (default: off, emits VCF v4.4).
+    /// Emit VCF v4.5 Local Alleles (FORMAT/LAA, LAD, LVAF, LPL) instead of dense AD/VAF/PL (default: off, emits VCF v4.2; VCF v4.5 requires compatible downstream tools such as bcftools 1.20+ or PLINK2).
     #[arg(long = "local-alleles")]
     local_alleles: bool,
 

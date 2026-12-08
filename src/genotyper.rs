@@ -315,7 +315,7 @@ pub struct FilterConfig {
     pub extra_info: ExtraInfoFlags,
     /// Variant `ID` formatting mode (`--id-mode`).
     pub id_mode: VariantIdMode,
-    /// Emit VCF v4.5 Local Alleles (`FORMAT/LAA`, `LAD`, `LVAF`, `LPL`) instead of dense `AD`/`VAF`/`PL` (`false` = default VCF v4.4).
+    /// Emit VCF v4.5 Local Alleles (`FORMAT/LAA`, `LAD`, `LVAF`, `LPL`) instead of dense `AD`/`VAF`/`PL` (`false` = default VCF v4.2).
     pub local_alleles: bool,
     /// Emit per-sample `##SAMPLE=<ID=...,InputProfile=...>` and `##META` header lines on heterogeneous cohorts (`false` by default).
     pub emit_sample_headers: bool,

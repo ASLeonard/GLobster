@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/ASLeonard/GLobster/actions/workflows/ci.yml/badge.svg)](https://github.com/ASLeonard/GLobster/actions/workflows/ci.yml)
 
-Fast, clean-room Rust merger for indexed **DeepVariant gVCFs** (`.g.vcf.gz`) into squared-off **VCF v4.4 / v4.5 / BCF v2.2** cohorts at 1,000+ whole-genome scale.
+Fast, clean-room Rust merger for indexed **DeepVariant gVCFs** (`.g.vcf.gz`) into squared-off **VCF v4.2 (default) / VCF v4.5 (`--local-alleles`) / BCF v2.2** cohorts at 1,000+ whole-genome scale.
 
 > **v0.8.0:** See [CHANGELOG.md](CHANGELOG.md) for release notes and recent performance updates.
 
