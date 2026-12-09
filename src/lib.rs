@@ -71,8 +71,9 @@ pub struct IoConfig {
     /// Per-sample sequential read buffer size in KiB (`None` = auto: 4096 KiB in stream mode,
     /// or stripe-aligned power-of-two in `64..=4096 KiB` when `memory_budget_bytes` is set; `64 KiB` in indexed mode).
     pub read_buffer_kb: Option<usize>,
-    /// Adaptive streaming I/O concurrency (`true` = start at `min(threads, samples)` and lazily spawn
-    /// additional readers up to `samples` while throughput improves; `false` = fixed `min(threads, samples)`).
+    /// Adaptive streaming I/O concurrency (`false` = default fixed `min(threads, samples)` ring readers;
+    /// `true` = opt-in dynamic scaling from `min(threads, samples)` up to `2 * min(threads, samples)`
+    /// while bounded by wall-clock throughput and stepping down on sustained congestion).
     pub adaptive_io: bool,
     /// Per-sample asynchronous read-ahead ring buffer depth in blocks of `read_buffer_kb`
     /// (`None` = auto: `1` block in stream mode, or scaled within `memory_budget_bytes` when set; `Some(0)` = indexed path).
@@ -86,7 +87,7 @@ impl Default for IoConfig {
         Self {
             mode: IoMode::Auto,
             read_buffer_kb: None,
-            adaptive_io: true,
+            adaptive_io: false,
             read_ahead_blocks: None,
             compression_level: DEFAULT_BGZF_COMPRESSION_LEVEL,
         }
@@ -833,6 +834,13 @@ enum AdaptiveIoAction {
         probe_bps: f64,
         cooldown: usize,
     },
+    StepDown {
+        from: usize,
+        to: usize,
+        baseline_bps: f64,
+        best_bps: f64,
+        cooldown: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -860,8 +868,10 @@ enum AdaptiveIoPhase {
 #[derive(Debug, Clone)]
 struct AdaptiveIoController {
     enabled: bool,
+    initial_limit: usize,
     cur_limit: usize,
     max_limit: usize,
+    best_bps: f64,
     step: usize,
     revert_streak: u32,
     phase: AdaptiveIoPhase,
@@ -876,17 +886,21 @@ impl AdaptiveIoController {
     const PROBE_SETTLE_BATCHES: usize = 1;
     const PROBE_BATCHES: usize = 4;
     const PROBE_GAIN_RATIO: f64 = 1.08;
+    const CONGESTION_STEP_DOWN_RATIO: f64 = 0.70;
     const KEEP_COOLDOWN: usize = 2;
     const REVERT_COOLDOWN: usize = 32;
     const MAX_REVERT_BACKOFF_SHIFT: u32 = 3;
     const DEFAULT_STEP: usize = 8;
 
     fn new(enabled: bool, initial_limit: usize, max_limit: usize) -> Self {
+        let initial_limit = initial_limit.max(1);
         let max_limit = max_limit.max(initial_limit);
         Self {
             enabled: enabled && max_limit > initial_limit,
+            initial_limit,
             cur_limit: initial_limit,
             max_limit,
+            best_bps: 0.0,
             step: Self::DEFAULT_STEP,
             revert_streak: 0,
             phase: AdaptiveIoPhase::Monitoring { stall_streak: 0 },
@@ -895,6 +909,7 @@ impl AdaptiveIoController {
 
     fn clamp_spawn_ceiling(&mut self, actual: usize, prev: usize) {
         self.max_limit = actual.max(1);
+        self.initial_limit = self.initial_limit.min(self.max_limit);
         self.cur_limit = actual.min(self.max_limit);
         if actual <= prev {
             self.phase = AdaptiveIoPhase::Monitoring { stall_streak: 0 };
@@ -912,11 +927,16 @@ impl AdaptiveIoController {
 
         let valid_io = reader_stats.pread_calls >= Self::MIN_PREAD_CALLS
             && reader_stats.pread_ns > 0
-            && reader_stats.pread_bytes > 0;
+            && reader_stats.pread_bytes > 0
+            && stats.counters.pread_calls >= Self::MIN_PREAD_CALLS
+            && stats.counters.pread_bytes > 0
+            && stats.ingest_wall_secs > 0.0;
         let effective_bps = if valid_io {
-            (self.cur_limit as f64)
+            let wall_bps = (stats.counters.pread_bytes as f64) / stats.ingest_wall_secs;
+            let littles_law_bps = (self.cur_limit as f64)
                 * (reader_stats.pread_bytes as f64)
-                / (reader_stats.pread_ns as f64 / 1e9)
+                / (reader_stats.pread_ns as f64 / 1e9);
+            wall_bps.min(littles_law_bps)
         } else {
             0.0
         };
@@ -931,7 +951,7 @@ impl AdaptiveIoController {
 
         match &mut self.phase {
             AdaptiveIoPhase::Monitoring { stall_streak } => {
-                if self.cur_limit >= self.max_limit {
+                if self.cur_limit >= self.max_limit && self.cur_limit <= self.initial_limit {
                     *stall_streak = 0;
                     return AdaptiveIoAction::None;
                 }
@@ -971,6 +991,32 @@ impl AdaptiveIoController {
                 }
                 let baseline_bps = *bps_sum / (*count as f64);
                 let prev_limit = self.cur_limit;
+                if self.cur_limit > self.initial_limit
+                    && self.best_bps > 0.0
+                    && baseline_bps < self.best_bps * Self::CONGESTION_STEP_DOWN_RATIO
+                {
+                    let next_limit = self
+                        .cur_limit
+                        .saturating_sub(self.step)
+                        .max(self.initial_limit);
+                    self.cur_limit = next_limit;
+                    self.revert_streak = 0;
+                    self.phase = AdaptiveIoPhase::Cooldown {
+                        remaining: Self::REVERT_COOLDOWN,
+                    };
+                    return AdaptiveIoAction::StepDown {
+                        from: prev_limit,
+                        to: next_limit,
+                        baseline_bps,
+                        best_bps: self.best_bps,
+                        cooldown: Self::REVERT_COOLDOWN,
+                    };
+                }
+                self.best_bps = self.best_bps.max(baseline_bps);
+                if self.cur_limit >= self.max_limit {
+                    self.phase = AdaptiveIoPhase::Monitoring { stall_streak: 0 };
+                    return AdaptiveIoAction::None;
+                }
                 let next_limit = (self.cur_limit + self.step).min(self.max_limit);
                 self.cur_limit = next_limit;
                 self.phase = AdaptiveIoPhase::Probing {
@@ -1008,8 +1054,10 @@ impl AdaptiveIoController {
                 let base = *baseline_bps;
                 let prev = *prev_limit;
                 let probe_bps = *probe_bps_sum / (*probe_count as f64);
-                if probe_bps >= base * Self::PROBE_GAIN_RATIO {
+                let required_bps = base.max(self.best_bps) * Self::PROBE_GAIN_RATIO;
+                if probe_bps >= required_bps {
                     let limit = self.cur_limit;
+                    self.best_bps = self.best_bps.max(probe_bps);
                     self.revert_streak = 0;
                     self.phase = AdaptiveIoPhase::Cooldown {
                         remaining: Self::KEEP_COOLDOWN,
@@ -1124,6 +1172,28 @@ fn apply_adaptive_io_observation(
                     to,
                     probe_bps / (1024.0 * 1024.0),
                     baseline_bps / (1024.0 * 1024.0),
+                    cooldown,
+                );
+            }
+        }
+        AdaptiveIoAction::StepDown {
+            from,
+            to,
+            baseline_bps,
+            best_bps,
+            cooldown,
+        } => {
+            if let Some(r) = ring {
+                r.set_active_reader_limit(to);
+            }
+            if verbose {
+                eprintln!(
+                    "[globster] [batch {}] Adaptive I/O: stepping down {} -> {} (congested {:.0} vs best {:.0} MiB/s; cooldown {} batches)",
+                    batch_idx + 1,
+                    from,
+                    to,
+                    baseline_bps / (1024.0 * 1024.0),
+                    best_bps / (1024.0 * 1024.0),
                     cooldown,
                 );
             }
@@ -1979,7 +2049,10 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let (ring_prefetcher, reader_bounds) = if use_ring {
         let initial_readers = num_threads.min(num_samples).max(1);
         let max_readers = if config.io_config.adaptive_io {
-            num_samples.max(initial_readers)
+            initial_readers
+                .saturating_mul(2)
+                .min(num_samples)
+                .max(initial_readers)
         } else {
             initial_readers
         };
@@ -4840,12 +4913,12 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
     fn test_adaptive_io_controller_unbiased_baseline_and_transient_abort() {
         let mk_obs = |bps_mib_s: f64, limit: usize, wait_ms: u64, task_sum_ms: u64| {
             let pread_bytes = 300 * 1024 * 1024u64;
-            let pread_ns =
-                (((limit as f64) * (pread_bytes as f64)) / (bps_mib_s * 1024.0 * 1024.0) * 1e9)
-                    .round() as u64;
+            let bps_bytes_s = bps_mib_s * 1024.0 * 1024.0;
+            let pread_ns = (((limit as f64) * (pread_bytes as f64)) / bps_bytes_s * 1e9).round()
+                as u64;
             (
                 BatchIngestStats {
-                    ingest_wall_secs: 0.2,
+                    ingest_wall_secs: (pread_bytes as f64) / bps_bytes_s,
                     counters: IoCounters {
                         pread_calls: 100,
                         pread_bytes,
@@ -4938,6 +5011,172 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
         ctrl.clamp_spawn_ceiling(40, 40);
         for _ in 0..8 {
             assert_eq!(ctrl.observe_batch(&base_stall_s, base_stall_r), AdaptiveIoAction::None);
+        }
+    }
+
+    #[test]
+    fn test_adaptive_io_controller_no_dip_ratchet_no_limit_inflation_and_step_down() {
+        let mk_obs = |wall_mib_s: f64, littles_mib_s: f64, limit: usize, wait_ms: u64| {
+            let pread_bytes = 300 * 1024 * 1024u64;
+            let pread_ns = (((limit as f64) * (pread_bytes as f64))
+                / (littles_mib_s * 1024.0 * 1024.0)
+                * 1e9)
+                .round() as u64;
+            (
+                BatchIngestStats {
+                    ingest_wall_secs: (pread_bytes as f64) / (wall_mib_s * 1024.0 * 1024.0),
+                    counters: IoCounters {
+                        pread_calls: 100,
+                        pread_bytes,
+                        pread_ns,
+                        wait_ns: wait_ms * 1_000_000,
+                        io_stall_ns: wait_ms * 1_000_000,
+                        seeks: 0,
+                    },
+                    task_total_ns_sum: 4_000 * 1_000_000,
+                    task_p50_ms: 2.0,
+                    task_p95_ms: 5.0,
+                    task_max_ms: 50.0,
+                    slowest_sample_name: String::from("S0"),
+                    slowest_sample_stall_ms: wait_ms as f64,
+                    slowest_sample_pread_ms: pread_ns as f64 / 1e6,
+                    transpose_ms: 0.5,
+                },
+                RingReaderStats {
+                    pread_calls: 100,
+                    pread_bytes,
+                    pread_ns,
+                },
+            )
+        };
+
+        // 1. cur_limit multiplier inflation cannot fake throughput gain when wall-clock throughput is flat
+        let mut ctrl_inflate = AdaptiveIoController::new(true, 32, 64);
+        let (s32, r32) = mk_obs(1000.0, 1000.0, 32, 400);
+        for _ in 0..6 {
+            assert_eq!(ctrl_inflate.observe_batch(&s32, r32), AdaptiveIoAction::None);
+        }
+        assert!(matches!(
+            ctrl_inflate.observe_batch(&s32, r32),
+            AdaptiveIoAction::StepUp {
+                from: 32,
+                to: 40,
+                ..
+            }
+        ));
+        // Little's Law looks 25% higher due to cur_limit=40, but real wall_mib_s stays flat at 1000
+        let (s40_flat, r40_flat) = mk_obs(1000.0, 1250.0, 40, 400);
+        for _ in 0..4 {
+            assert_eq!(
+                ctrl_inflate.observe_batch(&s40_flat, r40_flat),
+                AdaptiveIoAction::None
+            );
+        }
+        assert!(matches!(
+            ctrl_inflate.observe_batch(&s40_flat, r40_flat),
+            AdaptiveIoAction::Revert {
+                from: 40,
+                to: 32,
+                ..
+            }
+        ));
+
+        // 2. Dip-recovery ratchet prevention (`best_bps` high-watermark) + congestion StepDown
+        let mut ctrl = AdaptiveIoController::new(true, 32, 48);
+        let (s32_base, r32_base) = mk_obs(1400.0, 1400.0, 32, 400);
+        for _ in 0..6 {
+            assert_eq!(ctrl.observe_batch(&s32_base, r32_base), AdaptiveIoAction::None);
+        }
+        assert!(matches!(
+            ctrl.observe_batch(&s32_base, r32_base),
+            AdaptiveIoAction::StepUp {
+                from: 32,
+                to: 40,
+                ..
+            }
+        ));
+        let (s40_good, r40_good) = mk_obs(1600.0, 1600.0, 40, 400);
+        for _ in 0..4 {
+            assert_eq!(ctrl.observe_batch(&s40_good, r40_good), AdaptiveIoAction::None);
+        }
+        assert!(matches!(
+            ctrl.observe_batch(&s40_good, r40_good),
+            AdaptiveIoAction::Keep { limit: 40, .. }
+        ));
+        for _ in 0..2 {
+            assert_eq!(ctrl.observe_batch(&s40_good, r40_good), AdaptiveIoAction::None);
+        }
+
+        // Transient dip to 1200 MiB/s (still >= 0.70 * 1600 so no StepDown) triggers StepUp 40->48,
+        // then "recovers" only to 1350 MiB/s (+12.5% above 1200, but below 1.08 * best_bps=1600) => Revert!
+        let (s40_dip, r40_dip) = mk_obs(1200.0, 1200.0, 40, 400);
+        for _ in 0..6 {
+            assert_eq!(ctrl.observe_batch(&s40_dip, r40_dip), AdaptiveIoAction::None);
+        }
+        assert!(matches!(
+            ctrl.observe_batch(&s40_dip, r40_dip),
+            AdaptiveIoAction::StepUp {
+                from: 40,
+                to: 48,
+                ..
+            }
+        ));
+        let (s48_recov, r48_recov) = mk_obs(1350.0, 1350.0, 48, 400);
+        for _ in 0..4 {
+            assert_eq!(ctrl.observe_batch(&s48_recov, r48_recov), AdaptiveIoAction::None);
+        }
+        assert!(matches!(
+            ctrl.observe_batch(&s48_recov, r48_recov),
+            AdaptiveIoAction::Revert {
+                from: 48,
+                to: 40,
+                ..
+            }
+        ));
+
+        // 3. Genuine gain to 1800 MiB/s reaches max_limit=48, then severe congestion (1000 < 0.70*1800) steps down 48->40
+        for _ in 0..32 {
+            assert_eq!(ctrl.observe_batch(&s40_good, r40_good), AdaptiveIoAction::None);
+        }
+        for _ in 0..6 {
+            assert_eq!(ctrl.observe_batch(&s40_good, r40_good), AdaptiveIoAction::None);
+        }
+        assert!(matches!(
+            ctrl.observe_batch(&s40_good, r40_good),
+            AdaptiveIoAction::StepUp {
+                from: 40,
+                to: 48,
+                ..
+            }
+        ));
+        let (s48_fast, r48_fast) = mk_obs(1800.0, 1800.0, 48, 400);
+        for _ in 0..4 {
+            assert_eq!(ctrl.observe_batch(&s48_fast, r48_fast), AdaptiveIoAction::None);
+        }
+        assert!(matches!(
+            ctrl.observe_batch(&s48_fast, r48_fast),
+            AdaptiveIoAction::Keep { limit: 48, .. }
+        ));
+        for _ in 0..2 {
+            assert_eq!(ctrl.observe_batch(&s48_fast, r48_fast), AdaptiveIoAction::None);
+        }
+
+        // Now at max_limit=48; sustained congestion at 1000 MiB/s triggers StepDown 48 -> 40!
+        let (s48_cong, r48_cong) = mk_obs(1000.0, 1000.0, 48, 400);
+        for _ in 0..6 {
+            assert_eq!(ctrl.observe_batch(&s48_cong, r48_cong), AdaptiveIoAction::None);
+        }
+        match ctrl.observe_batch(&s48_cong, r48_cong) {
+            AdaptiveIoAction::StepDown {
+                from,
+                to,
+                cooldown,
+                ..
+            } => {
+                assert_eq!((from, to), (48, 40));
+                assert_eq!(cooldown, 32);
+            }
+            other => panic!("expected StepDown 48->40, got {other:?}"),
         }
     }
 
@@ -5040,7 +5279,7 @@ MemAvailable:   45678900 kB
             stream_stats.total_variant_sites
         );
         assert!(idx_stats.total_variant_sites > 0);
-        assert!(IoConfig::default().adaptive_io);
+        assert!(!IoConfig::default().adaptive_io);
 
         Ok(())
     }

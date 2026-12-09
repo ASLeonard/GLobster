@@ -769,8 +769,9 @@ fn cli_adaptive_io_compression_level_zero_and_vcf_rejection() -> Result<()> {
         format!("{}\n{}\n{}\n", g1.display(), g2.display(), g3.display()),
     )?;
 
-    // 1. Adaptive I/O is ON by default (`2..3 (adaptive)` with 3 samples, -t 2) and disabled via `--no-adaptive-io`
-    let default_out = dir.path().join("default_adaptive.vcf.gz");
+    // 1. Adaptive I/O is OFF by default (`2` readers with 3 samples, -t 2), opt-in via `--adaptive-io` (`2..3 (adaptive)`), and `--no-adaptive-io` remains accepted
+    let default_out = dir.path().join("default_fixed.vcf.gz");
+    let adapt_out = dir.path().join("opt_in_adaptive.vcf.gz");
     let no_adapt_out = dir.path().join("no_adaptive.vcf.gz");
     let z0_out = dir.path().join("level0.vcf.gz");
 
@@ -789,8 +790,28 @@ fn cli_adaptive_io_compression_level_zero_and_vcf_rejection() -> Result<()> {
     assert!(out_default.status.success());
     let stderr_default = String::from_utf8_lossy(&out_default.stderr);
     assert!(
-        stderr_default.contains("(adaptive)"),
-        "expected default -v run to enable adaptive I/O, got:\n{stderr_default}"
+        !stderr_default.contains("(adaptive)"),
+        "expected default -v run to disable adaptive I/O, got:\n{stderr_default}"
+    );
+
+    let out_adapt = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "-L",
+            list_path.to_str().unwrap(),
+            "-t",
+            "2",
+            "-v",
+            "--adaptive-io",
+            "-o",
+            adapt_out.to_str().unwrap(),
+        ])
+        .output()
+        .context("failed running globster --adaptive-io")?;
+    assert!(out_adapt.status.success());
+    let stderr_adapt = String::from_utf8_lossy(&out_adapt.stderr);
+    assert!(
+        stderr_adapt.contains("(adaptive)"),
+        "expected --adaptive-io to enable adaptive I/O, got:\n{stderr_adapt}"
     );
 
     let out_no_adapt = Command::new(env!("CARGO_BIN_EXE_globster"))

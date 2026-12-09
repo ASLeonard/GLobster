@@ -228,7 +228,11 @@ struct Cli {
     #[arg(long = "read-buffer-kb", value_name = "KIB")]
     read_buffer_kb: Option<usize>,
 
-    /// Disable adaptive streaming I/O concurrency (keep fixed `-t` background readers instead of scaling up on throughput gains).
+    /// Enable adaptive streaming I/O concurrency (scales background readers above `min(threads, samples)` on sustained throughput gains; default: off).
+    #[arg(long = "adaptive-io", conflicts_with = "no_adaptive_io")]
+    adaptive_io: bool,
+
+    /// Explicitly pin background streaming readers to `min(threads, samples)` (default; retained for compatibility).
     #[arg(long = "no-adaptive-io")]
     no_adaptive_io: bool,
 
@@ -374,7 +378,7 @@ fn main() -> Result<()> {
         io_config: IoConfig {
             mode: cli.io_mode.into(),
             read_buffer_kb: cli.read_buffer_kb,
-            adaptive_io: !cli.no_adaptive_io,
+            adaptive_io: cli.adaptive_io && !cli.no_adaptive_io,
             read_ahead_blocks: cli.read_ahead_blocks,
             compression_level: cli.compression_level,
         },
@@ -657,6 +661,7 @@ mod tests {
         let cli_default = Cli::parse_from(["globster", "/tmp/a.g.vcf.gz", "-o", "out.vcf.gz"]);
         assert_eq!(cli_default.io_mode, CliIoMode::Auto);
         assert_eq!(cli_default.read_buffer_kb, None);
+        assert!(!cli_default.adaptive_io);
         assert!(!cli_default.no_adaptive_io);
         assert_eq!(cli_default.read_ahead_blocks, None);
         assert_eq!(cli_default.compression_level, 4);
@@ -696,6 +701,22 @@ mod tests {
             "6",
         ]);
         assert_eq!(cli_alias.compression_level, 6);
+
+        let cli_adaptive =
+            Cli::parse_from(["globster", "/tmp/a.g.vcf.gz", "-o", "out.bcf", "--adaptive-io"]);
+        assert!(cli_adaptive.adaptive_io);
+        assert!(!cli_adaptive.no_adaptive_io);
+        assert!(
+            Cli::try_parse_from([
+                "globster",
+                "/tmp/a.g.vcf.gz",
+                "-o",
+                "out.bcf",
+                "--adaptive-io",
+                "--no-adaptive-io",
+            ])
+            .is_err()
+        );
 
         for removed in [
             vec!["globster", "/tmp/a.g.vcf.gz", "-o", "out.bcf", "--io-threads", "8"],
@@ -745,7 +766,6 @@ mod tests {
                 "--bgzf-decoder",
                 "sirocco",
             ],
-            vec!["globster", "/tmp/a.g.vcf.gz", "-o", "out.bcf", "--adaptive-io"],
             vec![
                 "globster",
                 "/tmp/a.g.vcf.gz",
