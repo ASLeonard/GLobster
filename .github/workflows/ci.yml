@@ -39,3 +39,16 @@ jobs:
 
       - name: Run synthetic data CLI test (release)
         run: cargo test --locked --release --test cli_synthetic -- --nocapture
+
+  docker-smoke:
+    name: Docker Build Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t globster:ci .
+
+      - name: Smoke test binary in container
+        run: docker run --rm globster:ci globster --version

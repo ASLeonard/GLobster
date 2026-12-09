@@ -1,0 +1,10 @@
+.git
+.github
+target
+test_data
+full_data
+assets
+docs
+tests
+*.swp
+.DS_Store
