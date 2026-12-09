@@ -1440,6 +1440,25 @@ fn should_run_in_cur_buffered_wave(slot_ready_or_done: bool, cur_rem_bytes: usiz
     slot_ready_or_done || cur_rem_bytes > 0
 }
 
+#[inline]
+fn ingest_pool_thread_count(num_threads: usize, num_samples: usize, use_stream: bool) -> usize {
+    if use_stream {
+        num_threads.min(num_samples.max(1))
+    } else {
+        num_threads
+    }
+    .max(1)
+}
+
+fn build_ingest_thread_pool(
+    num_threads: usize,
+) -> std::result::Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads.max(1))
+        .thread_name(|i| format!("globster-ing-{i}"))
+        .build()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ingest_batch_in_memory<'a>(
     batch_idx: usize,
@@ -1976,6 +1995,23 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         (None, None)
     };
 
+    let ingest_threads = ingest_pool_thread_count(num_threads, num_samples, use_stream);
+    let ingest_pool = if batches.is_empty() {
+        None
+    } else {
+        match build_ingest_thread_pool(ingest_threads) {
+            Ok(pool) => Some(pool),
+            Err(err) => {
+                if config.verbose {
+                    eprintln!(
+                        "[globster] Warning: failed spawning dedicated ingest pool ({ingest_threads} threads: {err}); falling back to shared Rayon pool"
+                    );
+                }
+                None
+            }
+        }
+    };
+
     if config.verbose {
         let cached_fds = cohort.samples.iter().filter(|s| s.file.is_some()).count();
         if let Some(reason) = stream_fallback_reason {
@@ -1996,6 +2032,11 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             (true, Some((init, _)), _) => format!("{init}"),
             _ => format!("{num_threads} (shared)"),
         };
+        let ingest_pool_desc = if ingest_pool.is_some() {
+            ingest_threads.to_string()
+        } else {
+            String::from("shared")
+        };
         let ring_desc = if use_ring {
             format!("{read_ahead_blocks}x{}KiB", buf_cap / 1024)
         } else {
@@ -2013,7 +2054,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             }
         }
         eprintln!(
-            "[globster] Planned {} batch(es) across {} macro-region(s) (max {} windows/batch, window={} bp) | io_mode={}, buf={} KiB, io_readers={}, ring={}, zlevel={}{}",
+            "[globster] Planned {} batch(es) across {} macro-region(s) (max {} windows/batch, window={} bp) | io_mode={}, buf={} KiB, io_readers={}, ingest_pool={}, ring={}, zlevel={}{}",
             total_batches,
             macro_regions.len(),
             max_batch_windows,
@@ -2021,6 +2062,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             if use_stream { "stream" } else { "indexed" },
             buf_cap / 1024,
             io_desc,
+            ingest_pool_desc,
             ring_desc,
             config.io_config.compression_level,
             extra_flags,
@@ -2416,21 +2458,28 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                     let next_batch_windows = batches_ref
                         .get(batch_idx + 1)
                         .map_or(0, |next| batch_window_count(next));
-                    if let Some(ingested) = ingest_batch_in_memory(
-                        batch_idx,
-                        batch_regions,
-                        samples_ref,
-                        sample_names_ref,
-                        contig_ranks_ref,
-                        ploidy_ref,
-                        split_large_regions,
-                        buf_cap,
-                        ring_ref,
-                        streams.as_mut(),
-                        Some(&mut sample_ewma_ns),
-                        Some(&mut sample_ewma_bytes_per_win),
-                        next_batch_windows,
-                    )? {
+                    let mut run_ingest = || {
+                        ingest_batch_in_memory(
+                            batch_idx,
+                            batch_regions,
+                            samples_ref,
+                            sample_names_ref,
+                            contig_ranks_ref,
+                            ploidy_ref,
+                            split_large_regions,
+                            buf_cap,
+                            ring_ref,
+                            streams.as_mut(),
+                            Some(&mut sample_ewma_ns),
+                            Some(&mut sample_ewma_bytes_per_win),
+                            next_batch_windows,
+                        )
+                    };
+                    let maybe_ingested = match ingest_pool.as_ref() {
+                        Some(pool) => pool.install(run_ingest),
+                        None => run_ingest(),
+                    }?;
+                    if let Some(ingested) = maybe_ingested {
                         apply_adaptive_io_observation(
                             &mut adaptive_io,
                             ring_ref,
@@ -5337,5 +5386,55 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
         assert!(!large.should_log_at(50, 1000, 5.1, t0 + std::time::Duration::from_secs(11)));
         assert!(large.should_log_at(51, 1000, 5.2, t0 + std::time::Duration::from_secs(19)));
         assert!(large.should_log_at(999, 1000, 100.0, t0 + std::time::Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn test_dedicated_ingest_pool_sizing_and_nonblocking_global_pool() {
+        use std::sync::{Arc, Barrier};
+
+        assert_eq!(ingest_pool_thread_count(40, 200, true), 40);
+        assert_eq!(ingest_pool_thread_count(40, 12, true), 12);
+        assert_eq!(ingest_pool_thread_count(40, 0, true), 1);
+        assert_eq!(ingest_pool_thread_count(40, 12, false), 40);
+        assert_eq!(ingest_pool_thread_count(0, 12, false), 1);
+
+        let pool = build_ingest_thread_pool(2).expect("ingest test pool");
+        let thread_names: Vec<Option<String>> = pool.install(|| {
+            (0..2)
+                .into_par_iter()
+                .with_max_len(1)
+                .map(|_| std::thread::current().name().map(str::to_owned))
+                .collect()
+        });
+        assert!(
+            thread_names
+                .iter()
+                .all(|n| n.as_deref().is_some_and(|s| s.starts_with("globster-ing-"))),
+            "unexpected thread names: {thread_names:?}"
+        );
+
+        // Park every thread in `ingest_pool` while running parallel work on the global Rayon pool.
+        let parked_ready = Arc::new(Barrier::new(3));
+        let release_ingest = Arc::new(Barrier::new(3));
+        std::thread::scope(|s| {
+            let pr = Arc::clone(&parked_ready);
+            let ri = Arc::clone(&release_ingest);
+            s.spawn(move || {
+                pool.install(|| {
+                    (0..2)
+                        .into_par_iter()
+                        .with_max_len(1)
+                        .for_each(|_| {
+                            pr.wait();
+                            ri.wait();
+                        });
+                });
+            });
+
+            parked_ready.wait();
+            let sum: usize = (0..64).into_par_iter().map(|i| i + 1).sum();
+            assert_eq!(sum, (64 * 65) / 2);
+            release_ingest.wait();
+        });
     }
 }
