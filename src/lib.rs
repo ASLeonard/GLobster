@@ -34,8 +34,9 @@ use crate::index::{
 };
 use crate::ploidy::{ContigPloidyContext, PloidyConfig};
 use crate::pvcf::{
-    BasePvcfDataset, classify_window_dirty_intervals, read_pvcf_macro_region,
-    synthesize_existing_sample_window_buffer, update_clean_sites_with_new_samples,
+    BasePvcfDataset, classify_window_dirty_intervals, preserve_base_pvcf_uncalled_alts,
+    read_pvcf_macro_region, synthesize_existing_sample_window_buffer,
+    update_clean_sites_with_new_samples,
 };
 use crate::schema::PackedWindowBuffer;
 use crate::unifier::{UnifiedWindow, unify_window_sites_with_carriers};
@@ -1915,6 +1916,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         ),
         extra_info: config.filter_config.extra_info,
         emit_rnc: config.filter_config.emit_rnc,
+        local_alleles: config.filter_config.local_alleles,
     };
     let mut vcf_writer = CohortVcfWriter::create_with_metadata(
         &config.output_vcf,
@@ -2685,6 +2687,7 @@ fn run_pvcf_update_pipeline(
         ),
         extra_info: config.filter_config.extra_info,
         emit_rnc: config.filter_config.emit_rnc,
+        local_alleles: config.filter_config.local_alleles,
     };
     let mut vcf_writer = CohortVcfWriter::create_with_metadata(
         &config.output_vcf,
@@ -2890,9 +2893,10 @@ fn run_pvcf_update_pipeline(
 
         // Phase 4: Parallel Micro-Window clean update + dirty re-genotyping + BGZF compression
         let t_geno = Instant::now();
-        let dict = crate::writer::BcfStringMap::new(
+        let dict = crate::writer::BcfStringMap::new_with_local_alleles(
             config.filter_config.extra_info,
             config.filter_config.emit_rnc,
+            config.filter_config.local_alleles,
         );
         let build_window_records = |w_idx: usize| -> Result<Vec<MergedSiteRecord>> {
             let win_id = start_win + (w_idx as u32);
@@ -2923,8 +2927,10 @@ fn run_pvcf_update_pipeline(
                 Vec::new()
             } else {
                 let mut sample_buffers = dirty_existing[w_idx].clone();
+                let mut any_synthesized_existing = false;
                 for (s_idx, gvcf_opt) in existing_gvcfs.iter().enumerate() {
                     if gvcf_opt.is_none() {
+                        any_synthesized_existing = true;
                         sample_buffers[s_idx] = synthesize_existing_sample_window_buffer(
                             &pvcf_data.window_records[w_idx],
                             &pvcf_data.spanning_records[w_idx],
@@ -2945,6 +2951,9 @@ fn run_pvcf_update_pipeline(
                     &config.filter_config,
                     &aggregator,
                 );
+                if any_synthesized_existing {
+                    preserve_base_pvcf_uncalled_alts(&mut recs, &pvcf_data.window_records[w_idx]);
+                }
                 if let Some(targets) = win_targets.as_deref() {
                     recs.retain(|r| {
                         overlaps_sorted_intervals(targets, r.site.pos, r.site.end_pos())
@@ -3563,7 +3572,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
         // - pos=1000: PASS phased site (0|1 with PS=950 in S1 and uncalled candidate T, RefBlock with DP=29, MIN_DP=25 in S2) -> FILTER=PASS, DP=59, UNCALLED=T
         // - pos=2000: LowQual variant call (QUAL=12, DP=10, NS=2, AN=4, AC=1, AF=0.25) -> FILTER=LowQual;LowDP, S1 FT=LowQual
         // - pos=3000: PASS variant record with GT=0/0 (AC=0 across cohort) -> FILTER=RefCall
-        // - pos=3400: PacBio homopolymer stutter indel (REF=C, ALT=CA,CAA,<*> with GT=0/1 in S1) -> FILTER=Homopolymer, ALT=CA, UNCALLED=CAA
+        // - pos=3400: PacBio homopolymer stutter indel (REF=C, ALT=CA,CAA,<*> with GT=1/2 in S1) -> FILTER=Homopolymer, ALT=CA,CAA
         // - pos=4000: PASS variant in S1 (QUAL=50, DP=30), S2 missing (NS=1/2 = 0.5 < 0.8) -> FILTER=LowCallRate
         let s1_vcf = "\
 ##fileformat=VCFv4.2
@@ -3572,7 +3581,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
 chr1\t1000\t.\tA\tG,T,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL:PS\t0|1:50:30:15,15,0,0:0.5,0,0:600,0,580,610,605,900,650,620,910,990:950
 chr1\t2000\t.\tC\tT,<*>\t12.0\tLowQual\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:12:5:3,2,0:0.4,0:120,0,100,140,130,300
 chr1\t3000\t.\tG\tA,<*>\t25.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/0:25:20:20,0,0:0,0:0,25,250,30,260,300
-chr1\t3400\t.\tC\tCA,CAA,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:40:24:11,10,3,0:0.4167,0.125,0:380,0,350,390,370,700,420,400,720,990
+chr1\t3400\t.\tC\tCA,CAA,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/2:40:24:4,10,10,0:0.4167,0.4167,0:380,350,360,370,0,340,420,400,410,990
 chr1\t4000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:500,0,480,550,520,990
 ";
 
@@ -3690,7 +3699,7 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
         );
         assert_eq!(
             lines[3],
-            "chr1\t3400\tchr1_3400_C_CA\tC\tCA\t45.0\tHomopolymer\tDP=46;NS=2;AN=4;AC=1;AF=0.25;AQ=380;UNCALLED=CAA\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t0/1:40:24:.:11,10:0.4167:380,0,350:PASS\t0/0:40:22:22:.:.:0,40,400:PASS"
+            "chr1\t3400\tchr1_3400_C_CA;chr1_3400_C_CAA\tC\tCA,CAA\t45.0\tHomopolymer\tDP=46;NS=2;AN=4;AC=1,1;AF=0.25,0.25;AQ=340,350\tGT:GQ:DP:MIN_DP:AD:VAF:PL:FT\t1/2:40:24:.:4,10,10:0.4167,0.4167:380,350,360,370,0,340:PASS\t0/0:40:22:22:.:.:0,40,400,40,400,400:PASS"
         );
         assert_eq!(
             lines[4],
@@ -3721,7 +3730,7 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
         );
         assert!(
             bcf_lines[3].starts_with(
-                "chr1\t3400\tchr1_3400_C_CA\tC\tCA\t45\tHomopolymer\tDP=46;NS=2;AN=4;AC=1;AF=0.25;AQ=380;UNCALLED=CAA\t"
+                "chr1\t3400\tchr1_3400_C_CA;chr1_3400_C_CAA\tC\tCA,CAA\t45\tHomopolymer\tDP=46;NS=2;AN=4;AC=1,1;AF=0.25,0.25;AQ=340,350\t"
             )
         );
         assert!(
@@ -5193,6 +5202,41 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
         }
 
         // Phase 2: Incremental --pVCF update adding S3 (DV 1.10.0) in both VCF and BCF
+        // (a) Default emit_sample_headers=false omits ##SAMPLE/##META while keeping ##GLobster_input_profile counts
+        let upd_default_vcf = dir.path().join("upd_default.vcf.gz");
+        let upd_default_bcf = dir.path().join("upd_default.bcf");
+        for (base_in, upd_out) in [(&base_vcf, &upd_default_vcf), (&base_bcf, &upd_default_bcf)] {
+            let cfg = MergeConfig {
+                base_pvcf: Some(base_in.clone()),
+                input_gvcfs: vec![s3_path.clone()],
+                output_vcf: upd_out.clone(),
+                filter_config: filter_cfg,
+                ..MergeConfig::default()
+            };
+            run_merge_pipeline(&cfg)?;
+        }
+        {
+            let mut raw = String::new();
+            bgzf::io::Reader::new(std::fs::File::open(&upd_default_vcf)?).read_to_string(&mut raw)?;
+            assert!(!raw.contains("##DeepVariant_version="));
+            assert!(raw.contains("##GLobster_input_profile=<ID=P1,Count=2,DeepVariant_version=\"1.9.0\",reference=\"GRCh38.fa\">"));
+            assert!(raw.contains("##GLobster_input_profile=<ID=P2,Count=1,DeepVariant_version=\"1.10.0\",reference=\"GRCh38.fa\">"));
+            assert!(!raw.contains("##META=<ID=InputProfile"));
+            assert!(!raw.contains("##SAMPLE=<ID="));
+            for p in [&upd_default_vcf, &upd_default_bcf] {
+                let pvcf_ds = crate::pvcf::BasePvcfDataset::load(p)?;
+                assert_eq!(pvcf_ds.sample_provenance.len(), 3);
+                assert_eq!(pvcf_ds.sample_provenance[0].get("DeepVariant_version"), Some("1.9.0"));
+                assert_eq!(pvcf_ds.sample_provenance[1].get("DeepVariant_version"), Some("1.9.0"));
+                assert_eq!(pvcf_ds.sample_provenance[2].get("DeepVariant_version"), Some("1.10.0"));
+            }
+        }
+
+        // (b) Opt-in emit_sample_headers=true emits ##META and per-sample ##SAMPLE lines
+        let filter_cfg_samples = FilterConfig {
+            emit_sample_headers: true,
+            ..filter_cfg
+        };
         let upd_vcf = dir.path().join("upd.vcf.gz");
         let upd_bcf = dir.path().join("upd.bcf");
         for (base_in, upd_out) in [(&base_vcf, &upd_vcf), (&base_bcf, &upd_bcf)] {
@@ -5200,7 +5244,7 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
                 base_pvcf: Some(base_in.clone()),
                 input_gvcfs: vec![s3_path.clone()], // Strategy 3 pVCF-only + new sample
                 output_vcf: upd_out.clone(),
-                filter_config: filter_cfg,
+                filter_config: filter_cfg_samples,
                 ..MergeConfig::default()
             };
             run_merge_pipeline(&cfg)?;

@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,8 +21,9 @@ use smallvec::SmallVec;
 use crate::genotyper::{
     FilterConfig, FormatAggregator, MergedSiteRecord, NoCallReason, RichInfoAccum, RichInfoFields,
     SampleColumns, SampleGenotypeCall, SiteFilter, advance_sample_cursors, apply_sample_masking,
-    compute_sample_allele_aq, finalize_merged_site, genotype_sample_with_cursors,
-    record_site_evidence, resolve_effective_ploidy,
+    compute_sample_allele_aq, expand_local_call_to_dense, finalize_merged_site,
+    genotype_sample_with_cursors, localize_dense_call, record_site_evidence,
+    resolve_effective_ploidy,
 };
 use crate::index::{
     ContigInfo, FastBgzfReader, LoadedIndex, MacroRegion, PreadFileReader, SampleCallerProvenance,
@@ -150,6 +152,7 @@ fn parse_structured_header_fields(inner: &str) -> Vec<(String, String)> {
 struct PvcfHeaderProvenanceCollector {
     top_level_entries: Vec<(String, String)>,
     profiles: std::collections::HashMap<String, SampleCallerProvenance>,
+    profile_counts: Vec<(String, usize)>,
     sample_profile_ids: std::collections::HashMap<String, String>,
 }
 
@@ -168,16 +171,20 @@ impl PvcfHeaderProvenanceCollector {
             .and_then(|s| s.strip_suffix('>'))
         {
             let mut id: Option<String> = None;
+            let mut count: usize = 0;
             let mut entries = Vec::new();
             for (k, v) in parse_structured_header_fields(inner) {
                 match k.as_str() {
                     "ID" => id = Some(v),
-                    "Count" => {}
+                    "Count" => count = v.parse::<usize>().unwrap_or(0),
                     "Caller" if v == "unknown" => {}
                     _ => entries.push((k, v)),
                 }
             }
             if let Some(pid) = id {
+                if count > 0 {
+                    self.profile_counts.push((pid.clone(), count));
+                }
                 self.profiles.insert(pid, SampleCallerProvenance { entries });
             }
         } else if let Some(inner) = line
@@ -200,7 +207,7 @@ impl PvcfHeaderProvenanceCollector {
     }
 
     fn into_sample_provenance(self, sample_names: &[String]) -> Vec<SampleCallerProvenance> {
-        if !self.profiles.is_empty() || !self.sample_profile_ids.is_empty() {
+        if !self.sample_profile_ids.is_empty() {
             sample_names
                 .iter()
                 .map(|name| {
@@ -211,6 +218,21 @@ impl PvcfHeaderProvenanceCollector {
                         .unwrap_or_default()
                 })
                 .collect()
+        } else if !self.profiles.is_empty() {
+            let mut out = Vec::with_capacity(sample_names.len());
+            for (pid, count) in &self.profile_counts {
+                let prov = self.profiles.get(pid).cloned().unwrap_or_default();
+                for _ in 0..*count {
+                    if out.len() == sample_names.len() {
+                        break;
+                    }
+                    out.push(prov.clone());
+                }
+            }
+            while out.len() < sample_names.len() {
+                out.push(SampleCallerProvenance::default());
+            }
+            out
         } else {
             let shared = SampleCallerProvenance {
                 entries: self.top_level_entries,
@@ -293,6 +315,60 @@ fn inspect_pvcf_bgzf_header(
     Ok((samples, contigs, sample_provenance))
 }
 
+/// Rewrites VCF v4.5 local-allele `Number=LA`/`LR`/`LG` in `##FORMAT` header lines to
+/// `Number=.` solely for in-memory `noodles-vcf 0.97` header parsing (which lacks parser arms
+/// for `LA`/`LR`/`LG` despite defining them internally). Emitted files retain the spec tokens.
+pub(crate) fn sanitize_vcf45_local_number_line(line: &str) -> Cow<'_, str> {
+    if line == "##fileformat=VCFv4.5" {
+        Cow::Borrowed("##fileformat=VCFv4.4")
+    } else if line.starts_with("##FORMAT=<")
+        && (line.contains(",Number=LR,")
+            || line.contains(",Number=LA,")
+            || line.contains(",Number=LG,"))
+    {
+        let replaced = line
+            .replace(",Number=LR,", ",Number=.,")
+            .replace(",Number=LA,", ",Number=.,")
+            .replace(",Number=LG,", ",Number=.,");
+        Cow::Owned(replaced)
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
+/// Reads a BCF header via `noodles-bcf`'s low-level header reader while sanitizing VCF v4.5
+/// `Number=LA`/`LR`/`LG` lines for `noodles-vcf`, returning both the parsed `vcf::Header` (with
+/// string maps populated) and the unmodified raw header text.
+pub(crate) fn read_bcf_header_vcf45_compat<R: Read>(
+    reader: &mut bcf::io::Reader<R>,
+) -> Result<(noodles::vcf::Header, String)> {
+    let mut hr = reader.header_reader();
+    let magic = hr.read_magic_number()?;
+    if magic != *b"BCF" {
+        bail!("invalid BCF magic number");
+    }
+    let _ver = hr.read_format_version()?;
+    let mut raw_hr = hr.raw_vcf_header_reader()?;
+    let mut raw_text = String::new();
+    raw_hr.read_to_string(&mut raw_text)?;
+    raw_hr.discard_to_end()?;
+
+    let mut parser = noodles::vcf::header::Parser::default();
+    let mut string_maps = noodles::vcf::header::StringMaps::default();
+    for line in raw_text.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let sanitized = sanitize_vcf45_local_number_line(trimmed);
+        let entry = parser.parse_partial(sanitized.as_bytes())?;
+        string_maps.insert_entry(&entry)?;
+    }
+    let mut header = parser.finish()?;
+    *header.string_maps_mut() = string_maps;
+    Ok((header, raw_text))
+}
+
 fn inspect_pvcf_bcf_header(
     path: &Path,
     index: &LoadedIndex,
@@ -300,20 +376,12 @@ fn inspect_pvcf_bcf_header(
     let file =
         File::open(path).with_context(|| format!("failed to open --pvcf {}", path.display()))?;
     let mut reader = bcf::io::Reader::new(file);
-    let header = reader
-        .read_header()
+    let (header, raw_text) = read_bcf_header_vcf45_compat(&mut reader)
         .with_context(|| format!("failed to read BCF header from --pvcf {}", path.display()))?;
 
     let sample_names: Vec<String> = header.sample_names().iter().cloned().collect();
-    let mut header_bytes = Vec::new();
-    {
-        let mut hdr_writer = noodles::vcf::io::Writer::new(&mut header_bytes);
-        hdr_writer.write_header(&header).with_context(|| {
-            format!("failed to serialize BCF header from --pvcf {}", path.display())
-        })?;
-    }
     let mut prov_collector = PvcfHeaderProvenanceCollector::default();
-    for line in String::from_utf8_lossy(&header_bytes).lines() {
+    for line in raw_text.lines() {
         prov_collector.feed_line(line);
     }
     let sample_provenance = prov_collector.into_sample_provenance(&sample_names);
@@ -528,7 +596,7 @@ fn read_pvcf_bcf_chunks(
     let file = File::open(&pvcf.path)
         .with_context(|| format!("failed to open --pvcf {}", pvcf.path.display()))?;
     let mut reader = bcf::io::Reader::new(file);
-    let header = reader.read_header().with_context(|| {
+    let (header, _) = read_bcf_header_vcf45_compat(&mut reader).with_context(|| {
         format!(
             "failed reading BCF header from --pvcf {}",
             pvcf.path.display()
@@ -620,12 +688,25 @@ fn parse_rnc_bytes(v: &[u8]) -> [NoCallReason; 2] {
     }
 }
 
+fn parse_laa_slice(v: &[u8], out: &mut SmallVec<[u16; 2]>) {
+    out.clear();
+    if v.is_empty() || v == b"." {
+        return;
+    }
+    for tok in v.split(|&b| b == b',') {
+        if let Some(val) = parse_u16_clamped(tok) {
+            out.push(val);
+        }
+    }
+}
+
 fn parse_pvcf_sample_col(format_col: &[u8], sample_col: &[u8]) -> SampleGenotypeCall {
     let mut gt = [GenotypeAllele::MISSING, GenotypeAllele::MISSING];
     let mut phased = false;
     let mut gq: Option<u8> = None;
     let mut dp: Option<u16> = None;
     let mut min_dp: Option<u16> = None;
+    let mut laa: SmallVec<[u16; 2]> = SmallVec::new();
     let mut ad: SmallVec<[u16; 3]> = SmallVec::new();
     let mut vaf: SmallVec<[f32; 2]> = SmallVec::new();
     let mut pl: SmallVec<[u16; 6]> = SmallVec::new();
@@ -644,9 +725,10 @@ fn parse_pvcf_sample_col(format_col: &[u8], sample_col: &[u8]) -> SampleGenotype
             b"GQ" => gq = parse_u8_clamped(v),
             b"DP" => dp = parse_u16_clamped(v),
             b"MIN_DP" => min_dp = parse_u16_clamped(v),
-            b"AD" => parse_ad_slice(v, &mut ad),
-            b"VAF" => parse_vaf_slice(v, &mut vaf),
-            b"PL" => parse_pl_slice(v, &mut pl),
+            b"LAA" => parse_laa_slice(v, &mut laa),
+            b"AD" | b"LAD" => parse_ad_slice(v, &mut ad),
+            b"VAF" | b"LVAF" => parse_vaf_slice(v, &mut vaf),
+            b"PL" | b"LPL" => parse_pl_slice(v, &mut pl),
             b"FT" => ft = parse_sample_ft(v),
             b"PS" => ps = parse_u32_fast(v),
             b"RNC" => rnc = parse_rnc_bytes(v),
@@ -661,6 +743,7 @@ fn parse_pvcf_sample_col(format_col: &[u8], sample_col: &[u8]) -> SampleGenotype
         gq,
         dp,
         min_dp,
+        laa,
         ad,
         vaf,
         pl,
@@ -748,6 +831,9 @@ pub fn parse_pvcf_line(line: &[u8], expected_num_samples: usize) -> Result<Merge
         }
     }
 
+    let local_alleles = format_b
+        .split(|&b| b == b':')
+        .any(|tok| matches!(tok, b"LAA" | b"LAD" | b"LVAF" | b"LPL"));
     let mut samples = Vec::with_capacity(expected_num_samples);
     for sample_col in samples_rest.split(|&b| b == b'\t') {
         samples.push(parse_pvcf_sample_col(format_b, sample_col));
@@ -778,6 +864,7 @@ pub fn parse_pvcf_line(line: &[u8], expected_num_samples: usize) -> Result<Merge
         info_aq,
         samples,
         k,
+        local_alleles,
     )
 }
 
@@ -905,6 +992,11 @@ fn bcf_record_buf_to_merged(
     }
 
     let bcf_samples: &BcfSamples = rec_buf.samples();
+    let local_alleles = bcf_samples
+        .keys()
+        .as_ref()
+        .iter()
+        .any(|key| matches!(key.as_ref(), "LAA" | "LAD" | "LVAF" | "LPL"));
     let mut samples = Vec::with_capacity(expected_num_samples);
     for sample in bcf_samples.values() {
         let mut gt = [GenotypeAllele::MISSING, GenotypeAllele::MISSING];
@@ -914,7 +1006,8 @@ fn bcf_record_buf_to_merged(
             let to_allele = |idx: usize| {
                 alleles[idx]
                     .position()
-                    .map_or(GenotypeAllele::MISSING, |p| GenotypeAllele::allele(p as u8))
+                    .filter(|&p| p < GenotypeAllele::NONE.0 as usize)
+                    .map_or(GenotypeAllele::MISSING, |p| GenotypeAllele::allele(p as u16))
             };
             if alleles.len() == 1 {
                 gt = [to_allele(0), GenotypeAllele::NONE];
@@ -928,11 +1021,17 @@ fn bcf_record_buf_to_merged(
         let dp = sample_nonneg_u32(&sample, "DP", u16::MAX as u32).map(|v| v as u16);
         let min_dp = sample_nonneg_u32(&sample, "MIN_DP", u16::MAX as u32).map(|v| v as u16);
         let ps = sample_nonneg_u32(&sample, "PS", u32::MAX);
-        let ad = sample_u16_vec(&sample, "AD");
-        let pl = sample_u16_vec(&sample, "PL");
+        let laa = if local_alleles {
+            sample_u16_vec(&sample, "LAA")
+        } else {
+            SmallVec::new()
+        };
+        let ad = sample_u16_vec(&sample, if local_alleles { "LAD" } else { "AD" });
+        let pl = sample_u16_vec(&sample, if local_alleles { "LPL" } else { "PL" });
 
         let mut vaf: SmallVec<[f32; 2]> = SmallVec::new();
-        match sample.get("VAF").and_then(|v| v) {
+        let vaf_key = if local_alleles { "LVAF" } else { "VAF" };
+        match sample.get(vaf_key).and_then(|v| v) {
             Some(SampleValue::Float(v)) => vaf.push(*v),
             Some(SampleValue::Array(SampleArray::Float(vals))) => {
                 vaf.extend(vals.iter().take_while(|x| x.is_some()).flatten().copied());
@@ -950,6 +1049,7 @@ fn bcf_record_buf_to_merged(
             gq,
             dp,
             min_dp,
+            laa,
             ad,
             vaf,
             pl,
@@ -984,6 +1084,7 @@ fn bcf_record_buf_to_merged(
         info_aq,
         samples,
         k,
+        local_alleles,
     )
 }
 
@@ -1021,6 +1122,7 @@ fn finalize_parsed_merged_record(
     mut info_aq: SmallVec<[u32; 2]>,
     samples: Vec<SampleGenotypeCall>,
     k: usize,
+    local_alleles: bool,
 ) -> Result<MergedSiteRecord> {
     let need_derived_counts = info_dp_opt.is_none()
         || info_ns_opt.is_none()
@@ -1048,7 +1150,7 @@ fn finalize_parsed_merged_record(
     if info_aq.len() != k {
         info_aq = smallvec::smallvec![0u32; k];
         for call in &samples {
-            let s_aq = compute_sample_allele_aq(call, k);
+            let s_aq = compute_sample_allele_aq(call, k, local_alleles);
             for (slot, &val) in info_aq.iter_mut().zip(s_aq.iter()) {
                 *slot = (*slot).max(val);
             }
@@ -1065,7 +1167,7 @@ fn finalize_parsed_merged_record(
         info_aq,
         info_dp: info_dp_opt.unwrap_or(derived_dp),
         rich_info: RichInfoFields::default(),
-        samples: SampleColumns::from_calls(k, samples),
+        samples: SampleColumns::from_calls_with_mode(k, samples, local_alleles),
     })
 }
 
@@ -1271,8 +1373,6 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
     let mask_existing = filter_config.min_sample_dp > 0 || filter_config.min_sample_gq > 0;
 
     for (site_idx, merged) in clean_records.iter_mut().enumerate() {
-        merged.samples.set_rnc_enabled(filter_config.emit_rnc);
-        merged.samples.reserve(num_new);
         let site_pos = merged.site.pos;
         let site_end = merged.site.end_pos();
         let mut evidence = (false, false, 0u32);
@@ -1282,6 +1382,20 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
             rich_accums[site_idx].reset(k);
         }
         let mut masked_any_existing = false;
+        let cross_mode = merged.samples.local_alleles != filter_config.local_alleles;
+        let mut rebuilt_cols = if cross_mode {
+            let mut cols = SampleColumns::with_capacity_with_mode(
+                num_existing + num_new,
+                k,
+                filter_config.local_alleles,
+            );
+            cols.set_rnc_enabled(filter_config.emit_rnc);
+            Some(cols)
+        } else {
+            merged.samples.set_rnc_enabled(filter_config.emit_rnc);
+            merged.samples.reserve(num_new);
+            None
+        };
 
         for s_idx in 0..num_existing {
             let mut call = merged.samples.get(s_idx);
@@ -1295,15 +1409,22 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
             if eff_ploidy != EffectivePloidy::Zero {
                 evidence.2 += 1;
             }
+            let mut sample_masked = false;
             if mask_existing {
                 let old_gt = call.gt;
                 let old_rnc = call.rnc;
                 apply_sample_masking(&mut call, eff_ploidy, filter_config);
-                if call.gt != old_gt || (filter_config.emit_rnc && call.rnc != old_rnc) {
+                if rebuilt_cols.is_none()
+                    && (call.gt != old_gt || (filter_config.emit_rnc && call.rnc != old_rnc))
+                {
                     merged.samples.gt0[s_idx] = call.gt[0];
                     merged.samples.gt1[s_idx] = call.gt[1];
-                    merged.samples.phased[s_idx] = u8::from(call.phased);
-                    merged.samples.ps[s_idx] = call.ps.map(|v| v as i32).unwrap_or(-1);
+                    if merged.samples.any_phased {
+                        merged.samples.phased[s_idx] = u8::from(call.phased);
+                    }
+                    if merged.samples.has_ps {
+                        merged.samples.ps[s_idx] = call.ps.map(|v| v as i32).unwrap_or(-1);
+                    }
                     if merged.samples.rnc_enabled && call.rnc != [NoCallReason::None; 2] {
                         if !merged.samples.has_rnc {
                             merged.samples.rnc.resize(merged.samples.num_samples, 0);
@@ -1312,13 +1433,22 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
                         merged.samples.rnc[s_idx] =
                             (call.rnc[0] as u8) | ((call.rnc[1] as u8) << 4);
                     }
-                    if call.gt != old_gt {
-                        masked_any_existing = true;
-                    }
+                }
+                if call.gt != old_gt {
+                    masked_any_existing = true;
+                    sample_masked = true;
                 }
             }
+            if let Some(cols) = rebuilt_cols.as_mut() {
+                if filter_config.local_alleles {
+                    localize_dense_call(&mut call);
+                } else {
+                    expand_local_call_to_dense(&mut call, k, eff_ploidy);
+                }
+                cols.push_ref(&call);
+            }
             if need_rich {
-                rich_accums[site_idx].observe_call(&call);
+                rich_accums[site_idx].observe_call(&call, filter_config.local_alleles);
             }
             let is_variant_call = !call.ad.is_empty()
                 || !call.vaf.is_empty()
@@ -1327,13 +1457,16 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
                     .gt
                     .iter()
                     .any(|g| matches!(g.index(), Some(idx) if idx >= 1));
-            if is_variant_call {
+            if is_variant_call && !sample_masked {
                 record_site_evidence(
                     &mut evidence,
                     call.ft.unwrap_or(FilterStatus::Pass),
                     eff_ploidy,
                 );
             }
+        }
+        if let Some(cols) = rebuilt_cols {
+            merged.samples = cols;
         }
         if masked_any_existing {
             merged.info_ns = 0;
@@ -1350,7 +1483,8 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
                 );
             }
         }
-        if !merged.filter.contains(SiteFilter::REF_CALL)
+        if !masked_any_existing
+            && !merged.filter.contains(SiteFilter::REF_CALL)
             && !merged.filter.contains(SiteFilter::LOW_QUAL)
         {
             evidence.0 = true;
@@ -1459,7 +1593,7 @@ pub fn synthesize_existing_sample_window_buffer(
         if sample_idx >= rec.samples.len() {
             continue;
         }
-        let call = rec.samples.get(sample_idx);
+        let mut call = rec.samples.get(sample_idx);
 
         let is_uninformative_missing = call.gt[0].is_missing()
             && (call.is_haploid() || call.gt[1].is_missing())
@@ -1472,11 +1606,48 @@ pub fn synthesize_existing_sample_window_buffer(
             continue;
         }
 
+        let star_idx = rec
+            .site
+            .alt_alleles
+            .iter()
+            .position(|a| a.as_slice() == b"*")
+            .map(|i| i + 1);
         let has_called_alt = call
             .gt
             .iter()
             .any(|g| matches!(g.index(), Some(idx) if idx >= 1));
-        let is_ref_block_call = call.ad.is_empty() && call.vaf.is_empty() && !has_called_alt;
+        let has_called_non_star_alt = call
+            .gt
+            .iter()
+            .any(|g| matches!(g.index(), Some(idx) if idx >= 1 && Some(idx) != star_idx));
+        let has_called_star = star_idx.is_some_and(|si| {
+            call.gt.iter().any(|g| g.index() == Some(si))
+        });
+
+        // Omit redundant downstream `*`-only records (`0/*`, `*/*`, `*`) when an upstream
+        // deletion already present in `buf.variants` spans `rec.site.pos`, preventing double
+        // `*` injection during dirty-interval re-genotyping.
+        if has_called_star && !has_called_non_star_alt {
+            let covered_by_upstream_del = buf.variants.iter().any(|v| {
+                v.pos < rec.site.pos
+                    && v.end_pos() >= rec.site.pos
+                    && has_called_spanning_deletion(
+                        v,
+                        rec.site.pos,
+                        if v.is_haploid() {
+                            EffectivePloidy::Haploid
+                        } else {
+                            EffectivePloidy::Diploid
+                        },
+                    )
+            });
+            if covered_by_upstream_del {
+                continue;
+            }
+        }
+
+        let is_ref_block_call =
+            call.laa.is_empty() && call.ad.is_empty() && call.vaf.is_empty() && !has_called_alt;
 
         if is_ref_block_call {
             let mut flags = 0u8;
@@ -1493,13 +1664,24 @@ pub fn synthesize_existing_sample_window_buffer(
                 flags |= REF_FLAG_HAS_GQ;
             }
 
-            let pl_00 = call.pl.first().copied().unwrap_or(0);
-            let pl_01 = call.pl.get(1).copied().unwrap_or(0);
-            let pl_11 =
-                call.pl
+            let is_missing_gt = flags & REF_FLAG_MISSING_GT != 0;
+            let (pl_00, pl_01, pl_11) = if call.pl.is_empty() && !is_missing_gt {
+                let gq_u16 = u16::from(call.gq.unwrap_or(0));
+                if call.is_haploid() {
+                    (0, gq_u16, gq_u16)
+                } else {
+                    (0, gq_u16, gq_u16.saturating_mul(10).min(990))
+                }
+            } else {
+                let p00 = call.pl.first().copied().unwrap_or(0);
+                let p01 = call.pl.get(1).copied().unwrap_or(0);
+                let p11 = call
+                    .pl
                     .get(2)
                     .copied()
-                    .unwrap_or(if call.is_haploid() { pl_01 } else { 0 });
+                    .unwrap_or(if call.is_haploid() { p01 } else { 0 });
+                (p00, p01, p11)
+            };
 
             let block = RefBlock::new_with_pl00(
                 rec.site.pos,
@@ -1519,6 +1701,14 @@ pub fn synthesize_existing_sample_window_buffer(
             }
         } else {
             let k = rec.site.alt_alleles.len();
+            if rec.samples.local_alleles {
+                let eff_ploidy = if call.is_haploid() {
+                    EffectivePloidy::Haploid
+                } else {
+                    EffectivePloidy::Diploid
+                };
+                expand_local_call_to_dense(&mut call, k, eff_ploidy);
+            }
             let mut pl = call.pl.clone();
             let gq_u16 = u16::from(call.gq.unwrap_or(0));
             let fallback_high = call.pl.iter().copied().max().unwrap_or(990).max(990);
@@ -1564,7 +1754,7 @@ pub fn synthesize_existing_sample_window_buffer(
 
             buf.variants.push(VariantRecord {
                 pos: rec.site.pos,
-                qual: rec.site.qual,
+                qual: if has_called_alt { rec.site.qual } else { 0.0 },
                 filter: call.ft.unwrap_or(FilterStatus::Pass),
                 ref_allele: rec.site.ref_allele.clone(),
                 alt_alleles: rec.site.alt_alleles.iter().cloned().collect(),
@@ -1582,6 +1772,44 @@ pub fn synthesize_existing_sample_window_buffer(
     }
 
     buf
+}
+
+/// Preserves `INFO/UNCALLED` alleles from `base_records` (sorted by `pos`) onto dirty
+/// re-genotyped `recs` in `--pVCF` Strategy 3 mode when original existing gVCFs were omitted.
+pub fn preserve_base_pvcf_uncalled_alts(
+    recs: &mut [MergedSiteRecord],
+    base_records: &[MergedSiteRecord],
+) {
+    for rec in recs.iter_mut() {
+        if rec.info_ac.iter().all(|&ac| ac == 0) {
+            continue;
+        }
+        let Ok(b_idx) = base_records.binary_search_by_key(&rec.site.pos, |r| r.site.pos) else {
+            continue;
+        };
+        let base = &base_records[b_idx];
+        if base.site.uncalled_alts.is_empty() {
+            continue;
+        }
+        for u_alt in &base.site.uncalled_alts {
+            let (u_ref, u_seq) = match u_alt.iter().position(|&b| b == b'>') {
+                Some(sep) => (&u_alt[..sep], &u_alt[sep + 1..]),
+                None => (base.site.ref_allele.as_slice(), u_alt.as_slice()),
+            };
+            if u_seq == b"*"
+                || u_seq == u_ref
+                || rec.site.alt_alleles.iter().any(|c_alt| {
+                    allele_matches_padded(u_ref, u_seq, &rec.site.ref_allele, c_alt)
+                })
+            {
+                continue;
+            }
+            let formatted = format_uncalled_alt(u_ref, u_seq, &rec.site.ref_allele);
+            if !rec.site.uncalled_alts.contains(&formatted) {
+                rec.site.uncalled_alts.push(formatted);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1635,6 +1863,7 @@ mod tests {
                         gq: Some(48),
                         dp: Some(30),
                         min_dp: None,
+                        laa: smallvec![],
                         ad: smallvec![15, 15],
                         vaf: smallvec![0.5],
                         pl: smallvec![500, 0, 480],
@@ -1648,6 +1877,7 @@ mod tests {
                         gq: Some(45),
                         dp: Some(28),
                         min_dp: Some(24),
+                        laa: smallvec![],
                         ad: smallvec![],
                         vaf: smallvec![],
                         pl: smallvec![0, 45, 450],
@@ -1747,6 +1977,7 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
                             gq: Some(45),
                             dp: Some(25),
                             min_dp: None,
+                            laa: smallvec![],
                             ad: smallvec![13, 12],
                             vaf: smallvec![0.48],
                             pl: smallvec![500, 0, 480],
@@ -1760,6 +1991,7 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
                             gq: Some(45),
                             dp: Some(25),
                             min_dp: Some(20),
+                            laa: smallvec![],
                             ad: smallvec![],
                             vaf: smallvec![],
                             pl: smallvec![0, 45, 450],
@@ -1795,6 +2027,7 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
                             gq: Some(42),
                             dp: Some(26),
                             min_dp: None,
+                            laa: smallvec![],
                             ad: smallvec![13, 13],
                             vaf: smallvec![0.5],
                             pl: smallvec![450, 0, 420],
@@ -1808,6 +2041,7 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
                             gq: Some(48),
                             dp: Some(26),
                             min_dp: Some(22),
+                            laa: smallvec![],
                             ad: smallvec![],
                             vaf: smallvec![],
                             pl: smallvec![0, 48, 480],
@@ -1903,6 +2137,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=5000\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,50,500
             ],
             extra_info: ExtraInfoFlags::ALL,
             emit_rnc: true,
+            local_alleles: false,
         };
 
         let mut base_cols = SampleColumns::with_capacity(2, 1);
@@ -1914,6 +2149,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=5000\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,50,500
             gq: Some(48),
             dp: Some(30),
             min_dp: None,
+            laa: smallvec![],
             ad: smallvec![15, 15],
             vaf: smallvec![0.5],
             pl: smallvec![500, 0, 480],
@@ -1927,6 +2163,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=5000\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,50,500
             gq: Some(15),
             dp: Some(10),
             min_dp: Some(10),
+            laa: smallvec![],
             ad: smallvec![],
             vaf: smallvec![],
             pl: smallvec![0, 0, 0],
@@ -2047,5 +2284,633 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=5000\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,50,500
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn test_pvcf_strategy3_spanning_deletion_parity_wgs_locus() -> Result<()> {
+        use crate::{MergeConfig, PloidyConfig, run_merge_pipeline};
+        use noodles::bgzf;
+        use std::io::Read as _;
+
+        let dir = tempdir()?;
+        let hg003_path = dir.path().join("HG003.g.vcf.gz");
+        let hg004_path = dir.path().join("HG004.g.vcf.gz");
+        let hg002_path = dir.path().join("HG002.g.vcf.gz");
+
+        let ref32 = "ACGTACGTACGTACGTACGTACGTACGTACGT"; // 38882300..=38882331 (ends with T at 38882331)
+        let ref25 = "TTTACGTACGTACGTACGTACGTAC"; // 38882331..=38882355 (pos 38882331=T, 38882333=T)
+
+        let hg003_vcf = format!(
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=50000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG003
+chr1\t38882000\t.\tN\t<*>\t0\t.\tEND=38882299\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38882300\t.\t{ref32}\tA,<*>\t65.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:55:30:15,15,0:0.5,0:600,0,580,650,620,990
+chr1\t38882301\t.\tN\t<*>\t0\t.\tEND=38882332\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:45:20:25:0,45,450
+chr1\t38882333\t.\tT\tA,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:28:14,14,0:0.5,0:500,0,480,550,520,990
+chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+"
+        );
+        let hg004_vcf = format!(
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=50000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG004
+chr1\t38882000\t.\tN\t<*>\t0\t.\tEND=38882330\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38882331\t.\t{ref25}\tT,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:58:32:16,16,0:0.5,0:650,0,620,700,680,990
+chr1\t38882332\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+"
+        );
+        let hg002_vcf = format!(
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=50000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002
+chr1\t38882000\t.\tN\t<*>\t0\t.\tEND=38882299\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38882300\t.\t{ref32}\tA,<*>\t90.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:65:34:0,34,0:1,0:900,102,0,920,120,990
+chr1\t38882301\t.\tN\t<*>\t0\t.\tEND=38882332\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:45:20:25:0,45,450
+chr1\t38882333\t.\tT\tA,<*>\t88.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:62:32:0,32,0:1,0:880,96,0,900,110,990
+chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+"
+        );
+
+        write_indexed_gvcf_from_str(&hg003_path, &hg003_vcf)?;
+        write_indexed_gvcf_from_str(&hg004_path, &hg004_vcf)?;
+        write_indexed_gvcf_from_str(&hg002_path, &hg002_vcf)?;
+
+        // 1. Batch 3-sample merge
+        let batch_out = dir.path().join("batch.vcf.gz");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![hg003_path.clone(), hg004_path.clone(), hg002_path.clone()],
+            output_vcf: batch_out.clone(),
+            base_pvcf: None,
+            index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
+            ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
+            macro_region_size: 100_000_000,
+            window_size: 100_000,
+            memory_budget_bytes: None,
+            verbose: false,
+            io_config: crate::IoConfig::default(),
+        })?;
+
+        // 2. Parents 2-sample merge -> Strategy 3 incremental 2+1 merge (only HG002 gVCF passed)
+        let parents_out = dir.path().join("parents.vcf.gz");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![hg003_path, hg004_path],
+            output_vcf: parents_out.clone(),
+            base_pvcf: None,
+            index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
+            ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
+            macro_region_size: 100_000_000,
+            window_size: 100_000,
+            memory_budget_bytes: None,
+            verbose: false,
+            io_config: crate::IoConfig::default(),
+        })?;
+
+        let inc_out = dir.path().join("inc_s3.vcf.gz");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![hg002_path],
+            output_vcf: inc_out.clone(),
+            base_pvcf: Some(parents_out),
+            index_format: OutputIndexFormat::Tbi,
+            target_regions: None,
+            ploidy_config: PloidyConfig::new(),
+            filter_config: FilterConfig::default(),
+            macro_region_size: 100_000_000,
+            window_size: 100_000,
+            memory_budget_bytes: None,
+            verbose: false,
+            io_config: crate::IoConfig::default(),
+        })?;
+
+        type SiteSummary = (String, String, String, Vec<String>);
+        let extract_site_summary = |path: &Path| -> Result<Vec<SiteSummary>> {
+            let mut text = String::new();
+            bgzf::io::Reader::new(File::open(path)?).read_to_string(&mut text)?;
+            Ok(text
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(|l| {
+                    let f: Vec<&str> = l.split('\t').collect();
+                    let gts = f[9..]
+                        .iter()
+                        .map(|s| s.split(':').next().unwrap().to_string())
+                        .collect();
+                    (f[1].to_string(), f[3].to_string(), f[4].to_string(), gts)
+                })
+                .collect())
+        };
+
+        let batch_sites = extract_site_summary(&batch_out)?;
+        let inc_sites = extract_site_summary(&inc_out)?;
+        assert_eq!(batch_sites.len(), 3);
+        assert_eq!(inc_sites, batch_sites, "Strategy 3 must match 3-sample batch merge");
+        assert_eq!(
+            batch_sites[0],
+            (
+                "38882300".to_string(),
+                ref32.to_string(),
+                "A".to_string(),
+                vec!["0/1".to_string(), "0/0".to_string(), "1/1".to_string()]
+            )
+        );
+        assert_eq!(
+            batch_sites[1],
+            (
+                "38882331".to_string(),
+                ref25.to_string(),
+                "T,*".to_string(),
+                vec!["0/2".to_string(), "0/1".to_string(), "2/2".to_string()]
+            )
+        );
+        assert_eq!(
+            batch_sites[2],
+            (
+                "38882333".to_string(),
+                "T".to_string(),
+                "A,*".to_string(),
+                vec!["0/1".to_string(), "0/2".to_string(), "1/1".to_string()]
+            )
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_pvcf_strategy3_minor_fixes_uncalled_qual_and_clean_masking() {
+        // 1. preserve_base_pvcf_uncalled_alts keeps surviving UNCALLED alleles and drops promoted ALTs
+        let base_rec = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 100,
+                ref_allele: smallvec![b'A'],
+                alt_alleles: smallvec![smallvec![b'T']],
+                uncalled_alts: smallvec![smallvec![b'G'], smallvec![b'C']],
+                qual: 50.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 1,
+            info_an: 2,
+            info_ac: smallvec![1],
+            info_af: smallvec![0.5],
+            info_aq: smallvec![400],
+            info_dp: 20,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls(
+                1,
+                vec![SampleGenotypeCall {
+                    gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+                    phased: false,
+                    ft: Some(FilterStatus::Pass),
+                    gq: Some(40),
+                    dp: Some(20),
+                    min_dp: None,
+                    laa: smallvec![],
+                    ad: smallvec![10, 10],
+                    vaf: smallvec![0.5],
+                    pl: smallvec![400, 0, 420],
+                    ps: None,
+                    rnc: [NoCallReason::None; 2],
+                }],
+            ),
+        };
+        let mut dirty_rec = base_rec.clone();
+        dirty_rec.site.alt_alleles.push(smallvec![b'G']); // G promoted to ALT
+        dirty_rec.site.uncalled_alts.clear();
+        dirty_rec.info_ac.push(1);
+        preserve_base_pvcf_uncalled_alts(std::slice::from_mut(&mut dirty_rec), &[base_rec]);
+        assert_eq!(dirty_rec.site.uncalled_alts.len(), 1);
+        assert_eq!(dirty_rec.site.uncalled_alts[0].as_slice(), b"C");
+
+        // 2. synthesize_existing_sample_window_buffer sets qual=0.0 on 0/0 records carrying AD/VAF
+        let site_with_00_ad = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 200,
+                ref_allele: smallvec![b'C'],
+                alt_alleles: smallvec![smallvec![b'A']],
+                uncalled_alts: smallvec![],
+                qual: 80.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 1,
+            info_an: 2,
+            info_ac: smallvec![0],
+            info_af: smallvec![0.0],
+            info_aq: smallvec![0],
+            info_dp: 25,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls(
+                1,
+                vec![SampleGenotypeCall {
+                    gt: [GenotypeAllele::REF, GenotypeAllele::REF],
+                    phased: false,
+                    ft: Some(FilterStatus::Pass),
+                    gq: Some(35),
+                    dp: Some(25),
+                    min_dp: None,
+                    laa: smallvec![],
+                    ad: smallvec![25, 0],
+                    vaf: smallvec![0.0],
+                    pl: smallvec![0, 35, 350],
+                    ps: None,
+                    rnc: [NoCallReason::None; 2],
+                }],
+            ),
+        };
+        let synth = synthesize_existing_sample_window_buffer(&[site_with_00_ad], &[], 0, 1, 1000);
+        assert_eq!(synth.variants.len(), 1);
+        assert_eq!(synth.variants[0].qual, 0.0);
+
+        // 3. Clean-site masking of the only PASS carrier leaves LowQual carrier -> FILTER=LowQual
+        let clean_base = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 300,
+                ref_allele: smallvec![b'G'],
+                alt_alleles: smallvec![smallvec![b'T']],
+                uncalled_alts: smallvec![],
+                qual: 45.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 2,
+            info_an: 4,
+            info_ac: smallvec![2],
+            info_af: smallvec![0.5],
+            info_aq: smallvec![300],
+            info_dp: 35,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls(
+                2,
+                vec![
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+                        phased: false,
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(30),
+                        dp: Some(5), // Masked by min_sample_dp = 20
+                        min_dp: None,
+                        laa: smallvec![],
+                        ad: smallvec![2, 3],
+                        vaf: smallvec![0.6],
+                        pl: smallvec![100, 0, 90],
+                        ps: None,
+                        rnc: [NoCallReason::None; 2],
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+                        phased: false,
+                        ft: Some(FilterStatus::LowQual),
+                        gq: Some(35),
+                        dp: Some(30), // Unmasked, LowQual
+                        min_dp: None,
+                        laa: smallvec![],
+                        ad: smallvec![15, 15],
+                        vaf: smallvec![0.5],
+                        pl: smallvec![300, 0, 280],
+                        ps: None,
+                        rnc: [NoCallReason::None; 2],
+                    },
+                ],
+            ),
+        };
+        let mut s2_new = PackedWindowBuffer::new();
+        s2_new
+            .ref_blocks
+            .push(RefBlock::new(1, 500, 30, 50, 500, 50, 0));
+        let mask_cfg = FilterConfig {
+            min_sample_dp: 20,
+            ..FilterConfig::default()
+        };
+        let updated = update_clean_sites_with_new_samples(
+            &[clean_base],
+            &[],
+            &[s2_new],
+            1000,
+            None,
+            None,
+            None,
+            &mask_cfg,
+            &DefaultDeepVariantAggregator,
+        );
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].filter, SiteFilter::LOW_QUAL);
+        assert_eq!(updated[0].info_ns, 2);
+        assert_eq!(updated[0].info_ac.as_slice(), &[1]);
+    }
+
+    #[test]
+    fn test_pvcf_local_alleles_roundtrip_and_cross_mode_updates() -> Result<()> {
+        use crate::genotyper::{DefaultDeepVariantAggregator, ExtraInfoFlags, VariantIdMode};
+        use crate::writer::{
+            BcfStringMap, CohortVcfWriter, DEFAULT_BGZF_COMPRESSION_LEVEL, HeaderMetadata,
+            OutputIndexFormat, encode_indexed_window_records_for_format_with_options,
+        };
+
+        let dir = tempdir()?;
+        let contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr1".to_string(),
+            length: Some(100_000),
+        }];
+        let samples = vec!["S1".to_string(), "S2".to_string()];
+
+        // Build a base record in local_alleles mode:
+        // S1: 0/1 (allele 2 out of 2), LAA=[2], LAD=[15,15], LVAF=[0.5], LPL=[400,0,420]
+        // S2: 0/0 RefBlock, LAA=[], LAD=[], LVAF=[], LPL=[], MIN_DP=20
+        let local_rec = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 1000,
+                ref_allele: smallvec![b'A'],
+                alt_alleles: smallvec![smallvec![b'C'], smallvec![b'G']],
+                uncalled_alts: smallvec![],
+                qual: 70.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 2,
+            info_an: 4,
+            info_ac: smallvec![0, 1],
+            info_af: smallvec![0.0, 0.25],
+            info_aq: smallvec![0, 400],
+            info_dp: 55,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls_with_mode(
+                2,
+                vec![
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::allele(2)],
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(45),
+                        dp: Some(30),
+                        laa: smallvec![2],
+                        ad: smallvec![15, 15],
+                        vaf: smallvec![0.5],
+                        pl: smallvec![400, 0, 420],
+                        ..SampleGenotypeCall::default()
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::REF],
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(40),
+                        dp: Some(25),
+                        min_dp: Some(20),
+                        ..SampleGenotypeCall::default()
+                    },
+                ],
+                true,
+            ),
+        };
+
+        let meta = HeaderMetadata {
+            local_alleles: true,
+            extra_info: ExtraInfoFlags::ALL,
+            ..HeaderMetadata::default()
+        };
+        let dict = BcfStringMap::new_with_local_alleles(ExtraInfoFlags::ALL, false, true);
+        let vcf_path = dir.path().join("base_local.vcf.gz");
+        let bcf_path = dir.path().join("base_local.bcf");
+        for (path, fmt) in [(&vcf_path, OutputFormat::VcfBgzf), (&bcf_path, OutputFormat::Bcf)] {
+            let mut writer = CohortVcfWriter::create_with_metadata(
+                path,
+                &contigs,
+                &samples,
+                OutputIndexFormat::Tbi,
+                DEFAULT_BGZF_COMPRESSION_LEVEL,
+                &meta,
+            )?;
+            let chunk = encode_indexed_window_records_for_format_with_options(
+                0,
+                "chr1",
+                std::slice::from_ref(&local_rec),
+                fmt,
+                DEFAULT_BGZF_COMPRESSION_LEVEL,
+                dict,
+                VariantIdMode::None,
+                0,
+            )?;
+            writer.write_encoded_window("chr1", &chunk)?;
+            writer.finish_with_index()?;
+        }
+
+        let region = MacroRegion {
+            contig_id: 0,
+            contig_name: "chr1".to_string(),
+            start: 1,
+            end: 100_000,
+            window_size: 100_000,
+            target_intervals: None,
+        };
+        for path in [&vcf_path, &bcf_path] {
+            let ds = BasePvcfDataset::load(path)?;
+            let data = read_pvcf_macro_region(&ds, &region)?;
+            assert_eq!(data.window_records[0][0], local_rec);
+        }
+
+        // New sample S3 is 0/0 RefBlock at pos 1000
+        let mut s3_buf = PackedWindowBuffer::new();
+        s3_buf
+            .ref_blocks
+            .push(RefBlock::new(1, 2000, 30, 50, 500, 50, 0));
+
+        // 1. Local -> Local clean update preserves local_alleles + updates INFO/AQ and AB
+        let local_cfg = FilterConfig {
+            local_alleles: true,
+            extra_info: ExtraInfoFlags::ALL,
+            ..FilterConfig::default()
+        };
+        let upd_local = update_clean_sites_with_new_samples(
+            std::slice::from_ref(&local_rec),
+            &[],
+            std::slice::from_ref(&s3_buf),
+            10_000,
+            None,
+            None,
+            None,
+            &local_cfg,
+            &DefaultDeepVariantAggregator,
+        );
+        assert!(upd_local[0].samples.local_alleles);
+        assert_eq!(upd_local[0].samples.len(), 3);
+        assert_eq!(upd_local[0].samples.get(0).laa.as_slice(), &[2]);
+        assert!(upd_local[0].samples.get(2).laa.is_empty());
+        assert!(upd_local[0].samples.get(2).pl.is_empty());
+        assert_eq!(upd_local[0].info_aq.as_slice(), &[0, 400]);
+        assert_eq!(upd_local[0].rich_info.ab.as_slice(), &[None, Some(0.5)]);
+
+        // 2. Local -> Dense cross-mode update expands existing calls to dense AD/VAF/PL
+        let dense_cfg = FilterConfig {
+            local_alleles: false,
+            extra_info: ExtraInfoFlags::ALL,
+            ..FilterConfig::default()
+        };
+        let upd_to_dense = update_clean_sites_with_new_samples(
+            std::slice::from_ref(&local_rec),
+            &[],
+            std::slice::from_ref(&s3_buf),
+            10_000,
+            None,
+            None,
+            None,
+            &dense_cfg,
+            &DefaultDeepVariantAggregator,
+        );
+        assert!(!upd_to_dense[0].samples.local_alleles);
+        assert_eq!(upd_to_dense[0].samples.get(0).ad.as_slice(), &[15, 0, 15]);
+        assert_eq!(
+            upd_to_dense[0].samples.get(0).vaf.as_slice(),
+            &[0.0, 0.5]
+        );
+        assert_eq!(
+            upd_to_dense[0].samples.get(0).pl.as_slice(),
+            &[400, 990, 990, 0, 990, 420]
+        );
+        assert_eq!(upd_to_dense[0].samples.get(1).pl.as_slice(), &[0, 40, 400, 40, 400, 400]);
+        assert_eq!(upd_to_dense[0].info_aq.as_slice(), &[0, 400]);
+        assert_eq!(upd_to_dense[0].rich_info.ab.as_slice(), &[None, Some(0.5)]);
+
+        // 3. Dense -> Local cross-mode update localizes existing calls
+        let dense_rec = MergedSiteRecord {
+            samples: SampleColumns::from_calls_with_mode(
+                2,
+                vec![
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::allele(2)],
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(45),
+                        dp: Some(30),
+                        ad: smallvec![15, 0, 15],
+                        vaf: smallvec![0.0, 0.5],
+                        pl: smallvec![400, 990, 990, 0, 990, 420],
+                        ..SampleGenotypeCall::default()
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::REF],
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(40),
+                        dp: Some(25),
+                        min_dp: Some(20),
+                        pl: smallvec![0, 40, 400, 40, 400, 400],
+                        ..SampleGenotypeCall::default()
+                    },
+                ],
+                false,
+            ),
+            ..local_rec.clone()
+        };
+        let upd_to_local = update_clean_sites_with_new_samples(
+            &[dense_rec],
+            &[],
+            &[s3_buf],
+            10_000,
+            None,
+            None,
+            None,
+            &local_cfg,
+            &DefaultDeepVariantAggregator,
+        );
+        assert!(upd_to_local[0].samples.local_alleles);
+        assert_eq!(upd_to_local[0].samples.get(0).laa.as_slice(), &[2]);
+        assert_eq!(upd_to_local[0].samples.get(0).ad.as_slice(), &[15, 15]);
+        assert_eq!(upd_to_local[0].samples.get(0).pl.as_slice(), &[400, 0, 420]);
+        assert!(upd_to_local[0].samples.get(1).pl.is_empty());
+
+        // 4. Strategy 3 synthesis on local_alleles record reconstructs VariantRecord (S1) & RefBlock (S2)
+        let synth_s1 = synthesize_existing_sample_window_buffer(
+            std::slice::from_ref(&local_rec),
+            &[],
+            0,
+            1,
+            5000,
+        );
+        assert_eq!(synth_s1.variants.len(), 1);
+        assert_eq!(synth_s1.variants[0].ad.as_slice(), &[15, 0, 15]);
+        let synth_s2 =
+            synthesize_existing_sample_window_buffer(&[local_rec], &[], 1, 1, 5000);
+        assert_eq!(synth_s2.ref_blocks.len(), 1);
+        assert_eq!(synth_s2.ref_blocks[0].pl_01, 40);
+        assert_eq!(synth_s2.ref_blocks[0].pl_11, 400);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_pvcf_haploid_ref_local_to_dense_pl() {
+        use crate::PloidyConfig;
+        use crate::genotyper::ExtraInfoFlags;
+
+        let local_rec = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 1000,
+                ref_allele: smallvec![b'A'],
+                alt_alleles: smallvec![smallvec![b'C'], smallvec![b'G']],
+                uncalled_alts: smallvec![],
+                qual: 60.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 2,
+            info_an: 2,
+            info_ac: smallvec![1, 0],
+            info_af: smallvec![0.5, 0.0],
+            info_aq: smallvec![400, 0],
+            info_dp: 50,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls_with_mode(
+                2,
+                vec![
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(45),
+                        dp: Some(25),
+                        laa: smallvec![1],
+                        ad: smallvec![0, 25],
+                        vaf: smallvec![1.0],
+                        pl: smallvec![400, 0],
+                        ..SampleGenotypeCall::default()
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::REF, GenotypeAllele::NONE],
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(40),
+                        dp: Some(25),
+                        min_dp: Some(20),
+                        ..SampleGenotypeCall::default()
+                    },
+                ],
+                true,
+            ),
+        };
+
+        let mut s3_buf = PackedWindowBuffer::new();
+        let mut s3_rb = RefBlock::new(1, 2000, 25, 35, 350, 35, 20);
+        s3_rb.flags |= crate::schema::REF_FLAG_HAPLOID;
+        s3_buf.ref_blocks.push(s3_rb);
+
+        let sample_names = vec!["S1".to_string(), "S2".to_string(), "S3".to_string()];
+        let mut hap_cfg = PloidyConfig::new();
+        hap_cfg.add_haploid_contigs_str("chrM");
+        let ctx_m = ContigPloidyContext::new("chrM", &sample_names, &hap_cfg);
+
+        let dense_cfg = FilterConfig {
+            local_alleles: false,
+            extra_info: ExtraInfoFlags::ALL,
+            ..FilterConfig::default()
+        };
+        let upd_to_dense = update_clean_sites_with_new_samples(
+            std::slice::from_ref(&local_rec),
+            &[],
+            std::slice::from_ref(&s3_buf),
+            10_000,
+            None,
+            None,
+            Some(&ctx_m),
+            &dense_cfg,
+            &DefaultDeepVariantAggregator,
+        );
+        assert!(!upd_to_dense[0].samples.local_alleles);
+        assert_eq!(upd_to_dense[0].samples.get(1).pl.as_slice(), &[0, 40, 40]);
     }
 }

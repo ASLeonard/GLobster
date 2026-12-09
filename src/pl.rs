@@ -128,8 +128,7 @@ pub fn allele_deletes_pos(
         return false;
     }
     if sample_alt == b"*" {
-        let end_pos = var_pos + (sample_ref.len() as u32).saturating_sub(1);
-        return target_pos <= end_pos;
+        return false;
     }
     if sample_alt.starts_with(b"<") {
         return false;
@@ -551,13 +550,18 @@ pub fn project_ref_block_pl_with_ploidy(
             out_pl.resize(len, 0);
             return;
         }
-        // In a haploid RefBlock (or diploid RefBlock coerced to haploid), compare REF (`pl_00`) vs
-        // non-REF (`pl_11`, falling back to `pl_01` if `pl_11 == 0`) and re-normalize to 0.
+        // In a native haploid RefBlock, compare REF (`pl_00`) vs non-REF (`pl_11`, falling back
+        // to `pl_01` if `pl_11 == 0`). For a coerced diploid RefBlock, use `pl_11` directly so
+        // ambiguous diploid `PL=0,990,0` projects to `[0, 0]` rather than `[0, 990]`.
         let pl_ref = block.pl_00;
-        let pl_non_ref = if block.pl_11 > 0 {
-            block.pl_11
+        let pl_non_ref = if block.is_haploid() {
+            if block.pl_11 > 0 {
+                block.pl_11
+            } else {
+                block.pl_01
+            }
         } else {
-            block.pl_01
+            block.pl_11
         };
         let base = pl_ref.min(pl_non_ref);
         out_pl.push(pl_ref - base);
@@ -734,7 +738,7 @@ pub(crate) fn project_variant_record_pl_with_mapping(
             if allele_matches_padded(&var.ref_allele, s_alt, cohort_ref, c_alt) {
                 matched_local = Some(s_idx + 1);
                 if cohort_allele_idx < GenotypeAllele::NONE.0 as usize {
-                    sample_to_cohort[s_idx + 1] = GenotypeAllele::allele(cohort_allele_idx as u8);
+                    sample_to_cohort[s_idx + 1] = GenotypeAllele::allele(cohort_allele_idx as u16);
                 }
                 break;
             }
@@ -751,6 +755,81 @@ pub(crate) fn project_variant_record_pl_with_mapping(
         true,
         out_pl,
     )
+}
+
+/// Projects a sample's `VariantRecord` (`GT`, `LAA`, and `LPL`) directly into its localized
+/// subset of cohort alternate alleles (`out_laa`, sorted 1-based cohort `ALT` indices),
+/// populating `local_to_sample` (`[0, s_idx_for_laa_0, ...]`) for `LAD`/`LVAF` extraction.
+///
+/// Only alleles that are called in `var.gt` or have positive `AD`/`VAF` support are localized
+/// into `out_laa`, avoiding `O(K)` / `O(K^2)` dense buffer allocations on high-multiallelic sites.
+pub(crate) fn project_variant_local_pl_with_ploidy(
+    var: &VariantRecord,
+    cohort_ref: &[u8],
+    cohort_alts: &[AlleleBytes],
+    target_ploidy: u8,
+    out_laa: &mut SmallVec<[u16; 2]>,
+    out_pl: &mut SmallVec<[u16; 6]>,
+    local_to_sample: &mut SmallVec<[usize; 4]>,
+) -> [GenotypeAllele; 2] {
+    out_laa.clear();
+    out_pl.clear();
+    local_to_sample.clear();
+    if target_ploidy == 0 {
+        return [GenotypeAllele::MISSING, GenotypeAllele::NONE];
+    }
+
+    let m_s = var.alt_alleles.len();
+    let mut sample_to_cohort: SmallVec<[GenotypeAllele; 4]> = SmallVec::with_capacity(m_s + 1);
+    sample_to_cohort.push(GenotypeAllele::REF);
+    sample_to_cohort.resize(m_s + 1, GenotypeAllele::MISSING);
+
+    let mut matched_pairs: SmallVec<[(u16, usize); 4]> = SmallVec::new();
+    for (s_idx, s_alt) in var.alt_alleles.iter().enumerate() {
+        for (c_idx, c_alt) in cohort_alts.iter().enumerate() {
+            let cohort_allele_idx = c_idx + 1;
+            if allele_matches_padded(&var.ref_allele, s_alt, cohort_ref, c_alt) {
+                if cohort_allele_idx < GenotypeAllele::NONE.0 as usize {
+                    let c_u16 = cohort_allele_idx as u16;
+                    sample_to_cohort[s_idx + 1] = GenotypeAllele::allele(c_u16);
+                    let in_gt = var.gt[0].index() == Some(s_idx + 1)
+                        || (!var.is_haploid() && var.gt[1].index() == Some(s_idx + 1));
+                    let has_ad = var.ad.get(s_idx + 1).copied().unwrap_or(0) > 0;
+                    let has_vaf = var.vaf.get(s_idx).copied().unwrap_or(0.0) > 0.0;
+                    if in_gt || has_ad || has_vaf {
+                        matched_pairs.push((c_u16, s_idx + 1));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    matched_pairs.sort_unstable_by_key(|&(c_u16, _)| c_u16);
+    matched_pairs.dedup_by_key(|pair| pair.0);
+
+    local_to_sample.push(0); // REF -> 0
+    for &(c_u16, s_one_based) in &matched_pairs {
+        out_laa.push(c_u16);
+        local_to_sample.push(s_one_based);
+    }
+
+    let total_local_alleles = 1 + out_laa.len();
+    let remapped_gt = project_pl_from_mapping(
+        var,
+        total_local_alleles,
+        target_ploidy,
+        &sample_to_cohort,
+        local_to_sample,
+        false,
+        out_pl,
+    );
+    let is_missing_gt =
+        remapped_gt[0].is_missing() && (target_ploidy == 1 || remapped_gt[1].is_missing());
+    if out_laa.is_empty() && is_missing_gt {
+        out_pl.clear();
+    }
+    remapped_gt
 }
 
 /// Projects an upstream spanning deletion `VariantRecord` (`span_var.pos < target_pos`)
@@ -781,13 +860,16 @@ pub fn project_spanning_variant_pl_with_ploidy(
         .map(|idx| idx + 1);
     let star_allele = star_cohort_idx
         .filter(|&idx| idx < GenotypeAllele::NONE.0 as usize)
-        .map(|idx| GenotypeAllele::allele(idx as u8))
+        .map(|idx| GenotypeAllele::allele(idx as u16))
         .unwrap_or(GenotypeAllele::MISSING);
 
-    // Identify which local alleles (1..=m_s) in `span_var` delete `target_pos`
+    // Identify which concrete local alleles (0..=m_s) delete `target_pos` vs. carry REF at `target_pos`
     let mut primary_del_local_idx: Option<usize> = None;
     let mut sample_to_cohort: SmallVec<[GenotypeAllele; 4]> = SmallVec::with_capacity(m_s + 1);
     sample_to_cohort.push(GenotypeAllele::REF);
+    let mut non_del_locals: SmallVec<[usize; 4]> = SmallVec::new();
+    non_del_locals.push(0);
+    let mut del_locals: SmallVec<[usize; 4]> = SmallVec::new();
 
     for (s_idx, s_alt) in span_var.alt_alleles.iter().enumerate() {
         let local_idx = s_idx + 1;
@@ -798,9 +880,11 @@ pub fn project_spanning_variant_pl_with_ploidy(
             {
                 primary_del_local_idx = Some(local_idx);
             }
+            del_locals.push(local_idx);
             sample_to_cohort.push(star_allele);
         } else {
             // Non-deleting allele at `span_var.pos` carries reference base at `target_pos`
+            non_del_locals.push(local_idx);
             sample_to_cohort.push(GenotypeAllele::REF);
         }
     }
@@ -816,15 +900,146 @@ pub fn project_spanning_variant_pl_with_ploidy(
         }
     }
 
-    let remapped_gt = project_pl_from_mapping(
-        span_var,
-        total_cohort_alleles,
-        target_ploidy,
-        &sample_to_cohort,
-        &cohort_to_sample,
-        false,
-        out_pl,
-    );
+    let normalize_pl = |pls: &mut SmallVec<[u16; 6]>| {
+        if let Some(&min_pl) = pls.iter().min()
+            && min_pl > 0
+        {
+            for p in pls.iter_mut() {
+                *p -= min_pl;
+            }
+        }
+    };
+
+    if non_del_locals.len() == 1 && del_locals.len() <= 1 {
+        let remapped_gt = project_pl_from_mapping(
+            span_var,
+            total_cohort_alleles,
+            target_ploidy,
+            &sample_to_cohort,
+            &cohort_to_sample,
+            false,
+            out_pl,
+        );
+        normalize_pl(out_pl);
+        return (remapped_gt, primary_del_local_idx);
+    }
+
+    // Multiple local alleles map to cohort `REF` and/or `*`: take conservative `min(PL)` across
+    // each cohort allele's local allele set and re-normalize to `min(PL) == 0`.
+    let non_ref_slice = [non_ref_idx];
+    let cohort_local_sets = |c_idx: usize| -> &[usize] {
+        if c_idx == 0 {
+            non_del_locals.as_slice()
+        } else if cohort_alts[c_idx - 1].as_slice() == b"*" {
+            if del_locals.is_empty() {
+                &non_ref_slice
+            } else {
+                del_locals.as_slice()
+            }
+        } else {
+            &non_ref_slice
+        }
+    };
+
+    let remap_gt = |g: GenotypeAllele| -> GenotypeAllele {
+        match g.index() {
+            None => GenotypeAllele::MISSING,
+            Some(0) => GenotypeAllele::REF,
+            Some(local_idx) if local_idx <= m_s => sample_to_cohort[local_idx],
+            Some(_) => GenotypeAllele::MISSING,
+        }
+    };
+
+    let sample_total_gvcf_alleles = span_var.total_gvcf_alleles();
+    let expected_diploid_sample_pl = diploid_pl_count(sample_total_gvcf_alleles);
+    let expected_haploid_sample_pl = haploid_pl_count(sample_total_gvcf_alleles);
+
+    let remapped_gt = if target_ploidy == 1 {
+        let h0 = if span_var.is_haploid() {
+            remap_gt(span_var.gt[0])
+        } else {
+            let g0 = remap_gt(span_var.gt[0]);
+            let g1 = remap_gt(span_var.gt[1]);
+            if g0 == g1 { g0 } else { GenotypeAllele::MISSING }
+        };
+        let num_out_pl = haploid_pl_count(total_cohort_alleles);
+        out_pl.reserve(num_out_pl);
+        if span_var.pl.len() == expected_haploid_sample_pl {
+            for k in 0..total_cohort_alleles {
+                let best = cohort_local_sets(k)
+                    .iter()
+                    .map(|&sk| span_var.pl[sk])
+                    .min()
+                    .unwrap_or(0);
+                out_pl.push(best);
+            }
+            normalize_pl(out_pl);
+        } else if span_var.pl.len() >= expected_diploid_sample_pl {
+            for k in 0..total_cohort_alleles {
+                let locals_k = cohort_local_sets(k);
+                let mut best = u16::MAX;
+                for &a in locals_k {
+                    for &b in locals_k {
+                        best = best.min(span_var.pl[diploid_pl_index(a, b)]);
+                    }
+                }
+                out_pl.push(if best == u16::MAX { 0 } else { best });
+            }
+            normalize_pl(out_pl);
+        } else {
+            out_pl.resize(num_out_pl, 0);
+        }
+        [h0, GenotypeAllele::NONE]
+    } else {
+        let gt = if span_var.is_haploid() {
+            let g0 = remap_gt(span_var.gt[0]);
+            [g0, g0]
+        } else {
+            [remap_gt(span_var.gt[0]), remap_gt(span_var.gt[1])]
+        };
+        let num_out_pl = diploid_pl_count(total_cohort_alleles);
+        out_pl.reserve(num_out_pl);
+        if span_var.pl.len() >= expected_diploid_sample_pl {
+            for k in 0..total_cohort_alleles {
+                let locals_k = cohort_local_sets(k);
+                for j in 0..=k {
+                    let locals_j = cohort_local_sets(j);
+                    let mut best = u16::MAX;
+                    for &a in locals_j {
+                        for &b in locals_k {
+                            best = best.min(span_var.pl[diploid_pl_index(a, b)]);
+                        }
+                    }
+                    out_pl.push(if best == u16::MAX { 0 } else { best });
+                }
+            }
+            normalize_pl(out_pl);
+        } else if span_var.pl.len() == expected_haploid_sample_pl {
+            let mut h_pl: SmallVec<[u16; 8]> = SmallVec::with_capacity(total_cohort_alleles);
+            for k in 0..total_cohort_alleles {
+                let best = cohort_local_sets(k)
+                    .iter()
+                    .map(|&sk| span_var.pl[sk])
+                    .min()
+                    .unwrap_or(0);
+                h_pl.push(best);
+            }
+            for k in 0..total_cohort_alleles {
+                for j in 0..=k {
+                    if j == k {
+                        out_pl.push(h_pl[k]);
+                    } else {
+                        out_pl.push(h_pl[j].max(h_pl[k]));
+                    }
+                }
+            }
+            normalize_pl(out_pl);
+        } else {
+            out_pl.resize(num_out_pl, 0);
+        }
+        gt
+    };
+
     (remapped_gt, primary_del_local_idx)
 }
 
@@ -1073,6 +1288,33 @@ mod tests {
     }
 
     #[test]
+    fn test_haploid_ref_block_pl_coercion_and_native_fallback() {
+        // 1. DeepVariant sex-aware diploid RefBlock: PL=0,9959,539 -> haploid [0, 539]
+        let dv_block = RefBlock::new(2_781_480, 2_781_926, 17, 9959, 539, 50, 0);
+        let mut out_pl = SmallVec::new();
+        project_ref_block_pl_with_ploidy(&dv_block, 1, 1, &mut out_pl);
+        assert_eq!(out_pl.as_slice(), &[0, 539]);
+
+        // 2. Ambiguous diploid RefBlock: PL=0,990,0 -> haploid [0, 0] (NOT [0, 990])
+        let ambig_block = RefBlock::new(2_844_628, 2_844_700, 3, 990, 0, 0, 0);
+        project_ref_block_pl_with_ploidy(&ambig_block, 1, 1, &mut out_pl);
+        assert_eq!(out_pl.as_slice(), &[0, 0]);
+
+        // 3. Native haploid RefBlock with pl_01=45, pl_11=0 -> falls back to pl_01 -> [0, 45]
+        let native_hap = RefBlock::new(5_000_001, 5_000_100, 20, 45, 0, 40, REF_FLAG_HAPLOID);
+        project_ref_block_pl_with_ploidy(&native_hap, 1, 1, &mut out_pl);
+        assert_eq!(out_pl.as_slice(), &[0, 45]);
+    }
+
+    #[test]
+    fn test_allele_deletes_pos_ignores_symbolic_star() {
+        // A `*` allele from an upstream deletion never defines a new deletion span.
+        assert!(!allele_deletes_pos(1000, b"ACGTACGT", b"*", 1002));
+        // Concrete deletion still deletes covered positions.
+        assert!(allele_deletes_pos(1000, b"ACGTACGT", b"A", 1002));
+    }
+
+    #[test]
     fn test_missing_ref_block_preserves_nonzero_pl00_and_unseen_nocall_zeroes_pl() {
         // 1-bp `./.` RefBlock with PL = [29, 0, 2369] and GQ = 0
         let missing_rb = RefBlock::new_with_pl00(
@@ -1188,5 +1430,80 @@ mod tests {
         let mut zero_pl = smallvec![0, 0, 0, 0, 0, 0];
         reproject_compound_het_spanning_pl(&span_var, 1002, 3, 2, &mut zero_pl);
         assert_eq!(zero_pl.as_slice(), &[0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_multiallelic_upstream_spanning_deletion_pl_projection_and_normalization() {
+        // Case 1 (25:34856194 -> 25:34856201): 1|2 where allele 1 deletes target_pos and allele 2 is non-deleting insertion
+        let span_mixed = VariantRecord {
+            pos: 34_856_194,
+            qual: 91.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
+            alt_alleles: smallvec![
+                AlleleBytes::from_slice(b"A"),
+                AlleleBytes::from_slice(b"AAACAAAAAAAC"),
+            ],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            phased: true,
+            gq: 48,
+            dp: 33,
+            min_dp: None,
+            ad: smallvec![6, 11, 15, 0],
+            vaf: smallvec![0.333333, 0.454545, 0.0],
+            pl: smallvec![72, 36, 66, 30, 0, 58, 990, 990, 990, 990],
+            ps: Some(34_825_202),
+        };
+        let cohort_alts = [
+            AlleleBytes::from_slice(b"AAAAC"),
+            AlleleBytes::from_slice(b"*"),
+        ];
+        let mut out_pl = SmallVec::new();
+        let (gt, del_idx) = project_spanning_variant_pl_with_ploidy(
+            &span_mixed,
+            34_856_201,
+            &cohort_alts,
+            2,
+            &mut out_pl,
+        );
+        assert_eq!(gt, [GenotypeAllele::allele(2), GenotypeAllele::REF]);
+        assert_eq!(del_idx, Some(1));
+        assert_eq!(out_pl.as_slice(), &[30, 990, 990, 0, 990, 66]);
+        assert_eq!(out_pl.iter().copied().min(), Some(0));
+        assert_eq!(out_pl[diploid_pl_index(0, 2)], 0);
+
+        // Case 2: 1/2 where BOTH alleles 1 and 2 delete target_pos
+        let span_both_del = VariantRecord {
+            pos: 1000,
+            qual: 80.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"ACGTA"),
+            alt_alleles: smallvec![
+                AlleleBytes::from_slice(b"A"),
+                AlleleBytes::from_slice(b"AC"),
+            ],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            phased: false,
+            gq: 40,
+            dp: 30,
+            min_dp: None,
+            ad: smallvec![2, 14, 14, 0],
+            vaf: smallvec![0.4667, 0.4667, 0.0],
+            pl: smallvec![80, 45, 50, 40, 0, 48, 990, 990, 990, 990],
+            ps: None,
+        };
+        let cohort_alts_2 = [AlleleBytes::from_slice(b"T"), AlleleBytes::from_slice(b"*")];
+        let (gt2, _) = project_spanning_variant_pl_with_ploidy(
+            &span_both_del,
+            1002,
+            &cohort_alts_2,
+            2,
+            &mut out_pl,
+        );
+        assert_eq!(gt2, [GenotypeAllele::allele(2), GenotypeAllele::allele(2)]);
+        assert_eq!(out_pl.iter().copied().min(), Some(0));
+        assert_eq!(out_pl[diploid_pl_index(2, 2)], 0);
+        assert_eq!(out_pl[diploid_pl_index(0, 0)], 80);
+        assert_eq!(out_pl[diploid_pl_index(0, 2)], 40);
     }
 }

@@ -231,20 +231,20 @@ impl FilterStatus {
 
 /// Encodes a single allele slot in a haploid or diploid `GT` field.
 /// - `0` represents `REF`.
-/// - `1..=253` represents a 1-based alternate allele index.
-/// - `u8::MAX - 1` (`0xFE`, [`GenotypeAllele::NONE`]) marks the unused second slot of a haploid genotype.
-/// - `u8::MAX` (`0xFF`, [`GenotypeAllele::MISSING`]) represents a missing allele (`.`).
+/// - `1..=65533` represents a 1-based alternate allele index.
+/// - `u16::MAX - 1` (`0xFFFE`, [`GenotypeAllele::NONE`]) marks the unused second slot of a haploid genotype.
+/// - `u16::MAX` (`0xFFFF`, [`GenotypeAllele::MISSING`]) represents a missing allele (`.`).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GenotypeAllele(pub u8);
+pub struct GenotypeAllele(pub u16);
 
 impl GenotypeAllele {
-    pub const NONE: Self = Self(u8::MAX - 1);
-    pub const MISSING: Self = Self(u8::MAX);
+    pub const NONE: Self = Self(u16::MAX - 1);
+    pub const MISSING: Self = Self(u16::MAX);
     pub const REF: Self = Self(0);
 
     #[inline]
-    pub const fn allele(idx: u8) -> Self {
+    pub const fn allele(idx: u16) -> Self {
         Self(idx)
     }
 

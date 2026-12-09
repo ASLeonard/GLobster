@@ -83,6 +83,14 @@ pub fn parse_u8_clamped(bytes: &[u8]) -> Option<u8> {
     parse_u32_fast(bytes).map(|v| v.min(u8::MAX as u32) as u8)
 }
 
+#[inline]
+fn parse_gt_allele(bytes: &[u8]) -> GenotypeAllele {
+    match parse_u32_fast(bytes) {
+        Some(v) if v < GenotypeAllele::NONE.0 as u32 => GenotypeAllele(v as u16),
+        _ => GenotypeAllele::MISSING,
+    }
+}
+
 static POW10_F64: [f64; 13] = [
     1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
 ];
@@ -137,7 +145,7 @@ pub fn parse_gt(bytes: &[u8]) -> ([GenotypeAllele; 2], bool, bool) {
         }
         let d = b.wrapping_sub(b'0');
         if d <= 9 {
-            return ([GenotypeAllele(d), GenotypeAllele::NONE], false, false);
+            return ([GenotypeAllele(u16::from(d)), GenotypeAllele::NONE], false, false);
         }
     }
 
@@ -148,12 +156,12 @@ pub fn parse_gt(bytes: &[u8]) -> ([GenotypeAllele; 2], bool, bool) {
             let a0 = if bytes[0] == b'.' {
                 GenotypeAllele::MISSING
             } else {
-                GenotypeAllele(bytes[0].wrapping_sub(b'0'))
+                GenotypeAllele(u16::from(bytes[0].wrapping_sub(b'0')))
             };
             let a1 = if bytes[2] == b'.' {
                 GenotypeAllele::MISSING
             } else {
-                GenotypeAllele(bytes[2].wrapping_sub(b'0'))
+                GenotypeAllele(u16::from(bytes[2].wrapping_sub(b'0')))
             };
             let is_missing = a0.is_missing() || a1.is_missing();
             return ([a0, a1], phased, is_missing);
@@ -164,18 +172,12 @@ pub fn parse_gt(bytes: &[u8]) -> ([GenotypeAllele; 2], bool, bool) {
     let (sep_pos, phased) = match bytes.iter().position(|&b| b == b'/' || b == b'|') {
         Some(idx) => (idx, bytes[idx] == b'|'),
         None => {
-            let a0 = parse_u8_clamped(bytes)
-                .map(GenotypeAllele)
-                .unwrap_or(GenotypeAllele::MISSING);
+            let a0 = parse_gt_allele(bytes);
             return ([a0, GenotypeAllele::NONE], false, a0.is_missing());
         }
     };
-    let a0 = parse_u8_clamped(&bytes[..sep_pos])
-        .map(GenotypeAllele)
-        .unwrap_or(GenotypeAllele::MISSING);
-    let a1 = parse_u8_clamped(&bytes[sep_pos + 1..])
-        .map(GenotypeAllele)
-        .unwrap_or(GenotypeAllele::MISSING);
+    let a0 = parse_gt_allele(&bytes[..sep_pos]);
+    let a1 = parse_gt_allele(&bytes[sep_pos + 1..]);
     let is_missing = a0.is_missing() || a1.is_missing();
     ([a0, a1], phased, is_missing)
 }
@@ -1103,8 +1105,8 @@ fn consume_gt_colon(rem: &mut &[u8]) -> ([GenotypeAllele; 2], bool) {
             let d0 = b[0].wrapping_sub(b'0');
             let d1 = b[2].wrapping_sub(b'0');
             if (b[0] == b'.' || d0 <= 9) && (b[2] == b'.' || d1 <= 9) {
-                let a0 = if b[0] == b'.' { GenotypeAllele::MISSING } else { GenotypeAllele(d0) };
-                let a1 = if b[2] == b'.' { GenotypeAllele::MISSING } else { GenotypeAllele(d1) };
+                let a0 = if b[0] == b'.' { GenotypeAllele::MISSING } else { GenotypeAllele(u16::from(d0)) };
+                let a1 = if b[2] == b'.' { GenotypeAllele::MISSING } else { GenotypeAllele(u16::from(d1)) };
                 *rem = &b[4..];
                 return ([a0, a1], sep == b'|');
             }

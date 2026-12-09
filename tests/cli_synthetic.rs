@@ -120,10 +120,43 @@ fn run_globster(args: &[&str]) -> Output {
     output
 }
 
+fn sanitize_vcf45_local_number_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if line == "##fileformat=VCFv4.5" {
+        std::borrow::Cow::Borrowed("##fileformat=VCFv4.4")
+    } else if line.starts_with("##FORMAT=<")
+        && (line.contains(",Number=LR,")
+            || line.contains(",Number=LA,")
+            || line.contains(",Number=LG,"))
+    {
+        std::borrow::Cow::Owned(
+            line.replace(",Number=LR,", ",Number=.,")
+                .replace(",Number=LA,", ",Number=.,")
+                .replace(",Number=LG,", ",Number=.,"),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(line)
+    }
+}
+
 fn read_vcf_gz_records(path: &Path) -> Result<(vcf::Header, Vec<RecordBuf>)> {
+    use std::io::BufRead as _;
+
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let mut reader = vcf::io::Reader::new(bgzf::io::Reader::new(file));
-    let header = reader.read_header()?;
+    let mut buf_reader = std::io::BufReader::new(bgzf::io::Reader::new(file));
+    let mut parser = vcf::header::Parser::default();
+    let mut line_buf = String::new();
+    while buf_reader.read_line(&mut line_buf)? > 0 {
+        let trimmed = line_buf.trim_end_matches(&['\r', '\n'][..]);
+        let sanitized = sanitize_vcf45_local_number_line(trimmed);
+        let is_chrom = trimmed.starts_with("#CHROM\t");
+        parser.parse_partial(sanitized.as_bytes())?;
+        line_buf.clear();
+        if is_chrom {
+            break;
+        }
+    }
+    let header = parser.finish()?;
+    let mut reader = vcf::io::Reader::new(buf_reader);
     let records = reader
         .record_bufs(&header)
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -131,9 +164,33 @@ fn read_vcf_gz_records(path: &Path) -> Result<(vcf::Header, Vec<RecordBuf>)> {
 }
 
 fn read_bcf_records(path: &Path) -> Result<(vcf::Header, Vec<RecordBuf>)> {
+    use std::io::Read as _;
+
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut reader = bcf::io::Reader::new(file);
-    let header = reader.read_header()?;
+    let mut hr = reader.header_reader();
+    let magic = hr.read_magic_number()?;
+    anyhow::ensure!(magic == *b"BCF", "invalid BCF magic");
+    let _ver = hr.read_format_version()?;
+    let mut raw_hr = hr.raw_vcf_header_reader()?;
+    let mut raw_text = String::new();
+    raw_hr.read_to_string(&mut raw_text)?;
+    raw_hr.discard_to_end()?;
+
+    let mut parser = vcf::header::Parser::default();
+    let mut string_maps = vcf::header::StringMaps::default();
+    for line in raw_text.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let sanitized = sanitize_vcf45_local_number_line(trimmed);
+        let entry = parser.parse_partial(sanitized.as_bytes())?;
+        string_maps.insert_entry(&entry)?;
+    }
+    let mut header = parser.finish()?;
+    *header.string_maps_mut() = string_maps;
+
     let mut records = Vec::new();
     for res in reader.records() {
         let rec = res?;
@@ -245,6 +302,11 @@ fn test_cli_synthetic_end_to_end_smoke() -> Result<()> {
     let _tbi = tabix::fs::read(&tbi_path)?;
 
     let (vcf_header, vcf_records) = read_vcf_gz_records(&vcf_out)?;
+    assert_eq!(
+        vcf_header.file_format(),
+        noodles::vcf::header::FileFormat::new(4, 2),
+        "default output must be VCFv4.2 for downstream compatibility"
+    );
     assert_eq!(
         vcf_header.sample_names().iter().map(String::as_str).collect::<Vec<_>>(),
         vec!["SYNTH_1", "SYNTH_2", "SYNTH_3"]
@@ -430,16 +492,39 @@ fn test_cli_rnc_masking_rich_info_and_provenance() -> Result<()> {
         ]);
     }
 
-    // Check raw VCF header provenance & conditional RNC / masked GT at chr1:2000 (SYNTH_1 DP=32, SYNTH_2 DP=29 < 30)
+    // Default run omits per-sample ##SAMPLE/##META lines while retaining compact ##GLobster_input_profile
     let mut vcf_raw = String::new();
     bgzf::io::Reader::new(File::open(&out_vcf)?).read_to_string(&mut vcf_raw)?;
     assert!(vcf_raw.contains("##GLobster_version="));
     assert!(vcf_raw.contains("rnc=true;info=ALL"));
+    assert!(vcf_raw.contains("sample_headers=false"));
     assert!(vcf_raw.contains("##GLobster_input_profile=<ID=P1,Count=1,DeepVariant_version=\"1.9.0\">"));
     assert!(vcf_raw.contains("##GLobster_input_profile=<ID=P2,Count=1,DeepVariant_version=\"1.10.0\">"));
-    assert!(vcf_raw.contains("##META=<ID=InputProfile,Type=String,Number=1,Values=[P1, P2]>"));
-    assert!(vcf_raw.contains("##SAMPLE=<ID=SYNTH_1,InputProfile=P1>"));
-    assert!(vcf_raw.contains("##SAMPLE=<ID=SYNTH_2,InputProfile=P2>"));
+    assert!(!vcf_raw.contains("##META=<ID=InputProfile"));
+    assert!(!vcf_raw.contains("##SAMPLE=<ID="));
+
+    // Opt-in --sample-headers emits ##META and per-sample ##SAMPLE lines
+    let out_sample_hdrs = dir.path().join("rich_sample_headers.vcf.gz");
+    run_globster(&[
+        s1_path.to_str().unwrap(),
+        s2_path.to_str().unwrap(),
+        "--rnc",
+        "--min-sample-dp",
+        "30",
+        "--info",
+        "ALL",
+        "--sample-headers",
+        "-t",
+        "2",
+        "-o",
+        out_sample_hdrs.to_str().unwrap(),
+    ]);
+    let mut vcf_sample_hdrs_raw = String::new();
+    bgzf::io::Reader::new(File::open(&out_sample_hdrs)?).read_to_string(&mut vcf_sample_hdrs_raw)?;
+    assert!(vcf_sample_hdrs_raw.contains("sample_headers=true"));
+    assert!(vcf_sample_hdrs_raw.contains("##META=<ID=InputProfile,Type=String,Number=1,Values=\"P1, P2\">"));
+    assert!(vcf_sample_hdrs_raw.contains("##SAMPLE=<ID=SYNTH_1,InputProfile=P1>"));
+    assert!(vcf_sample_hdrs_raw.contains("##SAMPLE=<ID=SYNTH_2,InputProfile=P2>"));
 
     let (vcf_header, vcf_records) = read_vcf_gz_records(&out_vcf)?;
     let (bcf_header, bcf_records) = read_bcf_records(&out_bcf)?;
@@ -765,6 +850,747 @@ fn cli_adaptive_io_compression_level_zero_and_vcf_rejection() -> Result<()> {
         err_msg.contains(".vcf.gz") && err_msg.contains(".bcf"),
         "expected guidance mentioning .vcf.gz/.bcf in stderr, got:\n{err_msg}"
     );
+
+    Ok(())
+}
+
+#[test]
+fn test_cli_homopolymer_default_off_and_uncalled_excluded() -> Result<()> {
+    let dir = tempdir()?;
+    let gvcf_path = dir.path().join("S1.g.vcf.gz");
+    // Site 1 (chr20:105364): Pichuan's exact reproducer — 1 called del (C) + 1 uncalled ins (CAA)
+    // Site 2 (chr20:105500): 2 called same-motif homopolymer alleles (1/2 on CA,CAA)
+    let gvcf_text = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr20,length=1000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr20\t105364\t.\tCA\tC,CAA,<*>\t50\tPASS\t.\tGT:GQ:DP:AD:PL\t0/1:30:34:15,19,0,0:30,0,30,990,990,990,990,990,990,990
+chr20\t105500\t.\tC\tCA,CAA,<*>\t60\tPASS\t.\tGT:GQ:DP:AD:PL\t1/2:40:30:2,14,14,0:380,350,360,370,0,340,420,400,410,990
+";
+    write_indexed_gvcf_from_str(&gvcf_path, gvcf_text)?;
+
+    // 1. Default invocation: both sites must be PASS
+    let out_default = dir.path().join("default.vcf.gz");
+    run_globster(&[gvcf_path.to_str().unwrap(), "-o", out_default.to_str().unwrap()]);
+    let (hdr_def, recs_def) = read_vcf_gz_records(&out_default)?;
+    assert_eq!(recs_def.len(), 2);
+    assert_eq!(
+        record_signature(&hdr_def, &recs_def[0]).4,
+        vec!["PASS".to_string()]
+    );
+    assert_eq!(
+        record_signature(&hdr_def, &recs_def[1]).4,
+        vec!["PASS".to_string()]
+    );
+
+    // 2. Explicit `--max-homopolymer-alleles 2`:
+    //    chr20:105364 stays PASS (only 1 called homopolymer ALT; CAA in UNCALLED is excluded),
+    //    chr20:105500 gets FILTER=Homopolymer (2 called same-motif homopolymer ALTs).
+    let out_hp2 = dir.path().join("hp2.vcf.gz");
+    run_globster(&[
+        gvcf_path.to_str().unwrap(),
+        "--max-homopolymer-alleles",
+        "2",
+        "-o",
+        out_hp2.to_str().unwrap(),
+    ]);
+    let (hdr_hp2, recs_hp2) = read_vcf_gz_records(&out_hp2)?;
+    assert_eq!(recs_hp2.len(), 2);
+    assert_eq!(
+        record_signature(&hdr_hp2, &recs_hp2[0]).4,
+        vec!["PASS".to_string()]
+    );
+    assert_eq!(
+        record_signature(&hdr_hp2, &recs_hp2[1]).4,
+        vec!["Homopolymer".to_string()]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_cli_sex_aware_dv110_sex_map_par_and_haploid_contigs() -> Result<()> {
+    let dir = tempdir()?;
+    let male_path = dir.path().join("MALE_1.g.vcf.gz");
+    let male2_path = dir.path().join("MALE_2.g.vcf.gz");
+    let female_path = dir.path().join("FEMALE_1.g.vcf.gz");
+    let bad_male_path = dir.path().join("BAD_MALE.g.vcf.gz");
+    let sex_path = dir.path().join("sex.ped");
+    let par_path = dir.path().join("par.bed");
+
+    fs::write(
+        &sex_path,
+        "1\tMALE_1\t0\t0\t1\t0\n1\tMALE_2\t0\t0\t1\t0\n1\tFEMALE_1\t0\t0\t2\t0\n",
+    )?;
+    fs::write(&par_path, "chrX\t10000\t2781479\n")?;
+
+    // Male called with DeepVariant 1.10.0 --haploid_contigs="chrX,chrY" + PAR BED:
+    // - PAR1 het at 500000
+    // - PAR-straddling RefBlock 2781470..=2781500
+    // - Non-PAR RefBlock 2781501..=2781926 (PL=0,990,0 ambiguous)
+    // - Non-PAR 1/1 variant at 2781927
+    // - Non-PAR RefBlock 2781928..=2782000 (PL=0,9959,539)
+    // - Non-PAR chrY 0/0 RefBlock
+    // - chrM 1/1 homozygous diploid variant
+    let male_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chrX,length=156040895>
+##contig=<ID=chrY,length=57227415>
+##contig=<ID=chrM,length=16569>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tMALE_1
+chrX\t500000\t.\tG\tA,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,420,500,480,990
+chrX\t2781470\t.\tT\t<*>\t0\t.\tEND=2781500\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:42:25:28:0,42,659
+chrX\t2781501\t.\tC\t<*>\t0\t.\tEND=2781926\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:0:3:3:0,990,0
+chrX\t2781927\t.\tA\tG,<*>\t52.5\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:52:28:0,28,0:1,0:52,99,0,990,990,990
+chrX\t2781928\t.\tT\t<*>\t0\t.\tEND=2782000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:17:22:0,9959,539
+chrY\t10000000\t.\tA\t<*>\t0\t.\tEND=10001000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:15:18:0,9959,400
+chrM\t1000\t.\tT\tC,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:80:0,80,0:1,0:800,120,0,820,140,990
+";
+
+    let female_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chrX,length=156040895>
+##contig=<ID=chrY,length=57227415>
+##contig=<ID=chrM,length=16569>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tFEMALE_1
+chrX\t499990\t.\tN\t<*>\t0\t.\tEND=500010\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:30:32:0,50,500
+chrX\t2781479\t.\tC\tT,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:40:30:15,15,0:0.5,0:400,0,420,450,450,900
+chrX\t2781480\t.\tG\tA,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:40:30:15,15,0:0.5,0:400,0,420,450,450,900
+chrX\t2781481\t.\tN\t<*>\t0\t.\tEND=2781926\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:30:32:0,50,500
+chrX\t2781600\t.\tA\tC,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:40:30:15,15,0:0.5,0:400,0,420,450,450,900
+chrX\t2781927\t.\tA\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:42:30:15,15,0:0.5,0:420,0,440,460,460,900
+chrX\t2781928\t.\tN\t<*>\t0\t.\tEND=2781929\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:30:32:0,50,500
+chrX\t2781930\t.\tT\tC,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:40:30:15,15,0:0.5,0:400,0,420,450,450,900
+chrY\t10000500\t.\tG\tT,<*>\t20.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:10:2:1,1,0:0.5,0:50,0,50,60,60,100
+chrM\t1000\t.\tT\tC,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:80:0,80,0:1,0:800,120,0,820,140,990
+";
+
+    let male2_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chrX,length=156040895>
+##contig=<ID=chrY,length=57227415>
+##contig=<ID=chrM,length=16569>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tMALE_2
+chrY\t10000500\t.\tG\tT,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:25:0,25,0:1,0:500,75,0,520,90,990
+";
+
+    write_indexed_gvcf_from_str(&male_path, male_vcf)?;
+    write_indexed_gvcf_from_str(&male2_path, male2_vcf)?;
+    write_indexed_gvcf_from_str(&female_path, female_vcf)?;
+
+    let out_vcf = dir.path().join("sex_aware.vcf.gz");
+    run_globster(&[
+        male_path.to_str().unwrap(),
+        male2_path.to_str().unwrap(),
+        female_path.to_str().unwrap(),
+        "--sex-map",
+        sex_path.to_str().unwrap(),
+        "--par-bed",
+        par_path.to_str().unwrap(),
+        "--haploid-contigs",
+        "chrM",
+        "-o",
+        out_vcf.to_str().unwrap(),
+    ]);
+
+    let (hdr, recs) = read_vcf_gz_records(&out_vcf)?;
+    // chrX: 500000, 2781479, 2781480, 2781600, 2781927, 2781930; chrY: 10000500; chrM: 1000
+    assert_eq!(recs.len(), 8);
+
+    let sigs: Vec<_> = recs.iter().map(|r| record_signature(&hdr, r)).collect();
+    assert_eq!(sigs[0].1, 500_000);
+    assert_eq!(
+        sigs[0].5,
+        vec![Some("0/1".into()), Some("./.".into()), Some("0/0".into())]
+    );
+    assert_eq!(sigs[1].1, 2_781_479);
+    assert_eq!(
+        sigs[1].5,
+        vec![Some("0/0".into()), Some("./.".into()), Some("0/1".into())]
+    );
+    assert_eq!(sigs[2].1, 2_781_480);
+    assert_eq!(
+        sigs[2].5,
+        vec![Some("0".into()), None, Some("0/1".into())]
+    );
+    assert_eq!(sigs[3].1, 2_781_600);
+    assert_eq!(
+        sigs[3].5,
+        vec![Some("0".into()), None, Some("0/1".into())]
+    );
+    assert_eq!(sigs[4].1, 2_781_927);
+    assert_eq!(
+        sigs[4].5,
+        vec![Some("1".into()), None, Some("0/1".into())]
+    );
+    assert_eq!(sigs[5].1, 2_781_930);
+    assert_eq!(
+        sigs[5].5,
+        vec![Some("0".into()), None, Some("0/1".into())]
+    );
+    assert_eq!(sigs[6].0, "chrY");
+    assert_eq!(
+        sigs[6].5,
+        vec![Some("0".into()), Some("1".into()), None]
+    );
+    assert_eq!(sigs[7].0, "chrM");
+    assert_eq!(
+        sigs[7].5,
+        vec![Some("1".into()), None, Some("1".into())]
+    );
+
+    // Check raw PL lines for ambiguous RefBlock (PL=0,0) and non-PAR RefBlock (PL=0,539)
+    let mut raw_text = String::new();
+    use std::io::Read as _;
+    bgzf::io::Reader::new(File::open(&out_vcf)?).read_to_string(&mut raw_text)?;
+    let data_lines: Vec<&str> = raw_text.lines().filter(|l| !l.starts_with('#')).collect();
+    assert!(data_lines[3].contains("\t0:0:3:3:.:.:0,0:PASS\t"));
+    assert!(data_lines[4].contains("\t1:52:28:.:0,28:1:52,0:PASS\t"));
+    assert!(data_lines[5].contains("\t0:50:22:17:.:.:0,539:PASS\t"));
+
+    // Verify a non-sex-aware male het (0/1 outside PAR) still exits non-zero
+    let bad_male_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chrX,length=156040895>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tMALE_1
+chrX\t5000000\t.\tA\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,420,500,480,990
+";
+    write_indexed_gvcf_from_str(&bad_male_path, bad_male_vcf)?;
+    let fail_out = dir.path().join("should_fail.vcf.gz");
+    let status = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            bad_male_path.to_str().unwrap(),
+            "--sex-map",
+            sex_path.to_str().unwrap(),
+            "--par-bed",
+            par_path.to_str().unwrap(),
+            "-o",
+            fail_out.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(!status.status.success());
+
+    Ok(())
+}
+
+#[test]
+fn test_cli_bcf_gt_above_62_alts() -> Result<()> {
+    let dir = tempdir()?;
+    let mut gvcf_paths = Vec::new();
+    for i in 1..=65usize {
+        let p = dir.path().join(format!("S{i:02}.g.vcf.gz"));
+        let ins: String = std::iter::repeat_n('C', i).collect();
+        let text = format!(
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS{i:02}
+chr1\t1000\t.\tA\tA{ins},<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0:0.5,0:500,0,480,550,520,990
+"
+        );
+        write_indexed_gvcf_from_str(&p, &text)?;
+        gvcf_paths.push(p);
+    }
+
+    let list_path = dir.path().join("gvcfs_65.txt");
+    let list_body: String = gvcf_paths
+        .iter()
+        .map(|p| format!("{}\n", p.display()))
+        .collect();
+    fs::write(&list_path, list_body)?;
+
+    let bcf_out = dir.path().join("cohort_65.bcf");
+    run_globster(&[
+        "-L",
+        list_path.to_str().unwrap(),
+        "-o",
+        bcf_out.to_str().unwrap(),
+    ]);
+
+    let (hdr, recs) = read_bcf_records(&bcf_out)?;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].alternate_bases().as_ref().len(), 65);
+    let gts = record_gts(&hdr, &recs[0]);
+    assert_eq!(gts.len(), 65);
+    for (idx, gt) in gts.iter().enumerate() {
+        let expected = format!("0/{}", idx + 1);
+        assert_eq!(gt.as_deref(), Some(expected.as_str()), "sample {idx} GT mismatch");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_cli_pvcf_strategy1_strategy3_and_chained_updates() -> Result<()> {
+    let dir = tempdir()?;
+    let s1_path = dir.path().join("HG003.g.vcf.gz");
+    let s2_path = dir.path().join("HG004.g.vcf.gz");
+    let s3_path = dir.path().join("HG002.g.vcf.gz");
+    let s4_path = dir.path().join("S4.g.vcf.gz");
+
+    let ref32 = "ACGTACGTACGTACGTACGTACGTACGTACGT";
+    let ref25 = "TTTACGTACGTACGTACGTACGTAC";
+
+    let s1_vcf = format!(
+        "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=50000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG003
+chr1\t38882000\t.\tN\t<*>\t0\t.\tEND=38882299\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38882300\t.\t{ref32}\tA,<*>\t65.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:55:30:15,15,0:0.5,0:600,0,580,650,620,990
+chr1\t38882301\t.\tN\t<*>\t0\t.\tEND=38882332\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:45:20:25:0,45,450
+chr1\t38882333\t.\tT\tA,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:28:14,14,0:0.5,0:500,0,480,550,520,990
+chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882999\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38883000\t.\tG\tC,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,420,500,480,990
+chr1\t38883001\t.\tN\t<*>\t0\t.\tEND=38886000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+"
+    );
+    let s2_vcf = format!(
+        "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=50000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG004
+chr1\t38882000\t.\tN\t<*>\t0\t.\tEND=38882330\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38882331\t.\t{ref25}\tT,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:58:32:16,16,0:0.5,0:650,0,620,700,680,990
+chr1\t38882332\t.\tN\t<*>\t0\t.\tEND=38883999\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38884000\t.\tA\tG,<*>\t62.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15,0:0.5,0:500,0,480,550,520,990
+chr1\t38884001\t.\tN\t<*>\t0\t.\tEND=38886000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+"
+    );
+    let s3_vcf = format!(
+        "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=50000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002
+chr1\t38882000\t.\tN\t<*>\t0\t.\tEND=38882299\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38882300\t.\t{ref32}\tA,<*>\t90.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:65:34:0,34,0:1,0:900,102,0,920,120,990
+chr1\t38882301\t.\tN\t<*>\t0\t.\tEND=38882332\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:45:20:25:0,45,450
+chr1\t38882333\t.\tT\tA,<*>\t88.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:62:32:0,32,0:1,0:880,96,0,900,110,990
+chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882999\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38883000\t.\tG\tT,<*>\t58.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:46:30:15,15,0:0.5,0:460,0,440,510,490,990
+chr1\t38883001\t.\tN\t<*>\t0\t.\tEND=38886000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+"
+    );
+    let s4_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=50000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS4
+chr1\t38882000\t.\tN\t<*>\t0\t.\tEND=38884999\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+chr1\t38885000\t.\tC\tT,<*>\t64.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:32:16,16,0:0.5,0:520,0,500,560,540,990
+chr1\t38885001\t.\tN\t<*>\t0\t.\tEND=38886000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25:30:0,50,500
+";
+
+    write_indexed_gvcf_from_str(&s1_path, &s1_vcf)?;
+    write_indexed_gvcf_from_str(&s2_path, &s2_vcf)?;
+    write_indexed_gvcf_from_str(&s3_path, &s3_vcf)?;
+    write_indexed_gvcf_from_str(&s4_path, s4_vcf)?;
+
+    // Batch 4-sample reference
+    let batch_out = dir.path().join("batch4.vcf.gz");
+    run_globster(&[
+        s1_path.to_str().unwrap(),
+        s2_path.to_str().unwrap(),
+        s3_path.to_str().unwrap(),
+        s4_path.to_str().unwrap(),
+        "-o",
+        batch_out.to_str().unwrap(),
+    ]);
+
+    // Base 2-sample cohort
+    let step2_out = dir.path().join("step2.vcf.gz");
+    run_globster(&[
+        s1_path.to_str().unwrap(),
+        s2_path.to_str().unwrap(),
+        "-o",
+        step2_out.to_str().unwrap(),
+    ]);
+
+    // Strategy 1 chained: 2 -> 3 -> 4 (passing all existing + new gVCFs)
+    let s1_step3 = dir.path().join("s1_step3.vcf.gz");
+    run_globster(&[
+        "--pVCF",
+        step2_out.to_str().unwrap(),
+        s1_path.to_str().unwrap(),
+        s2_path.to_str().unwrap(),
+        s3_path.to_str().unwrap(),
+        "-o",
+        s1_step3.to_str().unwrap(),
+    ]);
+    let s1_step4 = dir.path().join("s1_step4.vcf.gz");
+    run_globster(&[
+        "--pVCF",
+        s1_step3.to_str().unwrap(),
+        s1_path.to_str().unwrap(),
+        s2_path.to_str().unwrap(),
+        s3_path.to_str().unwrap(),
+        s4_path.to_str().unwrap(),
+        "-o",
+        s1_step4.to_str().unwrap(),
+    ]);
+
+    // Strategy 3 chained: 2 -> 3 -> 4 (passing only new gVCFs)
+    let s3_step3 = dir.path().join("s3_step3.vcf.gz");
+    run_globster(&[
+        "--pVCF",
+        step2_out.to_str().unwrap(),
+        s3_path.to_str().unwrap(),
+        "-o",
+        s3_step3.to_str().unwrap(),
+    ]);
+    let s3_step4 = dir.path().join("s3_step4.vcf.gz");
+    run_globster(&[
+        "--pVCF",
+        s3_step3.to_str().unwrap(),
+        s4_path.to_str().unwrap(),
+        "-o",
+        s3_step4.to_str().unwrap(),
+    ]);
+
+    let (b_hdr, b_recs) = read_vcf_gz_records(&batch_out)?;
+    let (s1_hdr, s1_recs) = read_vcf_gz_records(&s1_step4)?;
+    let (s3_hdr, s3_recs) = read_vcf_gz_records(&s3_step4)?;
+
+    let b_sigs: Vec<_> = b_recs.iter().map(|r| record_signature(&b_hdr, r)).collect();
+    let s1_sigs: Vec<_> = s1_recs.iter().map(|r| record_signature(&s1_hdr, r)).collect();
+    let s3_sigs: Vec<_> = s3_recs.iter().map(|r| record_signature(&s3_hdr, r)).collect();
+
+    assert_eq!(b_sigs.len(), 6);
+    assert_eq!(s1_sigs, b_sigs, "Strategy 1 chained 2->3->4 must match batch 100%");
+    // Strategy 3 matches 100% on the first 5 sites (spanning deletions, multiallelic, clean),
+    // and emits ./. for omitted existing samples at novel singleton pos=38885000.
+    assert_eq!(s3_sigs[..5], b_sigs[..5]);
+    assert_eq!(s3_sigs[5].1, 38_885_000);
+    assert_eq!(
+        s3_sigs[5].5,
+        vec![
+            Some("./.".into()),
+            Some("./.".into()),
+            Some("./.".into()),
+            Some("0/1".into()),
+        ]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_cli_long_read_med_dp_phasing_and_multiallelic_span_del() -> Result<()> {
+    let dir = tempdir()?;
+    let lr1_path = dir.path().join("LR1.g.vcf.gz");
+    let lr2_path = dir.path().join("LR2.g.vcf.gz");
+
+    // LR1 has:
+    // - phased multiallelic 1|2 at 34856194 (allele 1 deletes 34856201, allele 2 does not), PS=34825202
+    // - phased local het SNP 0|1 at 34856201 on the non-deleting haplotype, PS=34825202
+    // - MED_DP RefBlocks (MIN_DP=12, MED_DP=31)
+    let lr1_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr25,length=50000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tLR1
+chr25\t34856000\t.\tN\t<*>\t0\t.\tEND=34856193\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:12:31:0,50,500
+chr25\t34856194\t.\tAAAAAAAAC\tA,AAACAAAAAAAC,<*>\t91.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL:PS\t1|2:48:33:6,11,15,0:0.333333,0.454545,0:72,36,66,30,0,58,990,990,990,990:34825202
+chr25\t34856201\t.\tA\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL:PS\t0|1:40:30:15,15,0:0.5,0:400,0,420,450,450,900:34825202
+chr25\t34856203\t.\tN\t<*>\t0\t.\tEND=34856300\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:12:31:0,50,500
+";
+    let lr2_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr25,length=50000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tLR2
+chr25\t34856000\t.\tN\t<*>\t0\t.\tEND=34856193\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:12:31:0,50,500
+chr25\t34856194\t.\tN\t<*>\t0\t.\tEND=34856250\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:12:31:0,50,500
+chr25\t34856251\t.\tT\tC,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL:PS\t1|0:45:29:14,15,0:0.5172,0:450,0,430,500,480,990:34856251
+";
+
+    write_indexed_gvcf_from_str(&lr1_path, lr1_vcf)?;
+    write_indexed_gvcf_from_str(&lr2_path, lr2_vcf)?;
+
+    let vcf_out = dir.path().join("longread.vcf.gz");
+    let bcf_out = dir.path().join("longread.bcf");
+    run_globster(&[
+        lr1_path.to_str().unwrap(),
+        lr2_path.to_str().unwrap(),
+        "-o",
+        vcf_out.to_str().unwrap(),
+    ]);
+    run_globster(&[
+        lr1_path.to_str().unwrap(),
+        lr2_path.to_str().unwrap(),
+        "-o",
+        bcf_out.to_str().unwrap(),
+    ]);
+
+    let (v_hdr, v_recs) = read_vcf_gz_records(&vcf_out)?;
+    let (b_hdr, b_recs) = read_bcf_records(&bcf_out)?;
+    assert_eq!(v_recs.len(), 3);
+    assert_eq!(b_recs.len(), 3);
+
+    for (hdr, recs) in [(&v_hdr, &v_recs), (&b_hdr, &b_recs)] {
+        let sig0 = record_signature(hdr, &recs[0]);
+        let sig1 = record_signature(hdr, &recs[1]);
+        let sig2 = record_signature(hdr, &recs[2]);
+        assert_eq!(sig0.1, 34_856_194);
+        assert_eq!(sig0.5, vec![Some("1|2".into()), Some("0/0".into())]);
+        assert_eq!(sig1.1, 34_856_201);
+        assert_eq!(sig1.3, vec!["G".to_string(), "*".to_string()]);
+        // Phased multiallelic 1|2 spanning deletion + 0|1 SNP preserves phasing: 2|1 (*|G)
+        assert_eq!(sig1.5, vec![Some("2|1".into()), Some("0/0".into())]);
+        assert_eq!(sig2.1, 34_856_251);
+        assert_eq!(sig2.5, vec![Some("0/0".into()), Some("1|0".into())]);
+    }
+
+    // Check raw VCF lines verify MED_DP -> FORMAT/DP=31, MIN_DP=12, and PS=34825202 preserved
+    let mut raw_text = String::new();
+    use std::io::Read as _;
+    bgzf::io::Reader::new(File::open(&vcf_out)?).read_to_string(&mut raw_text)?;
+    let data_lines: Vec<&str> = raw_text.lines().filter(|l| !l.starts_with('#')).collect();
+    assert!(
+        data_lines[0].contains("\t0/0:50:31:12:.:.:0,50,500,50,500,500:PASS:."),
+        "expected MED_DP=31 -> DP and MIN_DP=12 on RefBlock in line 0:\n{}",
+        data_lines[0]
+    );
+    assert!(
+        data_lines[1].contains("2|1:") && data_lines[1].contains(":34825202\t"),
+        "expected preserved PS=34825202 at compound-het site in line 1:\n{}",
+        data_lines[1]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_cli_local_alleles_vcf45_pvcf_and_above_253_alts() -> Result<()> {
+    use noodles::vcf::variant::record_buf::samples::sample::value::{
+        Array as SampleArray, Value as SampleValue,
+    };
+    use std::io::Read as _;
+
+    let dir = tempdir()?;
+    let g1 = dir.path().join("SYNTH_1.g.vcf.gz");
+    let g2 = dir.path().join("SYNTH_2.g.vcf.gz");
+    let g3 = dir.path().join("SYNTH_3.g.vcf.gz");
+    write_indexed_gvcf_from_str(&g1, SYNTH_1_GVCF)?;
+    write_indexed_gvcf_from_str(&g2, SYNTH_2_GVCF)?;
+    write_indexed_gvcf_from_str(&g3, SYNTH_3_GVCF)?;
+
+    // 1. Batch merge with --local-alleles --info ALL to VCF.gz and BCF
+    let vcf_out = dir.path().join("local_cohort.vcf.gz");
+    let bcf_out = dir.path().join("local_cohort.bcf");
+    run_globster(&[
+        g1.to_str().unwrap(),
+        g2.to_str().unwrap(),
+        g3.to_str().unwrap(),
+        "--local-alleles",
+        "--info",
+        "ALL",
+        "-o",
+        vcf_out.to_str().unwrap(),
+    ]);
+    run_globster(&[
+        g1.to_str().unwrap(),
+        g2.to_str().unwrap(),
+        g3.to_str().unwrap(),
+        "--local-alleles",
+        "--info",
+        "ALL",
+        "-o",
+        bcf_out.to_str().unwrap(),
+    ]);
+
+    let mut raw_vcf = String::new();
+    bgzf::io::Reader::new(File::open(&vcf_out)?).read_to_string(&mut raw_vcf)?;
+    assert!(raw_vcf.starts_with("##fileformat=VCFv4.5\n"));
+    assert!(raw_vcf.contains(";local_alleles=true"));
+    assert!(raw_vcf.contains("ID=LAD,Number=LR,"));
+    assert!(raw_vcf.contains("ID=LVAF,Number=LA,"));
+    assert!(raw_vcf.contains("ID=LPL,Number=LG,"));
+    assert!(raw_vcf.contains("\tGT:GQ:DP:MIN_DP:LAA:LAD:LVAF:LPL:FT\t"));
+
+    let (v_hdr, v_recs) = read_vcf_gz_records(&vcf_out)?;
+    let (b_hdr, b_recs) = read_bcf_records(&bcf_out)?;
+    assert_eq!(v_recs.len(), b_recs.len());
+    for (vr, br) in v_recs.iter().zip(b_recs.iter()) {
+        assert_eq!(record_signature(&v_hdr, vr), record_signature(&b_hdr, br));
+    }
+
+    // 2. --pVCF Strategy 1 and Strategy 3 incremental update parity with --local-alleles
+    let base_bcf = dir.path().join("base_local.bcf");
+    run_globster(&[
+        g1.to_str().unwrap(),
+        g2.to_str().unwrap(),
+        "--local-alleles",
+        "--info",
+        "ALL",
+        "-o",
+        base_bcf.to_str().unwrap(),
+    ]);
+    let s1_out = dir.path().join("pvcf_s1_local.vcf.gz");
+    let s3_out = dir.path().join("pvcf_s3_local.vcf.gz");
+    let g12 = format!(
+        "{},{},{}",
+        g1.to_str().unwrap(),
+        g2.to_str().unwrap(),
+        g3.to_str().unwrap()
+    );
+    let _ = g12;
+    let existing_list = dir.path().join("existing.txt");
+    fs::write(
+        &existing_list,
+        format!("{}\n{}\n", g1.display(), g2.display()),
+    )?;
+    run_globster(&[
+        "--pvcf",
+        base_bcf.to_str().unwrap(),
+        "--file-list",
+        existing_list.to_str().unwrap(),
+        g3.to_str().unwrap(),
+        "--local-alleles",
+        "--info",
+        "ALL",
+        "-o",
+        s1_out.to_str().unwrap(),
+    ]);
+    run_globster(&[
+        "--pvcf",
+        base_bcf.to_str().unwrap(),
+        g3.to_str().unwrap(),
+        "--local-alleles",
+        "--info",
+        "ALL",
+        "-o",
+        s3_out.to_str().unwrap(),
+    ]);
+    let (s1_hdr, s1_recs) = read_vcf_gz_records(&s1_out)?;
+    let (s3_hdr, s3_recs) = read_vcf_gz_records(&s3_out)?;
+    assert_eq!(s1_recs.len(), v_recs.len());
+    assert_eq!(s3_recs.len(), v_recs.len());
+    for (i, ((vr, r1), r3)) in v_recs
+        .iter()
+        .zip(s1_recs.iter())
+        .zip(s3_recs.iter())
+        .enumerate()
+    {
+        let exp = record_signature(&v_hdr, vr);
+        assert_eq!(exp, record_signature(&s1_hdr, r1));
+        if i < 4 {
+            assert_eq!(exp, record_signature(&s3_hdr, r3));
+        } else {
+            // Strategy 3 has no base record on chr2:500 so unrepresented samples become ./.
+            assert_eq!(
+                record_signature(&s3_hdr, r3),
+                (
+                    "chr2".into(),
+                    500,
+                    "T".into(),
+                    vec!["C".into()],
+                    vec!["PASS".into()],
+                    vec![Some("./.".into()), Some("./.".into()), Some("1/1".into())],
+                )
+            );
+        }
+    }
+
+    // 3. >253 ALT alleles at a single locus via CLI --local-alleles (260 samples, 260 distinct ALT alleles)
+    let multi_dir = dir.path().join("alts260");
+    fs::create_dir_all(&multi_dir)?;
+    let mut list_contents = String::new();
+    let num_alts = 260usize;
+    let mut expected_alts: Vec<String> = Vec::with_capacity(num_alts);
+    for i in 0..num_alts {
+        let len = i + 2;
+        let alt = format!("A{}", "C".repeat(len - 1));
+        expected_alts.push(alt);
+    }
+    for (i, alt) in expected_alts.iter().enumerate() {
+        let p = multi_dir.join(format!("A{i:03}.g.vcf.gz"));
+        let gvcf = format!(
+            "##fileformat=VCFv4.2\n\
+             ##contig=<ID=chr1,length=10000>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA{i:03}\n\
+             chr1\t500\t.\tA\t{alt},<*>\t60\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,430,500,480,990\n"
+        );
+        write_indexed_gvcf_from_str(&p, &gvcf)?;
+        list_contents.push_str(&format!("{}\n", p.display()));
+    }
+    let list_path = multi_dir.join("inputs.txt");
+    fs::write(&list_path, list_contents)?;
+
+    let out260_vcf = dir.path().join("alts260.vcf.gz");
+    let out260_bcf = dir.path().join("alts260.bcf");
+    run_globster(&[
+        "-L",
+        list_path.to_str().unwrap(),
+        "--local-alleles",
+        "-o",
+        out260_vcf.to_str().unwrap(),
+    ]);
+    run_globster(&[
+        "-L",
+        list_path.to_str().unwrap(),
+        "--local-alleles",
+        "-o",
+        out260_bcf.to_str().unwrap(),
+    ]);
+
+    let (_h260v, r260v) = read_vcf_gz_records(&out260_vcf)?;
+    let (_h260b, r260b) = read_bcf_records(&out260_bcf)?;
+    for (label, recs) in [("vcf.gz", &r260v), ("bcf", &r260b)] {
+        assert_eq!(recs.len(), 1, "{label}: expected 1 site");
+        let rec = &recs[0];
+        assert_eq!(rec.alternate_bases().as_ref().len(), num_alts, "{label}: 260 ALTs");
+
+        // Check sample carrying allele 255 and sample carrying allele 260 (ordered by canonical alt order)
+        let alt_vec: Vec<String> = rec
+            .alternate_bases()
+            .as_ref()
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        for check_sample in [254usize, 259usize] {
+            let expected_idx = alt_vec
+                .iter()
+                .position(|a| a == &expected_alts[check_sample])
+                .unwrap()
+                + 1;
+            let sample = rec.samples().values().nth(check_sample).unwrap();
+            let gt = match sample.get("GT").unwrap().unwrap() {
+                SampleValue::Genotype(g) => g.as_ref().to_vec(),
+                other => panic!("{label}: unexpected GT {other:?}"),
+            };
+            assert_eq!(gt[0].position(), Some(0));
+            assert_eq!(gt[1].position(), Some(expected_idx));
+            let laa = match sample.get("LAA").unwrap().unwrap() {
+                SampleValue::Integer(v) => vec![*v],
+                SampleValue::Array(SampleArray::Integer(vs)) => {
+                    vs.iter().flatten().copied().collect()
+                }
+                other => panic!("{label}: unexpected LAA {other:?}"),
+            };
+            assert_eq!(laa, vec![expected_idx as i32]);
+        }
+    }
+
+    // Optional bcftools validation if installed in PATH (validates VCFv4.5 + Number=LA/LR/LG via htslib)
+    if let Ok(status_check) = Command::new("bcftools").arg("--version").output()
+        && status_check.status.success()
+    {
+        for p in [&vcf_out, &bcf_out, &out260_vcf, &out260_bcf] {
+            let out = Command::new("bcftools")
+                .args(["view", "-H", p.to_str().unwrap()])
+                .output()?;
+            assert!(
+                out.status.success(),
+                "bcftools view failed on {}: {}",
+                p.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stderr.is_empty(),
+                "bcftools view emitted stderr on {}: {}",
+                p.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 
     Ok(())
 }

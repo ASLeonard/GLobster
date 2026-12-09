@@ -148,10 +148,10 @@ struct Cli {
     #[arg(long = "min-call-rate", default_value_t = 0.0, value_name = "FLOAT")]
     min_call_rate: f32,
 
-    /// Minimum number of single-base homopolymer indel alleles (across ALT and INFO/UNCALLED) of the same 1-bp motif that triggers FILTER=Homopolymer (0 = disabled).
+    /// Minimum number of called single-base homopolymer indel ALT alleles of the same 1-bp motif that triggers FILTER=Homopolymer (0 = disabled; note: fixed allele-count cutoffs scale with cohort size).
     #[arg(
         long = "max-homopolymer-alleles",
-        default_value_t = 2,
+        default_value_t = 0,
         value_name = "N"
     )]
     max_homopolymer_alleles: usize,
@@ -183,6 +183,14 @@ struct Cli {
     /// Variant ID format (`allele` = `<CHROM>_<POS>_<REF>_<ALT>` joined by `;` on multiallelics, `none` = `.`, `hash` = deterministic `v_<20 base36>`, `sequential` = `1,2,3,...`).
     #[arg(long = "id-mode", value_enum, default_value_t = CliVariantIdMode::Allele)]
     id_mode: CliVariantIdMode,
+
+    /// Emit VCF v4.5 Local Alleles (FORMAT/LAA, LAD, LVAF, LPL) instead of dense AD/VAF/PL (default: off, emits VCF v4.2; VCF v4.5 requires compatible downstream tools such as bcftools 1.20+ or PLINK2).
+    #[arg(long = "local-alleles")]
+    local_alleles: bool,
+
+    /// Emit per-sample ##SAMPLE=<ID=...,InputProfile=...> and ##META header lines on heterogeneous cohorts (default: off to avoid large headers on biobank-scale cohorts).
+    #[arg(long = "sample-headers")]
+    sample_headers: bool,
 
     /// Write a CSI (`.csi`) index instead of the default Tabix (`.tbi`) index for `.vcf.gz` output.
     #[arg(long = "csi", conflicts_with = "no_index")]
@@ -314,6 +322,8 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
         emit_rnc: cli.rnc,
         extra_info,
         id_mode: cli.id_mode.into(),
+        local_alleles: cli.local_alleles,
+        emit_sample_headers: cli.sample_headers,
     })
 }
 
@@ -538,6 +548,8 @@ mod tests {
             "--rnc",
             "--info",
             "MAF,HWE,HP",
+            "--local-alleles",
+            "--sample-headers",
             "-o",
             "out.vcf.gz",
         ]);
@@ -545,6 +557,8 @@ mod tests {
         assert_eq!(filter_opts.min_sample_dp, 12);
         assert_eq!(filter_opts.min_sample_gq, 20);
         assert!(filter_opts.emit_rnc);
+        assert!(filter_opts.local_alleles);
+        assert!(filter_opts.emit_sample_headers);
         assert!(filter_opts.extra_info.contains(ExtraInfoFlags::MAF));
         assert!(filter_opts.extra_info.contains(ExtraInfoFlags::HWE));
         assert!(filter_opts.extra_info.contains(ExtraInfoFlags::HP));
