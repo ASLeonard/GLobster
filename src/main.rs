@@ -188,10 +188,6 @@ struct Cli {
     #[arg(long = "local-alleles")]
     local_alleles: bool,
 
-    /// Emit per-sample ##SAMPLE=<ID=...,InputProfile=...> and ##META header lines on heterogeneous cohorts (default: off to avoid large headers on biobank-scale cohorts).
-    #[arg(long = "sample-headers")]
-    sample_headers: bool,
-
     /// Write a CSI (`.csi`) index instead of the default Tabix (`.tbi`) index for `.vcf.gz` output.
     #[arg(long = "csi", conflicts_with = "no_index")]
     csi: bool,
@@ -327,7 +323,6 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
         extra_info,
         id_mode: cli.id_mode.into(),
         local_alleles: cli.local_alleles,
-        emit_sample_headers: cli.sample_headers,
     })
 }
 
@@ -553,7 +548,6 @@ mod tests {
             "--info",
             "MAF,HWE,HP",
             "--local-alleles",
-            "--sample-headers",
             "-o",
             "out.vcf.gz",
         ]);
@@ -562,7 +556,6 @@ mod tests {
         assert_eq!(filter_opts.min_sample_gq, 20);
         assert!(filter_opts.emit_rnc);
         assert!(filter_opts.local_alleles);
-        assert!(filter_opts.emit_sample_headers);
         assert!(filter_opts.extra_info.contains(ExtraInfoFlags::MAF));
         assert!(filter_opts.extra_info.contains(ExtraInfoFlags::HWE));
         assert!(filter_opts.extra_info.contains(ExtraInfoFlags::HP));
