@@ -847,6 +847,7 @@ fn cli_adaptive_io_compression_level_zero_and_vcf_rejection() -> Result<()> {
     ]);
 
     let default_recs = read_vcf_gz_records(&default_out)?;
+    assert_eq!(read_vcf_gz_records(&adapt_out)?, default_recs);
     assert_eq!(read_vcf_gz_records(&no_adapt_out)?, default_recs);
     assert_eq!(read_vcf_gz_records(&z0_out)?, default_recs);
     assert!(!default_recs.1.is_empty());
