@@ -1,5 +1,5 @@
 # Multi-stage build for GLobster (DeepVariant gVCF to population VCF/BCF merger).
-# Set --build-arg BUILD_PORTABLE=1 for pre-AVX2 x86_64 CPUs (uses `cargo build-portable`).
+# Set --build-arg BUILD_PORTABLE=1 for pre-AVX2 x86_64 CPUs (clears target rustflags).
 FROM rust:1-bookworm AS builder
 
 ARG BUILD_PORTABLE=0
@@ -10,7 +10,7 @@ COPY Cargo.toml Cargo.lock README.md ./
 COPY src src
 
 RUN if [ "${BUILD_PORTABLE}" = "1" ]; then \
-      cargo build-portable --locked; \
+      RUSTFLAGS="" cargo build --locked --release; \
     else \
       cargo build --locked --release; \
     fi \
