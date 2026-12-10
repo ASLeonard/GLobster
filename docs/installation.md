@@ -42,6 +42,27 @@ To install `globster` into `~/.cargo/bin`:
 cargo install --path .
 ```
 
+## Docker
+
+Tagged `linux/amd64` (`x86-64-v3`, AVX2+) release images are published to GitHub Container Registry (`ghcr.io/asleonard/globster`) on `v*` releases:
+
+```bash
+docker pull ghcr.io/asleonard/globster:latest
+docker run --rm -v "$PWD:/data" -w /data ghcr.io/asleonard/globster:latest \
+  globster -L gvcfs.txt -t 8 -o cohort.bcf
+```
+
+Entries in `gvcfs.txt` must use container-visible paths (for example, paths relative to `$PWD` or under `/data/...`; host absolute paths outside the mount are not visible inside the container).
+
+To build the image locally from source (pass `--build-arg BUILD_PORTABLE=1` for pre-AVX2 `x86_64` CPUs):
+
+```bash
+docker build -t globster:local .
+docker run --rm globster:local globster --version
+```
+
+The image omits `ENTRYPOINT` so workflow engines (Nextflow, WDL, Snakemake) can invoke `globster` inside shell task scripts directly.
+
 ## Verification
 
 Run the full unit and integration test suite:
