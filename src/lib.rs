@@ -2693,19 +2693,23 @@ fn unify_contigs_for_update(
 }
 
 /// Reconciles aggregate caller provenance across existing base pVCF profiles
-/// (`pvcf_provenance`), any supplied existing gVCFs (`existing_gvcfs`, full or
-/// partial Strategy 1), and newly added samples (`new_samples`) in O(N).
+/// (`pvcf_provenance`), any supplied existing gVCF provenances (`supplied_existing`, full or
+/// partial Strategy 1), and newly added samples (`new_provenance`) in O(N).
+///
+/// If a supplied existing gVCF's provenance does not match any profile in `pvcf_provenance`,
+/// the remaining `num_unsupplied` slots are filled best-effort from `pvcf_provenance` while
+/// preserving total sample count.
 fn reconcile_pvcf_provenance(
     pvcf_provenance: &[crate::index::SampleCallerProvenance],
-    existing_gvcfs: &[Option<SampleDataset>],
-    new_samples: &[SampleDataset],
+    supplied_existing: &[Option<&crate::index::SampleCallerProvenance>],
+    new_provenance: &[&crate::index::SampleCallerProvenance],
 ) -> Vec<crate::index::SampleCallerProvenance> {
-    let num_existing = existing_gvcfs.len();
+    let num_existing = supplied_existing.len();
     let mut supplied_counts: HashMap<&crate::index::SampleCallerProvenance, usize> =
         HashMap::new();
     let mut num_supplied = 0usize;
-    for g in existing_gvcfs.iter().flatten() {
-        *supplied_counts.entry(&g.provenance).or_insert(0) += 1;
+    for &prov in supplied_existing.iter().flatten() {
+        *supplied_counts.entry(prov).or_insert(0) += 1;
         num_supplied += 1;
     }
 
@@ -2724,15 +2728,15 @@ fn reconcile_pvcf_provenance(
     }
     let mut unsupplied_iter = unsupplied_provs.into_iter();
 
-    let mut out = Vec::with_capacity(num_existing + new_samples.len());
-    for gvcf_opt in existing_gvcfs {
-        if let Some(g) = gvcf_opt {
-            out.push(g.provenance.clone());
+    let mut out = Vec::with_capacity(num_existing + new_provenance.len());
+    for prov_opt in supplied_existing {
+        if let Some(prov) = prov_opt {
+            out.push((*prov).clone());
         } else {
             out.push(unsupplied_iter.next().unwrap_or_default());
         }
     }
-    out.extend(new_samples.iter().map(|s| s.provenance.clone()));
+    out.extend(new_provenance.iter().map(|p| (*p).clone()));
     out
 }
 
@@ -2826,8 +2830,17 @@ fn run_pvcf_update_pipeline(
         config.index_format
     };
 
-    let provenance_inputs =
-        reconcile_pvcf_provenance(&pvcf.sample_provenance, &existing_gvcfs, &new_samples);
+    let supplied_existing: Vec<Option<&crate::index::SampleCallerProvenance>> = existing_gvcfs
+        .iter()
+        .map(|g| g.as_ref().map(|s| &s.provenance))
+        .collect();
+    let new_provenance: Vec<&crate::index::SampleCallerProvenance> =
+        new_samples.iter().map(|s| &s.provenance).collect();
+    let provenance_inputs = reconcile_pvcf_provenance(
+        &pvcf.sample_provenance,
+        &supplied_existing,
+        &new_provenance,
+    );
     let header_metadata = crate::writer::HeaderMetadata {
         extra_header_lines: crate::writer::build_cohort_provenance_lines(
             &provenance_inputs,
@@ -5683,5 +5696,61 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
             assert_eq!(sum, (64 * 65) / 2);
             release_ingest.wait();
         });
+    }
+
+    #[test]
+    fn test_reconcile_pvcf_provenance_misaligned_partial_and_unmatched() {
+        use crate::index::SampleCallerProvenance;
+
+        let mk_prov = |ver: &str| SampleCallerProvenance {
+            entries: vec![(String::from("DeepVariant_version"), String::from(ver))],
+        };
+        let p1 = mk_prov("1.8.0");
+        let p2 = mk_prov("1.9.0");
+        let p3 = mk_prov("1.10.0");
+        let p4 = mk_prov("1.11.0");
+        let p5 = mk_prov("1.12.0");
+
+        let count_map = |provs: &[SampleCallerProvenance]| {
+            let mut m: HashMap<SampleCallerProvenance, usize> = HashMap::new();
+            for p in provs {
+                *m.entry(p.clone()).or_insert(0) += 1;
+            }
+            m
+        };
+
+        // 1. Misaligned partial Strategy 1: pvcf has [P1, P1, P2], supplied S0 (index 0) is P2.
+        // Non-positional reconciliation deducts P2 once and preserves aggregate counts [P1: 2, P2: 1, P3: 1].
+        let base_misaligned = vec![p1.clone(), p1.clone(), p2.clone()];
+        let out_misaligned =
+            reconcile_pvcf_provenance(&base_misaligned, &[Some(&p2), None, None], &[&p3]);
+        assert_eq!(out_misaligned.len(), 4);
+        let counts_misaligned = count_map(&out_misaligned);
+        assert_eq!(counts_misaligned.get(&p1).copied().unwrap_or(0), 2);
+        assert_eq!(counts_misaligned.get(&p2).copied().unwrap_or(0), 1);
+        assert_eq!(counts_misaligned.get(&p3).copied().unwrap_or(0), 1);
+
+        // 2. Unmatched supplied provenance (P4 not in [P1, P2, P3]): keeps P4 & P5 and fills
+        // remaining 2 slots best-effort from pvcf_provenance while preserving total count (4).
+        let base_distinct = vec![p1.clone(), p2.clone(), p3.clone()];
+        let out_unmatched =
+            reconcile_pvcf_provenance(&base_distinct, &[Some(&p4), None, None], &[&p5]);
+        assert_eq!(out_unmatched.len(), 4);
+        let counts_unmatched = count_map(&out_unmatched);
+        assert_eq!(counts_unmatched.get(&p4).copied().unwrap_or(0), 1);
+        assert_eq!(counts_unmatched.get(&p5).copied().unwrap_or(0), 1);
+        assert_eq!(out_unmatched[1..3], [p1.clone(), p2.clone()]);
+
+        // 3. Strategy 3 (no existing gVCFs) preserves base counts and appends new samples.
+        let out_s3 = reconcile_pvcf_provenance(&base_misaligned, &[None, None, None], &[&p3]);
+        assert_eq!(out_s3, vec![p1.clone(), p1.clone(), p2.clone(), p3.clone()]);
+
+        // 4. Full Strategy 1 replaces all existing profiles cleanly.
+        let out_full = reconcile_pvcf_provenance(
+            &base_misaligned,
+            &[Some(&p1), Some(&p2), Some(&p2)],
+            &[&p3],
+        );
+        assert_eq!(out_full, vec![p1, p2.clone(), p2, p3]);
     }
 }
