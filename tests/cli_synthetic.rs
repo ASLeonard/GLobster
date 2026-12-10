@@ -492,39 +492,16 @@ fn test_cli_rnc_masking_rich_info_and_provenance() -> Result<()> {
         ]);
     }
 
-    // Default run omits per-sample ##SAMPLE/##META lines while retaining compact ##GLobster_input_profile
+    // Heterogeneous cohorts emit compact ##GLobster_input_profile summaries (no ##SAMPLE/##META)
     let mut vcf_raw = String::new();
     bgzf::io::Reader::new(File::open(&out_vcf)?).read_to_string(&mut vcf_raw)?;
     assert!(vcf_raw.contains("##GLobster_version="));
     assert!(vcf_raw.contains("rnc=true;info=ALL"));
-    assert!(vcf_raw.contains("sample_headers=false"));
+    assert!(!vcf_raw.contains("sample_headers="));
     assert!(vcf_raw.contains("##GLobster_input_profile=<ID=P1,Count=1,DeepVariant_version=\"1.9.0\">"));
     assert!(vcf_raw.contains("##GLobster_input_profile=<ID=P2,Count=1,DeepVariant_version=\"1.10.0\">"));
     assert!(!vcf_raw.contains("##META=<ID=InputProfile"));
     assert!(!vcf_raw.contains("##SAMPLE=<ID="));
-
-    // Opt-in --sample-headers emits ##META and per-sample ##SAMPLE lines
-    let out_sample_hdrs = dir.path().join("rich_sample_headers.vcf.gz");
-    run_globster(&[
-        s1_path.to_str().unwrap(),
-        s2_path.to_str().unwrap(),
-        "--rnc",
-        "--min-sample-dp",
-        "30",
-        "--info",
-        "ALL",
-        "--sample-headers",
-        "-t",
-        "2",
-        "-o",
-        out_sample_hdrs.to_str().unwrap(),
-    ]);
-    let mut vcf_sample_hdrs_raw = String::new();
-    bgzf::io::Reader::new(File::open(&out_sample_hdrs)?).read_to_string(&mut vcf_sample_hdrs_raw)?;
-    assert!(vcf_sample_hdrs_raw.contains("sample_headers=true"));
-    assert!(vcf_sample_hdrs_raw.contains("##META=<ID=InputProfile,Type=String,Number=1,Values=\"P1, P2\">"));
-    assert!(vcf_sample_hdrs_raw.contains("##SAMPLE=<ID=SYNTH_1,InputProfile=P1>"));
-    assert!(vcf_sample_hdrs_raw.contains("##SAMPLE=<ID=SYNTH_2,InputProfile=P2>"));
 
     let (vcf_header, vcf_records) = read_vcf_gz_records(&out_vcf)?;
     let (bcf_header, bcf_records) = read_bcf_records(&out_bcf)?;

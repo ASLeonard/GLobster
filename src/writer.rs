@@ -257,14 +257,17 @@ fn escape_vcf_header_quoted(val: &str) -> String {
 
 /// Builds GLobster version/config and heterogeneity-safe caller provenance header lines
 /// from per-sample input gVCF provenance (`##DeepVariant_*`, `##reference`).
+///
+/// Emits top-level caller headers when all samples share a single profile, or compact
+/// aggregate `##GLobster_input_profile=<ID=P...,Count=...>` summary lines when heterogeneous.
 pub fn build_cohort_provenance_lines(
-    samples: &[(String, SampleCallerProvenance)],
+    samples: &[SampleCallerProvenance],
     filter_config: &FilterConfig,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!("##GLobster_version={}", env!("CARGO_PKG_VERSION")));
     lines.push(format!(
-        "##GLobster_config=min_qual={};min_aq={};min_dp={};min_call_rate={};max_homopolymer_alleles={};spanning_deletions={};min_sample_dp={};min_sample_gq={};rnc={};info={};id_mode={};local_alleles={};sample_headers={}",
+        "##GLobster_config=min_qual={};min_aq={};min_dp={};min_call_rate={};max_homopolymer_alleles={};spanning_deletions={};min_sample_dp={};min_sample_gq={};rnc={};info={};id_mode={};local_alleles={}",
         filter_config.min_qual,
         filter_config.min_aq,
         filter_config.min_dp,
@@ -277,7 +280,6 @@ pub fn build_cohort_provenance_lines(
         filter_config.extra_info.format_list(),
         filter_config.id_mode.as_cli_str(),
         filter_config.local_alleles,
-        filter_config.emit_sample_headers,
     ));
 
     if samples.is_empty() {
@@ -286,17 +288,13 @@ pub fn build_cohort_provenance_lines(
 
     let mut profiles: Vec<&SampleCallerProvenance> = Vec::new();
     let mut counts: Vec<usize> = Vec::new();
-    let mut sample_profile_idx: Vec<usize> = Vec::with_capacity(samples.len());
 
-    for (_, prov) in samples {
+    for prov in samples {
         if let Some(pos) = profiles.iter().position(|p| *p == prov) {
             counts[pos] += 1;
-            sample_profile_idx.push(pos);
         } else {
-            let idx = profiles.len();
             profiles.push(prov);
             counts.push(1);
-            sample_profile_idx.push(idx);
         }
     }
 
@@ -322,7 +320,6 @@ pub fn build_cohort_provenance_lines(
         return lines;
     }
 
-    let mut profile_ids = Vec::with_capacity(profiles.len());
     for (idx, (prov, count)) in profiles.iter().zip(counts.iter()).enumerate() {
         let pid = format!("P{}", idx + 1);
         let mut line = format!("##GLobster_input_profile=<ID={pid},Count={count}");
@@ -339,20 +336,6 @@ pub fn build_cohort_provenance_lines(
         }
         line.push('>');
         lines.push(line);
-        profile_ids.push(pid);
-    }
-
-    if filter_config.emit_sample_headers {
-        lines.push(format!(
-            "##META=<ID=InputProfile,Type=String,Number=1,Values=\"{}\">",
-            profile_ids.join(", ")
-        ));
-        for ((sample_name, _), &p_idx) in samples.iter().zip(sample_profile_idx.iter()) {
-            lines.push(format!(
-                "##SAMPLE=<ID={sample_name},InputProfile={}>",
-                profile_ids[p_idx]
-            ));
-        }
     }
 
     lines
@@ -3572,18 +3555,12 @@ mod tests {
                 ("reference".to_string(), "GRCh38.fa".to_string()),
             ],
         };
-        let lines_hom = build_cohort_provenance_lines(
-            &[
-                ("S1".to_string(), p_hom.clone()),
-                ("S2".to_string(), p_hom),
-            ],
-            &cfg,
-        );
+        let lines_hom = build_cohort_provenance_lines(&[p_hom.clone(), p_hom], &cfg);
         assert!(lines_hom.iter().any(|l| l == "##DeepVariant_version=1.10.0"));
         assert!(lines_hom.iter().any(|l| l == "##reference=GRCh38.fa"));
         assert!(!lines_hom.iter().any(|l| l.starts_with("##GLobster_input_profile=")));
 
-        // 3) Heterogeneous provenance (default emit_sample_headers=false) -> compact profiles only, no ##META / ##SAMPLE
+        // 3) Heterogeneous provenance -> compact ##GLobster_input_profile summaries only (no ##META / ##SAMPLE)
         let p1 = SampleCallerProvenance {
             entries: vec![
                 ("DeepVariant_version".to_string(), "1.9.0".to_string()),
@@ -3594,39 +3571,20 @@ mod tests {
             entries: vec![("DeepVariant_version".to_string(), "1.10.0".to_string())],
         };
         let p_empty = SampleCallerProvenance::default();
-        let sample_provs = [
-            ("S1".to_string(), p1.clone()),
-            ("S2".to_string(), p2),
-            ("S3".to_string(), p1),
-            ("S4".to_string(), p_empty),
-        ];
-        let lines_het_default = build_cohort_provenance_lines(&sample_provs, &cfg);
-        assert!(!lines_het_default.iter().any(|l| l.starts_with("##DeepVariant_version=")));
-        assert!(lines_het_default.iter().any(|l| {
+        let sample_provs = [p1.clone(), p2, p1, p_empty];
+        let lines_het = build_cohort_provenance_lines(&sample_provs, &cfg);
+        assert!(!lines_het.iter().any(|l| l.starts_with("##DeepVariant_version=")));
+        assert!(lines_het.iter().any(|l| {
             l == "##GLobster_input_profile=<ID=P1,Count=2,DeepVariant_version=\"1.9.0\",reference=\"ref\\\"A\\\\B.fa\">"
         }));
-        assert!(lines_het_default.iter().any(|l| {
+        assert!(lines_het.iter().any(|l| {
             l == "##GLobster_input_profile=<ID=P2,Count=1,DeepVariant_version=\"1.10.0\">"
         }));
-        assert!(lines_het_default.iter().any(|l| {
+        assert!(lines_het.iter().any(|l| {
             l == "##GLobster_input_profile=<ID=P3,Count=1,Caller=\"unknown\">"
         }));
-        assert!(!lines_het_default.iter().any(|l| l.starts_with("##META=<ID=InputProfile")));
-        assert!(!lines_het_default.iter().any(|l| l.starts_with("##SAMPLE=<ID=")));
-
-        // 4) Opt-in emit_sample_headers=true adds ##META and per-sample ##SAMPLE lines
-        let cfg_with_samples = FilterConfig {
-            emit_sample_headers: true,
-            ..cfg
-        };
-        let lines_het = build_cohort_provenance_lines(&sample_provs, &cfg_with_samples);
-        assert!(lines_het.iter().any(|l| {
-            l == "##META=<ID=InputProfile,Type=String,Number=1,Values=\"P1, P2, P3\">"
-        }));
-        assert!(lines_het.iter().any(|l| l == "##SAMPLE=<ID=S1,InputProfile=P1>"));
-        assert!(lines_het.iter().any(|l| l == "##SAMPLE=<ID=S2,InputProfile=P2>"));
-        assert!(lines_het.iter().any(|l| l == "##SAMPLE=<ID=S3,InputProfile=P1>"));
-        assert!(lines_het.iter().any(|l| l == "##SAMPLE=<ID=S4,InputProfile=P3>"));
+        assert!(!lines_het.iter().any(|l| l.starts_with("##META=<ID=InputProfile")));
+        assert!(!lines_het.iter().any(|l| l.starts_with("##SAMPLE=<ID=")));
     }
 
     #[test]

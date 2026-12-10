@@ -1993,11 +1993,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         config.index_format
     };
 
-    let provenance_inputs: Vec<(String, crate::index::SampleCallerProvenance)> = cohort
-        .samples
-        .iter()
-        .map(|s| (s.sample_name.clone(), s.provenance.clone()))
-        .collect();
+    let provenance_inputs: Vec<crate::index::SampleCallerProvenance> =
+        cohort.samples.iter().map(|s| s.provenance.clone()).collect();
     let header_metadata = crate::writer::HeaderMetadata {
         extra_header_lines: crate::writer::build_cohort_provenance_lines(
             &provenance_inputs,
@@ -2695,6 +2692,50 @@ fn unify_contigs_for_update(
         .collect()
 }
 
+/// Reconciles aggregate caller provenance across existing base pVCF profiles
+/// (`pvcf_provenance`), any supplied existing gVCFs (`existing_gvcfs`, full or
+/// partial Strategy 1), and newly added samples (`new_samples`) in O(N).
+fn reconcile_pvcf_provenance(
+    pvcf_provenance: &[crate::index::SampleCallerProvenance],
+    existing_gvcfs: &[Option<SampleDataset>],
+    new_samples: &[SampleDataset],
+) -> Vec<crate::index::SampleCallerProvenance> {
+    let num_existing = existing_gvcfs.len();
+    let mut supplied_counts: HashMap<&crate::index::SampleCallerProvenance, usize> =
+        HashMap::new();
+    let mut num_supplied = 0usize;
+    for g in existing_gvcfs.iter().flatten() {
+        *supplied_counts.entry(&g.provenance).or_insert(0) += 1;
+        num_supplied += 1;
+    }
+
+    let num_unsupplied = num_existing.saturating_sub(num_supplied);
+    let mut unsupplied_provs = Vec::with_capacity(num_unsupplied);
+    for prov in pvcf_provenance {
+        if let Some(rem) = supplied_counts.get_mut(prov)
+            && *rem > 0
+        {
+            *rem -= 1;
+            continue;
+        }
+        if unsupplied_provs.len() < num_unsupplied {
+            unsupplied_provs.push(prov.clone());
+        }
+    }
+    let mut unsupplied_iter = unsupplied_provs.into_iter();
+
+    let mut out = Vec::with_capacity(num_existing + new_samples.len());
+    for gvcf_opt in existing_gvcfs {
+        if let Some(g) = gvcf_opt {
+            out.push(g.provenance.clone());
+        } else {
+            out.push(unsupplied_iter.next().unwrap_or_default());
+        }
+    }
+    out.extend(new_samples.iter().map(|s| s.provenance.clone()));
+    out
+}
+
 /// Executes an incremental `N+M` cohort merge against an existing indexed population VCF/BCF
 /// (`pvcf_path`). Auto-detects Strategy 1 (sparse gVCF lookup on dirty intervals when existing
 /// sample gVCFs are provided) vs. Strategy 3 (fast pVCF-only update when omitted).
@@ -2785,23 +2826,8 @@ fn run_pvcf_update_pipeline(
         config.index_format
     };
 
-    let mut provenance_inputs: Vec<(String, crate::index::SampleCallerProvenance)> =
-        Vec::with_capacity(all_sample_names.len());
-    for (idx, name) in existing_sample_names.iter().enumerate() {
-        let prov = existing_gvcfs[idx]
-            .as_ref()
-            .map(|g| g.provenance.clone())
-            .unwrap_or_else(|| {
-                pvcf.sample_provenance
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_default()
-            });
-        provenance_inputs.push((name.clone(), prov));
-    }
-    for sample in &new_samples {
-        provenance_inputs.push((sample.sample_name.clone(), sample.provenance.clone()));
-    }
+    let provenance_inputs =
+        reconcile_pvcf_provenance(&pvcf.sample_provenance, &existing_gvcfs, &new_samples);
     let header_metadata = crate::writer::HeaderMetadata {
         extra_header_lines: crate::writer::build_cohort_provenance_lines(
             &provenance_inputs,
@@ -5490,41 +5516,7 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
         }
 
         // Phase 2: Incremental --pVCF update adding S3 (DV 1.10.0) in both VCF and BCF
-        // (a) Default emit_sample_headers=false omits ##SAMPLE/##META while keeping ##GLobster_input_profile counts
-        let upd_default_vcf = dir.path().join("upd_default.vcf.gz");
-        let upd_default_bcf = dir.path().join("upd_default.bcf");
-        for (base_in, upd_out) in [(&base_vcf, &upd_default_vcf), (&base_bcf, &upd_default_bcf)] {
-            let cfg = MergeConfig {
-                base_pvcf: Some(base_in.clone()),
-                input_gvcfs: vec![s3_path.clone()],
-                output_vcf: upd_out.clone(),
-                filter_config: filter_cfg,
-                ..MergeConfig::default()
-            };
-            run_merge_pipeline(&cfg)?;
-        }
-        {
-            let mut raw = String::new();
-            bgzf::io::Reader::new(std::fs::File::open(&upd_default_vcf)?).read_to_string(&mut raw)?;
-            assert!(!raw.contains("##DeepVariant_version="));
-            assert!(raw.contains("##GLobster_input_profile=<ID=P1,Count=2,DeepVariant_version=\"1.9.0\",reference=\"GRCh38.fa\">"));
-            assert!(raw.contains("##GLobster_input_profile=<ID=P2,Count=1,DeepVariant_version=\"1.10.0\",reference=\"GRCh38.fa\">"));
-            assert!(!raw.contains("##META=<ID=InputProfile"));
-            assert!(!raw.contains("##SAMPLE=<ID="));
-            for p in [&upd_default_vcf, &upd_default_bcf] {
-                let pvcf_ds = crate::pvcf::BasePvcfDataset::load(p)?;
-                assert_eq!(pvcf_ds.sample_provenance.len(), 3);
-                assert_eq!(pvcf_ds.sample_provenance[0].get("DeepVariant_version"), Some("1.9.0"));
-                assert_eq!(pvcf_ds.sample_provenance[1].get("DeepVariant_version"), Some("1.9.0"));
-                assert_eq!(pvcf_ds.sample_provenance[2].get("DeepVariant_version"), Some("1.10.0"));
-            }
-        }
-
-        // (b) Opt-in emit_sample_headers=true emits ##META and per-sample ##SAMPLE lines
-        let filter_cfg_samples = FilterConfig {
-            emit_sample_headers: true,
-            ..filter_cfg
-        };
+        // Emits compact aggregate ##GLobster_input_profile counts without per-sample ##SAMPLE/##META.
         let upd_vcf = dir.path().join("upd.vcf.gz");
         let upd_bcf = dir.path().join("upd.bcf");
         for (base_in, upd_out) in [(&base_vcf, &upd_vcf), (&base_bcf, &upd_bcf)] {
@@ -5532,7 +5524,7 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
                 base_pvcf: Some(base_in.clone()),
                 input_gvcfs: vec![s3_path.clone()], // Strategy 3 pVCF-only + new sample
                 output_vcf: upd_out.clone(),
-                filter_config: filter_cfg_samples,
+                filter_config: filter_cfg,
                 ..MergeConfig::default()
             };
             run_merge_pipeline(&cfg)?;
@@ -5545,9 +5537,8 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
             assert!(!raw.contains("##DeepVariant_version="));
             assert!(raw.contains("##GLobster_input_profile=<ID=P1,Count=2,DeepVariant_version=\"1.9.0\",reference=\"GRCh38.fa\">"));
             assert!(raw.contains("##GLobster_input_profile=<ID=P2,Count=1,DeepVariant_version=\"1.10.0\",reference=\"GRCh38.fa\">"));
-            assert!(raw.contains("##SAMPLE=<ID=S1,InputProfile=P1>"));
-            assert!(raw.contains("##SAMPLE=<ID=S2,InputProfile=P1>"));
-            assert!(raw.contains("##SAMPLE=<ID=S3,InputProfile=P2>"));
+            assert!(!raw.contains("##META=<ID=InputProfile"));
+            assert!(!raw.contains("##SAMPLE=<ID="));
 
             let mut reader = vcf::io::Reader::new(bgzf::io::Reader::new(std::fs::File::open(&upd_vcf)?));
             let header = reader.read_header()?;
@@ -5566,7 +5557,8 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
             noodles::vcf::io::Writer::new(&mut hdr_bytes).write_header(&header)?;
             let hdr_str = String::from_utf8_lossy(&hdr_bytes);
             assert!(hdr_str.contains("GLobster_input_profile"));
-            assert!(hdr_str.contains("InputProfile=\"P2\"") || hdr_str.contains("InputProfile=P2"));
+            assert!(!hdr_str.contains("##META=<ID=InputProfile"));
+            assert!(!hdr_str.contains("##SAMPLE=<ID="));
 
             for p in [&upd_vcf, &upd_bcf] {
                 let pvcf_ds = crate::pvcf::BasePvcfDataset::load(p)?;
@@ -5584,6 +5576,22 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
                     Some("1.10.0")
                 );
             }
+
+            // Phase 3: Partial Strategy 1 update (re-supplying only S3=DV 1.10.0 against
+            // heterogeneous upd_vcf [P1:2, P2:1]) preserves exact aggregate profile counts.
+            let upd_partial = dir.path().join("upd_partial.vcf.gz");
+            run_merge_pipeline(&MergeConfig {
+                base_pvcf: Some(upd_vcf.clone()),
+                input_gvcfs: vec![s3_path.clone()],
+                output_vcf: upd_partial.clone(),
+                filter_config: filter_cfg,
+                ..MergeConfig::default()
+            })?;
+            let mut partial_raw = String::new();
+            bgzf::io::Reader::new(std::fs::File::open(&upd_partial)?)
+                .read_to_string(&mut partial_raw)?;
+            assert!(partial_raw.contains("Count=2,DeepVariant_version=\"1.9.0\",reference=\"GRCh38.fa\">"));
+            assert!(partial_raw.contains("Count=1,DeepVariant_version=\"1.10.0\",reference=\"GRCh38.fa\">"));
 
             let mut recs = Vec::new();
             for res in reader.records() {

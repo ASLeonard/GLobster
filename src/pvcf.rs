@@ -153,7 +153,6 @@ struct PvcfHeaderProvenanceCollector {
     top_level_entries: Vec<(String, String)>,
     profiles: std::collections::HashMap<String, SampleCallerProvenance>,
     profile_counts: Vec<(String, usize)>,
-    sample_profile_ids: std::collections::HashMap<String, String>,
 }
 
 impl PvcfHeaderProvenanceCollector {
@@ -187,38 +186,11 @@ impl PvcfHeaderProvenanceCollector {
                 }
                 self.profiles.insert(pid, SampleCallerProvenance { entries });
             }
-        } else if let Some(inner) = line
-            .strip_prefix("##SAMPLE=<")
-            .and_then(|s| s.strip_suffix('>'))
-        {
-            let mut id: Option<String> = None;
-            let mut profile_id: Option<String> = None;
-            for (k, v) in parse_structured_header_fields(inner) {
-                match k.as_str() {
-                    "ID" => id = Some(v),
-                    "InputProfile" => profile_id = Some(v),
-                    _ => {}
-                }
-            }
-            if let (Some(sid), Some(pid)) = (id, profile_id) {
-                self.sample_profile_ids.insert(sid, pid);
-            }
         }
     }
 
     fn into_sample_provenance(self, sample_names: &[String]) -> Vec<SampleCallerProvenance> {
-        if !self.sample_profile_ids.is_empty() {
-            sample_names
-                .iter()
-                .map(|name| {
-                    self.sample_profile_ids
-                        .get(name)
-                        .and_then(|pid| self.profiles.get(pid))
-                        .cloned()
-                        .unwrap_or_default()
-                })
-                .collect()
-        } else if !self.profiles.is_empty() {
+        if !self.profiles.is_empty() {
             let mut out = Vec::with_capacity(sample_names.len());
             for (pid, count) in &self.profile_counts {
                 let prov = self.profiles.get(pid).cloned().unwrap_or_default();
