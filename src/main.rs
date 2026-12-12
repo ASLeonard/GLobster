@@ -355,9 +355,20 @@ fn main() -> Result<()> {
         Some(CliMemoryBudget::Auto) => globster::detect_memory_limit_bytes(),
         Some(CliMemoryBudget::Bytes(b)) => Some(b),
     };
-    let window_size = cli.window_size.unwrap_or_else(|| {
-        globster::auto_window_size_with_budget(input_gvcfs.len(), memory_budget_bytes)
-    });
+    let window_size = match cli.window_size {
+        Some(w) => w,
+        None => {
+            let sizing_samples = if memory_budget_bytes.is_some()
+                && let Some(pvcf_path) = cli.pvcf.as_deref()
+            {
+                globster::pvcf::BasePvcfDataset::sample_count(pvcf_path)?
+                    .saturating_add(input_gvcfs.len())
+            } else {
+                input_gvcfs.len()
+            };
+            globster::auto_window_size_with_budget(sizing_samples, memory_budget_bytes)
+        }
+    };
     let config = MergeConfig {
         input_gvcfs,
         output_vcf: cli.output.clone(),

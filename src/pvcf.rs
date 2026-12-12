@@ -3,12 +3,14 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use noodles::bcf;
 use noodles::bgzf::VirtualPosition;
 use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
 use noodles::vcf::variant::RecordBuf;
+use noodles::vcf::variant::record::ReferenceBases as _;
 use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
 use noodles::vcf::variant::record_buf::info::field::{
     Value as InfoValue, value::Array as InfoArray,
@@ -16,6 +18,7 @@ use noodles::vcf::variant::record_buf::info::field::{
 use noodles::vcf::variant::record_buf::samples::sample::value::{
     Array as SampleArray, Value as SampleValue,
 };
+use rayon::prelude::*;
 use smallvec::SmallVec;
 
 use crate::genotyper::{
@@ -46,7 +49,7 @@ use crate::unifier::{
 };
 use crate::writer::OutputFormat;
 
-/// Loaded metadata and index for an existing population VCF/BCF (`--pVCF`).
+/// Loaded metadata, cached file handle, and index for an existing population VCF/BCF (`--pVCF`).
 #[derive(Debug, Clone)]
 pub struct BasePvcfDataset {
     pub path: PathBuf,
@@ -55,7 +58,12 @@ pub struct BasePvcfDataset {
     pub sample_names: Vec<String>,
     pub contigs: Vec<ContigInfo>,
     pub sample_provenance: Vec<SampleCallerProvenance>,
+    file: Arc<File>,
+    bcf_header: Option<Arc<noodles::vcf::Header>>,
 }
+
+/// Lustre stripe-aligned read buffer size (1 MiB) for sequential `--pvcf` chunk scans.
+const PVCF_READ_BUF_BYTES: usize = 1024 * 1024;
 
 impl BasePvcfDataset {
     /// Opens an indexed population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`), loads its
@@ -75,12 +83,17 @@ impl BasePvcfDataset {
             )
         })?;
 
-        let (sample_names, contigs, sample_provenance) = match format {
-            OutputFormat::VcfBgzf => inspect_pvcf_bgzf_header(path, &index)?,
-            OutputFormat::Bcf => inspect_pvcf_bcf_header(path, &index)?,
+        let file = Arc::new(
+            File::open(path)
+                .with_context(|| format!("failed to open --pvcf {}", path.display()))?,
+        );
+
+        let meta = match format {
+            OutputFormat::VcfBgzf => inspect_pvcf_bgzf_header(path, &file, &index)?,
+            OutputFormat::Bcf => inspect_pvcf_bcf_header(path, &file, &index)?,
         };
 
-        if sample_names.is_empty() {
+        if meta.sample_names.is_empty() {
             bail!(
                 "--pvcf {} contains no sample columns in header",
                 path.display()
@@ -91,10 +104,52 @@ impl BasePvcfDataset {
             path: path.to_path_buf(),
             format,
             index,
-            sample_names,
-            contigs,
-            sample_provenance,
+            sample_names: meta.sample_names,
+            contigs: meta.contigs,
+            sample_provenance: meta.sample_provenance,
+            file,
+            bcf_header: meta.bcf_header.map(Arc::new),
         })
+    }
+
+    /// Reads only the header of an existing `--pvcf` (`.vcf.gz`, `.bgz`, or `.bcf`) to return
+    /// its sample count for upfront `--memory-budget` window-size sizing.
+    pub fn sample_count(path: &Path) -> Result<usize> {
+        let format = OutputFormat::from_path(path).with_context(|| {
+            format!(
+                "--pvcf requires a BGZF-compressed and indexed population VCF/BCF (.vcf.gz, .bgz, or .bcf), got {}",
+                path.display()
+            )
+        })?;
+        let file = File::open(path)
+            .with_context(|| format!("failed to open --pvcf {}", path.display()))?;
+        let pread = PreadFileReader::from_borrowed_or_open(&file, path, 64 * 1024)?;
+        match format {
+            OutputFormat::VcfBgzf => {
+                let mut reader = FastBgzfReader::new(pread);
+                let mut line_buf = String::new();
+                loop {
+                    line_buf.clear();
+                    if reader.read_line(&mut line_buf)? == 0 {
+                        break;
+                    }
+                    let line = line_buf.trim_end_matches(&['\r', '\n'][..]);
+                    if line.starts_with("#CHROM\t") {
+                        return Ok(line.split('\t').count().saturating_sub(9));
+                    } else if !line.starts_with('#') {
+                        break;
+                    }
+                }
+                bail!("missing #CHROM header line in --pvcf {}", path.display());
+            }
+            OutputFormat::Bcf => {
+                let mut reader = bcf::io::Reader::new(pread);
+                let (header, _) = read_bcf_header_vcf45_compat(&mut reader).with_context(|| {
+                    format!("failed to read BCF header from --pvcf {}", path.display())
+                })?;
+                Ok(header.sample_names().len())
+            }
+        }
     }
 }
 
@@ -235,13 +290,21 @@ fn finalize_pvcf_contigs(
         .collect()
 }
 
+struct PvcfHeaderMetadata {
+    sample_names: Vec<String>,
+    contigs: Vec<ContigInfo>,
+    sample_provenance: Vec<SampleCallerProvenance>,
+    bcf_header: Option<noodles::vcf::Header>,
+}
+
 fn inspect_pvcf_bgzf_header(
     path: &Path,
+    file: &File,
     index: &LoadedIndex,
-) -> Result<(Vec<String>, Vec<ContigInfo>, Vec<SampleCallerProvenance>)> {
-    let file =
-        File::open(path).with_context(|| format!("failed to open --pvcf {}", path.display()))?;
-    let mut reader = FastBgzfReader::new(PreadFileReader::from_file(file, 64 * 1024));
+) -> Result<PvcfHeaderMetadata> {
+    let pread = PreadFileReader::from_borrowed_file(file, 64 * 1024)
+        .with_context(|| format!("failed to borrow --pvcf {}", path.display()))?;
+    let mut reader = FastBgzfReader::new(pread);
     let mut line_buf = String::new();
     let mut raw_contigs: Vec<(String, Option<u32>)> = Vec::new();
     let mut seen_contigs = HashSet::new();
@@ -284,7 +347,12 @@ fn inspect_pvcf_bgzf_header(
     let samples = sample_names
         .ok_or_else(|| anyhow!("missing #CHROM header line in --pvcf {}", path.display()))?;
     let sample_provenance = prov_collector.into_sample_provenance(samples.len());
-    Ok((samples, contigs, sample_provenance))
+    Ok(PvcfHeaderMetadata {
+        sample_names: samples,
+        contigs,
+        sample_provenance,
+        bcf_header: None,
+    })
 }
 
 /// Rewrites VCF v4.5 local-allele `Number=LA`/`LR`/`LG` in `##FORMAT` header lines to
@@ -343,11 +411,12 @@ pub(crate) fn read_bcf_header_vcf45_compat<R: Read>(
 
 fn inspect_pvcf_bcf_header(
     path: &Path,
+    file: &File,
     index: &LoadedIndex,
-) -> Result<(Vec<String>, Vec<ContigInfo>, Vec<SampleCallerProvenance>)> {
-    let file =
-        File::open(path).with_context(|| format!("failed to open --pvcf {}", path.display()))?;
-    let mut reader = bcf::io::Reader::new(file);
+) -> Result<PvcfHeaderMetadata> {
+    let pread = PreadFileReader::from_borrowed_file(file, 64 * 1024)
+        .with_context(|| format!("failed to borrow --pvcf {}", path.display()))?;
+    let mut reader = bcf::io::Reader::new(pread);
     let (header, raw_text) = read_bcf_header_vcf45_compat(&mut reader)
         .with_context(|| format!("failed to read BCF header from --pvcf {}", path.display()))?;
 
@@ -369,7 +438,12 @@ fn inspect_pvcf_bcf_header(
     }
     let contigs = finalize_pvcf_contigs(raw_contigs, seen_contigs, index);
 
-    Ok((sample_names, contigs, sample_provenance))
+    Ok(PvcfHeaderMetadata {
+        sample_names,
+        contigs,
+        sample_provenance,
+        bcf_header: Some(header),
+    })
 }
 
 /// Population VCF records read across a single `MacroRegion`, bucketed into per-Micro-Window
@@ -501,6 +575,52 @@ fn visit_pvcf_chunks<S>(
     Ok(())
 }
 
+/// Maximum raw decompressed VCF bytes buffered before dispatching a parallel line-parse batch.
+/// Keeps I/O strictly sequential (Lustre-friendly) while parallelizing CPU-bound sample parsing.
+const PVCF_BGZF_PARSE_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const PVCF_BGZF_PARSE_BATCH_LINES: usize = 4096;
+/// Maximum raw BCF bytes/records buffered before dispatching a parallel decode batch.
+/// Kept smaller than VCF text because binary BCF expands into heap-allocated `RecordBuf`s.
+const PVCF_BCF_PARSE_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const PVCF_BCF_PARSE_BATCH_RECORDS: usize = 512;
+
+/// Parses buffered BGZF VCF lines in `raw_bytes` (indexed by `line_spans`) in parallel for
+/// `expected_samples`, appends records overlapping `region` up to `effective_end` into `out`
+/// in input order, and clears both buffers.
+fn flush_pvcf_bgzf_batch(
+    raw_bytes: &mut Vec<u8>,
+    line_spans: &mut Vec<(usize, usize)>,
+    expected_samples: usize,
+    region: &MacroRegion,
+    effective_end: u32,
+    out: &mut PvcfMacroRegionData,
+) -> Result<()> {
+    if line_spans.is_empty() {
+        return Ok(());
+    }
+    let parsed: Vec<MergedSiteRecord> = if line_spans.len() == 1 {
+        let (s, e) = line_spans[0];
+        vec![parse_pvcf_line(&raw_bytes[s..e], expected_samples)?]
+    } else {
+        line_spans
+            .par_iter()
+            .map(|&(s, e)| parse_pvcf_line(&raw_bytes[s..e], expected_samples))
+            .collect::<Result<Vec<_>>>()?
+    };
+    for rec in parsed {
+        if rec.site.pos > effective_end {
+            break;
+        }
+        if rec.site.end_pos() < region.start {
+            continue;
+        }
+        out.push_record(region, rec);
+    }
+    raw_bytes.clear();
+    line_spans.clear();
+    Ok(())
+}
+
 fn read_pvcf_bgzf_chunks(
     pvcf: &BasePvcfDataset,
     region: &MacroRegion,
@@ -508,11 +628,13 @@ fn read_pvcf_bgzf_chunks(
     effective_end: u32,
     out: &mut PvcfMacroRegionData,
 ) -> Result<()> {
-    let file = File::open(&pvcf.path)
-        .with_context(|| format!("failed to open --pvcf {}", pvcf.path.display()))?;
-    let mut reader = FastBgzfReader::new(PreadFileReader::from_file(file, 64 * 1024));
+    let pread = PreadFileReader::from_borrowed_or_open(&pvcf.file, &pvcf.path, PVCF_READ_BUF_BYTES)?;
+    let mut reader = FastBgzfReader::new(pread);
     let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut raw_bytes: Vec<u8> = Vec::new();
+    let mut line_spans: Vec<(usize, usize)> = Vec::new();
     let expected_samples = pvcf.sample_names.len();
+    let contig_bytes = region.contig_name.as_bytes();
 
     visit_pvcf_chunks(
         chunks,
@@ -540,22 +662,91 @@ fn read_pvcf_bgzf_chunks(
                 let Some(tab_idx) = line_slice.iter().position(|&b| b == b'\t') else {
                     continue;
                 };
-                if &line_slice[..tab_idx] != region.contig_name.as_bytes() {
+                if &line_slice[..tab_idx] != contig_bytes {
                     continue;
+                }
+                // Fast-check POS and REF span to stop past effective_end and skip
+                // pre-region bin-prefix records without copying or decoding sample columns.
+                let after_chrom = &line_slice[tab_idx + 1..];
+                if let Some(pos_tab) = after_chrom.iter().position(|&b| b == b'\t')
+                    && let Some(pos) = parse_u32_fast(&after_chrom[..pos_tab])
+                {
+                    if pos > effective_end {
+                        break;
+                    }
+                    let after_pos = &after_chrom[pos_tab + 1..];
+                    if let Some(id_tab) = after_pos.iter().position(|&b| b == b'\t') {
+                        let after_id = &after_pos[id_tab + 1..];
+                        if let Some(ref_tab) = after_id.iter().position(|&b| b == b'\t')
+                            && ref_tab > 0
+                            && pos.saturating_add((ref_tab - 1) as u32) < region.start
+                        {
+                            continue;
+                        }
+                    }
                 }
 
-                let rec = parse_pvcf_line(line_slice, expected_samples)?;
-                if rec.site.pos > effective_end {
-                    break;
+                let start = raw_bytes.len();
+                raw_bytes.extend_from_slice(line_slice);
+                line_spans.push((start, raw_bytes.len()));
+
+                if raw_bytes.len() >= PVCF_BGZF_PARSE_BATCH_BYTES
+                    || line_spans.len() >= PVCF_BGZF_PARSE_BATCH_LINES
+                {
+                    flush_pvcf_bgzf_batch(
+                        &mut raw_bytes,
+                        &mut line_spans,
+                        expected_samples,
+                        region,
+                        effective_end,
+                        out,
+                    )?;
                 }
-                if rec.site.end_pos() < region.start {
-                    continue;
-                }
-                out.push_record(region, rec);
             }
-            Ok(())
+            flush_pvcf_bgzf_batch(
+                &mut raw_bytes,
+                &mut line_spans,
+                expected_samples,
+                region,
+                effective_end,
+                out,
+            )
         },
     )
+}
+
+/// Decodes buffered BCF `batch` records in parallel using `header` for `expected_samples`,
+/// appends records overlapping `region` into `out` in input order, and clears `batch`.
+fn flush_pvcf_bcf_batch(
+    batch: &mut Vec<bcf::Record>,
+    header: &noodles::vcf::Header,
+    expected_samples: usize,
+    region: &MacroRegion,
+    out: &mut PvcfMacroRegionData,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let parsed: Vec<MergedSiteRecord> = if batch.len() == 1 {
+        let rec_buf = RecordBuf::try_from_variant_record(header, &batch[0])?;
+        vec![bcf_record_buf_to_merged(&rec_buf, expected_samples)?]
+    } else {
+        batch
+            .par_iter()
+            .map(|raw_rec| {
+                let rec_buf = RecordBuf::try_from_variant_record(header, raw_rec)?;
+                bcf_record_buf_to_merged(&rec_buf, expected_samples)
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    for merged in parsed {
+        if merged.site.end_pos() < region.start {
+            continue;
+        }
+        out.push_record(region, merged);
+    }
+    batch.clear();
+    Ok(())
 }
 
 fn read_pvcf_bcf_chunks(
@@ -565,17 +756,18 @@ fn read_pvcf_bcf_chunks(
     effective_end: u32,
     out: &mut PvcfMacroRegionData,
 ) -> Result<()> {
-    let file = File::open(&pvcf.path)
-        .with_context(|| format!("failed to open --pvcf {}", pvcf.path.display()))?;
-    let mut reader = bcf::io::Reader::new(file);
-    let (header, _) = read_bcf_header_vcf45_compat(&mut reader).with_context(|| {
-        format!(
-            "failed reading BCF header from --pvcf {}",
+    let header = pvcf.bcf_header.as_deref().ok_or_else(|| {
+        anyhow!(
+            "missing cached BCF header for --pvcf {}",
             pvcf.path.display()
         )
     })?;
+    let pread = PreadFileReader::from_borrowed_or_open(&pvcf.file, &pvcf.path, PVCF_READ_BUF_BYTES)?;
+    let mut reader = bcf::io::Reader::new(pread);
     let expected_samples = pvcf.sample_names.len();
     let mut raw_rec = bcf::Record::default();
+    let mut batch: Vec<bcf::Record> = Vec::new();
+    let mut batch_bytes = 0usize;
 
     visit_pvcf_chunks(
         chunks,
@@ -602,14 +794,22 @@ fn read_pvcf_bcf_chunks(
                 if pos > effective_end {
                     break;
                 }
-
-                let rec_buf = RecordBuf::try_from_variant_record(&header, &raw_rec)?;
-                let merged = bcf_record_buf_to_merged(&rec_buf, expected_samples)?;
-                if merged.site.end_pos() < region.start {
+                let ref_len = raw_rec.reference_bases().len();
+                if ref_len > 0 && pos.saturating_add((ref_len - 1) as u32) < region.start {
                     continue;
                 }
-                out.push_record(region, merged);
+
+                batch.push(std::mem::take(&mut raw_rec));
+                batch_bytes += bytes_read;
+                if batch.len() >= PVCF_BCF_PARSE_BATCH_RECORDS
+                    || batch_bytes >= PVCF_BCF_PARSE_BATCH_BYTES
+                {
+                    flush_pvcf_bcf_batch(&mut batch, header, expected_samples, region, out)?;
+                    batch_bytes = 0;
+                }
             }
+            flush_pvcf_bcf_batch(&mut batch, header, expected_samples, region, out)?;
+            batch_bytes = 0;
             Ok(())
         },
     )
@@ -2884,5 +3084,118 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
         );
         assert!(!upd_to_dense[0].samples.local_alleles);
         assert_eq!(upd_to_dense[0].samples.get(1).pl.as_slice(), &[0, 40, 40]);
+    }
+
+    #[test]
+    fn test_flush_pvcf_bgzf_batch_parallel_order_bounds_and_errors() -> Result<()> {
+        let region = MacroRegion {
+            contig_id: 0,
+            contig_name: "chr1".to_string(),
+            start: 1_001,
+            end: 2_000,
+            window_size: 1_000,
+            target_intervals: None,
+        };
+        let mut out = PvcfMacroRegionData::new(1);
+        let lines = [
+            // Completely before region.start -> skipped.
+            "chr1\t500\t.\tA\tG\t50.0\tPASS\tAC=1;AN=2;AF=0.5;NS=1;DP=20;AQ=500\tGT:GQ:DP\t0/1:45:20",
+            // Upstream deletion spanning into region.start (998..=1001) -> spanning_records[0] only.
+            "chr1\t998\t.\tACGT\tA\t60.0\tPASS\tAC=1;AN=2;AF=0.5;NS=1;DP=20;AQ=600\tGT:GQ:DP\t0/1:45:20",
+            // Two in-region records -> preserved in exact sorted order.
+            "chr1\t1050\t.\tC\tT\t55.0\tPASS\tAC=1;AN=2;AF=0.5;NS=1;DP=20;AQ=550\tGT:GQ:DP\t0/1:45:20",
+            "chr1\t1500\t.\tG\tA\t55.0\tPASS\tAC=1;AN=2;AF=0.5;NS=1;DP=20;AQ=550\tGT:GQ:DP\t0/1:45:20",
+            // Past effective_end (1600) -> stopped before insertion.
+            "chr1\t1700\t.\tT\tC\t55.0\tPASS\tAC=1;AN=2;AF=0.5;NS=1;DP=20;AQ=550\tGT:GQ:DP\t0/1:45:20",
+        ];
+
+        let mut raw_bytes = Vec::new();
+        let mut spans = Vec::new();
+        for line in &lines {
+            let s = raw_bytes.len();
+            raw_bytes.extend_from_slice(line.as_bytes());
+            spans.push((s, raw_bytes.len()));
+        }
+
+        flush_pvcf_bgzf_batch(&mut raw_bytes, &mut spans, 1, &region, 1_600, &mut out)?;
+        assert!(raw_bytes.is_empty());
+        assert!(spans.is_empty());
+        assert_eq!(out.spanning_records[0].len(), 1);
+        assert_eq!(out.spanning_records[0][0].site.pos, 998);
+        let in_pos: Vec<u32> = out.window_records[0].iter().map(|r| r.site.pos).collect();
+        assert_eq!(in_pos, vec![1_050, 1_500]);
+
+        // Malformed line inside a multi-line batch propagates Err cleanly.
+        let mut bad_bytes = Vec::new();
+        let mut bad_spans = Vec::new();
+        for line in [lines[2], "chr1\tNOT_A_POS\t.\tA\tG\t50\tPASS\t.\tGT\t0/1"] {
+            let s = bad_bytes.len();
+            bad_bytes.extend_from_slice(line.as_bytes());
+            bad_spans.push((s, bad_bytes.len()));
+        }
+        assert!(
+            flush_pvcf_bgzf_batch(&mut bad_bytes, &mut bad_spans, 1, &region, 2_000, &mut out)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_pvcf_bgzf_multi_batch_and_prefix_skip() -> Result<()> {
+        use std::fmt::Write as _;
+
+        let dir = tempdir()?;
+        let vcf_path = dir.path().join("multi_batch.vcf.gz");
+
+        // Emit > PVCF_BGZF_PARSE_BATCH_LINES (4096) in-region records plus pre-region
+        // prefix SNPs, an upstream spanning deletion crossing region.start (10_001),
+        // and trailing records past region.end to verify multi-batch BGZF reuse & prefix skip.
+        let mut txt = String::with_capacity(512 * 1024);
+        txt.push_str("##fileformat=VCFv4.2\n##contig=<ID=chr1,length=200000>\n");
+        txt.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n");
+        for i in 0..20u32 {
+            let pos = 1_000 + i * 100;
+            let _ = writeln!(
+                txt,
+                "chr1\t{pos}\t.\tA\tG\t50\tPASS\tAC=1;AN=2;AF=0.5;NS=1;DP=20;AQ=500\tGT:GQ:DP\t0/1:45:20"
+            );
+        }
+        txt.push_str(
+            "chr1\t9998\t.\tACGTAC\tA\t60\tPASS\tAC=1;AN=2;AF=0.5;NS=1;DP=20;AQ=600\tGT:GQ:DP\t0/1:45:20\n",
+        );
+        let in_region_count = PVCF_BGZF_PARSE_BATCH_LINES + 150;
+        for i in 0..in_region_count {
+            let pos = 10_001 + (i as u32) * 10;
+            let _ = writeln!(
+                txt,
+                "chr1\t{pos}\t.\tC\tT\t55\tPASS\tAC=1;AN=2;AF=0.5;NS=1;DP=20;AQ=550\tGT:GQ:DP\t0/1:45:20"
+            );
+        }
+        txt.push_str(
+            "chr1\t150000\t.\tG\tA\t55\tPASS\tAC=1;AN=2;AF=0.5;NS=1;DP=20;AQ=550\tGT:GQ:DP\t0/1:45:20\n",
+        );
+
+        crate::index::write_indexed_gvcf_from_str(&vcf_path, &txt)?;
+
+        assert_eq!(BasePvcfDataset::sample_count(&vcf_path)?, 1);
+        let ds = BasePvcfDataset::load(&vcf_path)?;
+        let region = MacroRegion {
+            contig_id: 0,
+            contig_name: "chr1".to_string(),
+            start: 10_001,
+            end: 110_000,
+            window_size: 100_000,
+            target_intervals: None,
+        };
+        let data = read_pvcf_macro_region(&ds, &region)?;
+        assert_eq!(data.spanning_records[0].len(), 1);
+        assert_eq!(data.spanning_records[0][0].site.pos, 9_998);
+        assert_eq!(data.window_records[0].len(), in_region_count);
+        assert_eq!(data.window_records[0][0].site.pos, 10_001);
+        assert_eq!(
+            data.window_records[0].last().unwrap().site.pos,
+            10_001 + ((in_region_count - 1) as u32) * 10
+        );
+        Ok(())
     }
 }
