@@ -456,7 +456,7 @@ fn test_cli_synthetic_end_to_end_smoke() -> Result<()> {
 #[test]
 fn test_cli_rnc_masking_rich_info_and_provenance() -> Result<()> {
     use noodles::vcf::variant::record::samples::series::Value as SampleVal;
-    use noodles::vcf::variant::record_buf::info::field::Value as InfoVal;
+    use noodles::vcf::variant::record_buf::info::field::{Value as InfoVal, value::Array as InfoArr};
     use std::io::Read;
 
     let dir = tempdir()?;
@@ -533,6 +533,14 @@ fn test_cli_rnc_masking_rich_info_and_provenance() -> Result<()> {
         assert!(matches!(
             rec.info().get("F_MISSING"),
             Some(Some(InfoVal::Float(f))) if (*f - 0.5).abs() < 1e-6
+        ));
+        assert!(matches!(
+            rec.info().get("HWE"),
+            Some(Some(InfoVal::Array(InfoArr::Float(vals)))) if vals.len() == 1
+        ));
+        assert!(matches!(
+            rec.info().get("ExcHet"),
+            Some(Some(InfoVal::Array(InfoArr::Float(vals)))) if vals.len() == 1
         ));
         assert!(rec.info().get("HP").is_some());
     }

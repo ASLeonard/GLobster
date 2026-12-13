@@ -458,8 +458,8 @@ pub struct RichInfoFields {
     pub ac_hom: SmallVec<[u32; 2]>,
     pub ac_het: SmallVec<[u32; 2]>,
     pub ac_hemi: SmallVec<[u32; 2]>,
-    pub hwe: Option<f32>,
-    pub exc_het: Option<f32>,
+    pub hwe: SmallVec<[f32; 2]>,
+    pub exc_het: SmallVec<[f32; 2]>,
     pub ab: SmallVec<[Option<f32>; 2]>,
     pub pass_ac: SmallVec<[u32; 2]>,
     pub hp: Option<u32>,
@@ -468,9 +468,7 @@ pub struct RichInfoFields {
 /// Per-site scratch accumulators for opt-in rich `INFO` annotations.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RichInfoAccum {
-    pub n_hom_ref: u32,
-    pub n_het: u32,
-    pub n_hom_alt: u32,
+    pub n_diploid_called: u32,
     pub ac_hom: SmallVec<[u32; 2]>,
     pub ac_het: SmallVec<[u32; 2]>,
     pub ac_hemi: SmallVec<[u32; 2]>,
@@ -482,9 +480,7 @@ pub(crate) struct RichInfoAccum {
 impl RichInfoAccum {
     #[inline]
     pub fn reset(&mut self, k: usize) {
-        self.n_hom_ref = 0;
-        self.n_het = 0;
-        self.n_hom_alt = 0;
+        self.n_diploid_called = 0;
         self.ac_hom.clear();
         self.ac_hom.resize(k, 0);
         self.ac_het.clear();
@@ -529,10 +525,10 @@ impl RichInfoAccum {
         let (Some(a0), Some(a1)) = (call.gt[0].index(), call.gt[1].index()) else {
             return;
         };
+        self.n_diploid_called += 1;
         if a0 == 0 && a1 == 0 {
-            self.n_hom_ref += 1;
+            // Homozygous REF: accounted for via `n_diploid_called`.
         } else if a0 == 0 || a1 == 0 {
-            self.n_het += 1;
             let alt_idx = a0.max(a1);
             if alt_idx >= 1 && (alt_idx - 1) < self.ac_het.len() {
                 self.ac_het[alt_idx - 1] += 1;
@@ -563,7 +559,6 @@ impl RichInfoAccum {
                 }
             }
         } else {
-            self.n_hom_alt += 1;
             if a0 == a1 {
                 if (a0 - 1) < self.ac_hom.len() {
                     self.ac_hom[a0 - 1] += 2;
@@ -3371,7 +3366,7 @@ fn try_fill_fast_ref_run(
         slot.merged.info_an += 2;
         slot.merged.info_ns += 1;
         if needs_rich {
-            slot.rich_accum.n_hom_ref += 1;
+            slot.rich_accum.n_diploid_called += 1;
         }
         slot.merged
             .samples
@@ -3424,7 +3419,7 @@ fn genotype_single_sample_at_site<A: FormatAggregator>(
             slot.merged.info_an += 2;
             slot.merged.info_ns += 1;
             if needs_rich {
-                slot.rich_accum.n_hom_ref += 1;
+                slot.rich_accum.n_diploid_called += 1;
             }
             slot.merged
                 .samples
@@ -4080,13 +4075,28 @@ pub(crate) fn finalize_merged_site(
                 rich.ac_hemi.clone_from(&acc.ac_hemi);
             }
             if extra.contains(ExtraInfoFlags::HWE) || extra.contains(ExtraInfoFlags::EXC_HET) {
-                let (hwe, exc_het) =
-                    exact_hwe_and_exchet(acc.n_hom_ref, acc.n_het, acc.n_hom_alt);
+                let k = acc.ac_hom.len();
                 if extra.contains(ExtraInfoFlags::HWE) {
-                    rich.hwe = Some(hwe);
+                    rich.hwe.reserve(k);
                 }
                 if extra.contains(ExtraInfoFlags::EXC_HET) {
-                    rich.exc_het = Some(exc_het);
+                    rich.exc_het.reserve(k);
+                }
+                for idx in 0..k {
+                    // Per-ALT one-vs-rest biallelic collapse (matches `bcftools norm -m -any | bcftools +fill-tags`):
+                    // every called diploid genotype carrying 0 copies of ALT `idx` counts as `n_hom_other`.
+                    let n_hom_alt = acc.ac_hom[idx] / 2;
+                    let n_het = acc.ac_het[idx];
+                    let n_hom_other = acc
+                        .n_diploid_called
+                        .saturating_sub(n_het.saturating_add(n_hom_alt));
+                    let (hwe, exc_het) = exact_hwe_and_exchet(n_hom_other, n_het, n_hom_alt);
+                    if extra.contains(ExtraInfoFlags::HWE) {
+                        rich.hwe.push(hwe);
+                    }
+                    if extra.contains(ExtraInfoFlags::EXC_HET) {
+                        rich.exc_het.push(exc_het);
+                    }
                 }
             }
             if extra.contains(ExtraInfoFlags::AB) {
@@ -6263,9 +6273,72 @@ mod tests {
         assert_eq!(ri.ac_hemi.as_slice(), &[1]);
         assert_eq!(ri.pass_ac.as_slice(), &[2]);
         assert!((ri.ab[0].unwrap() - 0.75).abs() < 1e-6);
-        assert!(ri.hwe.is_some());
-        assert!(ri.exc_het.is_some());
+        assert_eq!(ri.hwe.len(), 1);
+        assert_eq!(ri.exc_het.len(), 1);
         assert_eq!(ri.hp, Some(1));
+
+        // 4) Multiallelic per-ALT HWE / ExcHet: compound het 1/2 counts as het for both ALTs
+        //    rather than hom_alt, and each ALT allele gets its own exact p-value (Number=A).
+        //    9 diploid samples: 3x 0/0, 2x 0/1, 1x 1/1, 1x 0/2, 1x 1/2, 1x 2/2, plus 1 haploid 1.
+        let make_gt_var = |gt: [GenotypeAllele; 2]| {
+            let mut b = PackedWindowBuffer::new();
+            b.variants.push(VariantRecord {
+                pos: 1000,
+                qual: 50.0,
+                filter: FilterStatus::Pass,
+                ref_allele: AlleleBytes::from_slice(b"A"),
+                alt_alleles: smallvec![
+                    AlleleBytes::from_slice(b"G"),
+                    AlleleBytes::from_slice(b"T")
+                ],
+                gt,
+                phased: false,
+                gq: 40,
+                dp: 20,
+                min_dp: None,
+                ad: smallvec![],
+                vaf: smallvec![],
+                pl: smallvec![],
+                ps: None,
+            });
+            b
+        };
+        let multi_samples = vec![
+            make_gt_var([GenotypeAllele::REF, GenotypeAllele::REF]),
+            make_gt_var([GenotypeAllele::REF, GenotypeAllele::REF]),
+            make_gt_var([GenotypeAllele::REF, GenotypeAllele::REF]),
+            make_gt_var([GenotypeAllele::REF, GenotypeAllele::allele(1)]),
+            make_gt_var([GenotypeAllele::REF, GenotypeAllele::allele(1)]),
+            make_gt_var([GenotypeAllele::allele(1), GenotypeAllele::allele(1)]),
+            make_gt_var([GenotypeAllele::REF, GenotypeAllele::allele(2)]),
+            make_gt_var([GenotypeAllele::allele(1), GenotypeAllele::allele(2)]),
+            make_gt_var([GenotypeAllele::allele(2), GenotypeAllele::allele(2)]),
+            make_gt_var([GenotypeAllele::allele(1), GenotypeAllele::NONE]),
+        ];
+        let multi_recs = genotype_window_with_config(
+            &multi_samples,
+            1,
+            2000,
+            None,
+            None,
+            &cfg,
+            &DefaultDeepVariantAggregator,
+        );
+        assert_eq!(multi_recs.len(), 1);
+        let mri = &multi_recs[0].rich_info;
+        // ALT1 (G): 9 diploid samples -> n_hom_other=5 (3x 0/0 + 1x 0/2 + 1x 2/2), n_het=3 (2x 0/1 + 1x 1/2), n_hom=1 (1/1)
+        // ALT2 (T): 9 diploid samples -> n_hom_other=6 (3x 0/0 + 2x 0/1 + 1x 1/1), n_het=2 (1x 0/2 + 1x 1/2), n_hom=1 (2/2)
+        let (exp_hwe1, exp_exc1) = exact_hwe_and_exchet(5, 3, 1);
+        let (exp_hwe2, exp_exc2) = exact_hwe_and_exchet(6, 2, 1);
+        assert_eq!(mri.hwe.len(), 2);
+        assert_eq!(mri.exc_het.len(), 2);
+        assert!((mri.hwe[0] - exp_hwe1).abs() < 1e-6);
+        assert!((mri.hwe[1] - exp_hwe2).abs() < 1e-6);
+        assert!((mri.exc_het[0] - exp_exc1).abs() < 1e-6);
+        assert!((mri.exc_het[1] - exp_exc2).abs() < 1e-6);
+        assert_eq!(mri.ac_hom.as_slice(), &[2, 2]);
+        assert_eq!(mri.ac_het.as_slice(), &[3, 2]);
+        assert_eq!(mri.ac_hemi.as_slice(), &[1, 0]);
     }
 
     #[test]

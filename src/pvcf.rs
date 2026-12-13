@@ -2365,8 +2365,8 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=5000\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,50,500
                 ac_hom: smallvec![0],
                 ac_het: smallvec![1],
                 ac_hemi: smallvec![0],
-                hwe: Some(1.0),
-                exc_het: Some(1.0),
+                hwe: smallvec![1.0],
+                exc_het: smallvec![1.0],
                 ab: smallvec![Some(0.5)],
                 pass_ac: smallvec![1],
                 hp: Some(0),
@@ -2452,6 +2452,8 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=5000\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,50,500
             assert!((clean[0].rich_info.f_missing.unwrap() - 0.3333).abs() < 1e-4);
             assert_eq!(clean[0].rich_info.ac_het.as_slice(), &[1]);
             assert_eq!(clean[0].rich_info.pass_ac.as_slice(), &[1]);
+            assert_eq!(clean[0].rich_info.hwe.as_slice(), &[1.0]);
+            assert_eq!(clean[0].rich_info.exc_het.as_slice(), &[1.0]);
             assert!(clean[0].samples.has_rnc);
         }
 
