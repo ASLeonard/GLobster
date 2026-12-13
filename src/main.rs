@@ -160,7 +160,7 @@ struct Cli {
     #[arg(long = "min-aq", default_value_t = 0, value_name = "INT")]
     min_aq: u32,
 
-    /// Disable symbolic spanning deletion (`*`) allele emission at sites overlapped by upstream deletions.
+    /// Disable symbolic spanning deletion (`*`) allele emission; deletion-overlapped samples without a local called variant are masked to missing (`./.` or `.`, with `RNC` `--`/`-` if `--rnc` is enabled).
     #[arg(long = "no-spanning-deletions")]
     no_spanning_deletions: bool,
 
