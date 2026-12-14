@@ -7,6 +7,9 @@ use clap::{Parser, ValueEnum};
 use globster::genotyper::{ExtraInfoFlags, FilterConfig, VariantIdMode};
 use globster::index::TargetRegions;
 use globster::ploidy::PloidyConfig;
+use globster::store::{
+    DEFAULT_STORE_BATCH_SIZE, DEFAULT_STORE_COMPRESSION_LEVEL, StoreOptions, StoreReader,
+};
 use globster::writer::{DEFAULT_BGZF_COMPRESSION_LEVEL, OutputIndexFormat};
 use globster::{IoConfig, IoMode, MergeConfig, run_merge_pipeline};
 
@@ -245,6 +248,35 @@ struct Cli {
         value_parser = clap::value_parser!(u8).range(0..=9)
     )]
     compression_level: u8,
+
+    /// Existing `.glst` binary gVCF store file (`--store`) to read existing samples from.
+    #[arg(long = "store", value_name = "FILE")]
+    store: Option<PathBuf>,
+
+    /// Output `.glst` binary gVCF store file (`--write-store`) to create or append during merge/update.
+    #[arg(long = "write-store", value_name = "FILE")]
+    write_store: Option<PathBuf>,
+
+    /// Number of samples grouped per `.glst` sample batch (default: 256).
+    #[arg(long = "store-batch-size", default_value_t = DEFAULT_STORE_BATCH_SIZE, value_name = "N")]
+    store_batch_size: usize,
+
+    /// Compression level for `.glst` store payloads (0 = uncompressed raw, 1..=9 = DEFLATE, default: 4).
+    #[arg(
+        long = "store-compression-level",
+        default_value_t = DEFAULT_STORE_COMPRESSION_LEVEL,
+        value_name = "LEVEL",
+        value_parser = clap::value_parser!(u8).range(0..=9)
+    )]
+    store_compression_level: u8,
+
+    /// Omit verbatim raw VCF header templates from `.glst` store headers (keeps only structured provenance/contigs).
+    #[arg(long = "store-no-raw-headers")]
+    store_no_raw_headers: bool,
+
+    /// Write the `.glst` master tile directory to a separate `.glidx` sidecar file instead of embedding at EOF.
+    #[arg(long = "store-external-index")]
+    store_external_index: bool,
 }
 
 fn collect_input_paths(cli: &Cli) -> Result<Vec<PathBuf>> {
@@ -259,8 +291,10 @@ fn collect_input_paths(cli: &Cli) -> Result<Vec<PathBuf>> {
             }
         }
     }
-    if paths.is_empty() {
-        bail!("no input .g.vcf.gz files provided (pass positional GVCF paths or --file-list)");
+    if paths.is_empty() && cli.store.is_none() {
+        bail!(
+            "no input .g.vcf.gz files or --store provided (pass positional GVCF paths, --file-list, or --store)"
+        );
     }
     Ok(paths)
 }
@@ -358,21 +392,36 @@ fn main() -> Result<()> {
     let window_size = match cli.window_size {
         Some(w) => w,
         None => {
-            let sizing_samples = if memory_budget_bytes.is_some()
-                && let Some(pvcf_path) = cli.pvcf.as_deref()
-            {
-                globster::pvcf::BasePvcfDataset::sample_count(pvcf_path)?
-                    .saturating_add(input_gvcfs.len())
+            let sizing_samples = if memory_budget_bytes.is_some() {
+                if let Some(pvcf_path) = cli.pvcf.as_deref() {
+                    globster::pvcf::BasePvcfDataset::sample_count(pvcf_path)?
+                        .saturating_add(input_gvcfs.len())
+                } else if let Some(store_dir) = cli.store.as_deref() {
+                    StoreReader::open(store_dir)?
+                        .num_samples()
+                        .saturating_add(input_gvcfs.len())
+                } else {
+                    input_gvcfs.len()
+                }
             } else {
                 input_gvcfs.len()
             };
             globster::auto_window_size_with_budget(sizing_samples, memory_budget_bytes)
         }
     };
+    let store_options = StoreOptions {
+        batch_size: cli.store_batch_size,
+        compression_level: cli.store_compression_level,
+        include_raw_headers: !cli.store_no_raw_headers,
+        external_index: cli.store_external_index,
+    };
     let config = MergeConfig {
         input_gvcfs,
         output_vcf: cli.output.clone(),
         base_pvcf: cli.pvcf.clone(),
+        input_store: cli.store.clone(),
+        write_store: cli.write_store.clone(),
+        store_options,
         index_format,
         target_regions,
         ploidy_config,

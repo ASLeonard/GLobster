@@ -5,6 +5,7 @@ pub mod pl;
 pub mod ploidy;
 pub mod pvcf;
 pub mod schema;
+pub mod store;
 pub mod unifier;
 pub mod writer;
 
@@ -28,9 +29,9 @@ use crate::genotyper::{
 use crate::index::MacroRegion;
 use crate::index::{
     ContigInfo, IoCounters, RingPrefetcher, RingReaderStats, SampleDataset, SampleStreamState,
-    TargetInterval, TargetRegions, load_cohort_metadata, load_cohort_metadata_with_options,
-    overlaps_sorted_intervals, plan_macro_regions_with_targets, read_sample_intervals,
-    read_sample_macro_region, read_sample_sub_region_with_options,
+    TargetInterval, TargetRegions, load_cohort_metadata_full, overlaps_sorted_intervals,
+    plan_macro_regions_with_targets, read_sample_intervals, read_sample_macro_region,
+    read_sample_sub_region_with_options,
 };
 use crate::ploidy::{ContigPloidyContext, PloidyConfig};
 use crate::pvcf::{
@@ -39,6 +40,9 @@ use crate::pvcf::{
     update_clean_sites_with_new_samples,
 };
 use crate::schema::PackedWindowBuffer;
+use crate::store::{
+    StoreOptions, StoreReader, StoreSampleInput, StoreWriter, same_file_path,
+};
 use crate::unifier::{UnifiedWindow, unify_window_sites_with_carriers};
 use crate::writer::{
     CohortVcfWriter, DEFAULT_BGZF_COMPRESSION_LEVEL, EncodedWindowChunk, OutputIndexFormat,
@@ -104,6 +108,12 @@ pub struct MergeConfig {
     /// Optional path to an existing indexed population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`)
     /// for incremental `N+M` cohort updates.
     pub base_pvcf: Option<PathBuf>,
+    /// Optional path to an existing `.glst` binary gVCF store file (`--store`).
+    pub input_store: Option<PathBuf>,
+    /// Optional output `.glst` binary gVCF store file (`--write-store`) to create or append.
+    pub write_store: Option<PathBuf>,
+    /// Format and compression options for `.glst` store creation/appending.
+    pub store_options: StoreOptions,
     /// On-the-fly index format to write alongside `.vcf.gz` output (default: `Tbi`).
     pub index_format: OutputIndexFormat,
     /// Optional target genomic regions (`-r` / `-R`) to restrict merging.
@@ -130,6 +140,9 @@ impl Default for MergeConfig {
             input_gvcfs: Vec::new(),
             output_vcf: PathBuf::from("merged.vcf.gz"),
             base_pvcf: None,
+            input_store: None,
+            write_store: None,
+            store_options: StoreOptions::default(),
             index_format: OutputIndexFormat::Tbi,
             target_regions: None,
             ploidy_config: PloidyConfig::new(),
@@ -1974,6 +1987,9 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     if let Some(pvcf_path) = &config.base_pvcf {
         return run_pvcf_update_pipeline(config, pvcf_path);
     }
+    if let Some(store_dir) = &config.input_store {
+        return run_store_merge_pipeline(config, store_dir);
+    }
     let _ = bgzf_compression_level(config.io_config.compression_level)?;
     let pipeline_start = Instant::now();
     let t_meta = Instant::now();
@@ -1984,16 +2000,19 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             rayon::current_num_threads()
         );
     }
+    let capture_raw_headers =
+        config.write_store.is_some() && config.store_options.include_raw_headers;
     let wants_stream = config.target_regions.is_none()
         && config.io_config.mode != IoMode::Indexed
         && config.io_config.read_ahead_blocks != Some(0);
     let (cohort, mut use_stream, mut stream_fallback_reason) = if wants_stream {
-        let meta = load_cohort_metadata_with_options(&config.input_gvcfs, false)?;
+        let meta = load_cohort_metadata_full(&config.input_gvcfs, false, capture_raw_headers)?;
         if meta.is_monotonically_ordered() {
             trim_allocator_memory_startup();
             (meta, true, None)
         } else {
-            let full_meta = load_cohort_metadata(&config.input_gvcfs)?;
+            let full_meta =
+                load_cohort_metadata_full(&config.input_gvcfs, true, capture_raw_headers)?;
             (
                 full_meta,
                 false,
@@ -2001,7 +2020,11 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             )
         }
     } else {
-        (load_cohort_metadata(&config.input_gvcfs)?, false, None)
+        (
+            load_cohort_metadata_full(&config.input_gvcfs, true, capture_raw_headers)?,
+            false,
+            None,
+        )
     };
 
     let num_threads = rayon::current_num_threads().max(1);
@@ -2018,7 +2041,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         use_stream = false;
         stream_fallback_reason =
             Some("stream read-ahead disabled or file handles uncached; falling back to indexed mode");
-        let full_meta = load_cohort_metadata(&config.input_gvcfs)?;
+        let full_meta =
+            load_cohort_metadata_full(&config.input_gvcfs, true, capture_raw_headers)?;
         has_cached_fds = full_meta.samples.iter().any(|s| s.file.is_some());
         io_params = auto_stream_io_params_with_budget(
             full_meta.samples.len(),
@@ -2081,6 +2105,26 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         config.io_config.compression_level,
         &header_metadata,
     )?;
+    let mut store_writer: Option<StoreWriter> = if let Some(ref write_dir) = config.write_store {
+        let store_inputs: Vec<StoreSampleInput> = cohort
+            .samples
+            .iter()
+            .map(|s| StoreSampleInput {
+                sample_name: s.sample_name.clone(),
+                provenance: s.provenance.clone(),
+                raw_header_lines: s.raw_header_lines.clone(),
+            })
+            .collect();
+        Some(StoreWriter::create(
+            write_dir,
+            &cohort.contigs,
+            &store_inputs,
+            config.window_size,
+            config.store_options,
+        )?)
+    } else {
+        None
+    };
     let output_format = vcf_writer.output_format();
     let aggregator = DefaultDeepVariantAggregator;
 
@@ -2252,7 +2296,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
 
         let mut mem_log = MemLogCache::new();
         let mut verbose_gate = VerboseLogGate::new();
-        let process_in_memory_batch = |ingested: IngestedBatch,
+        let mut store_writer_ref = store_writer.as_mut();
+        let mut process_in_memory_batch = |ingested: IngestedBatch,
                                        ingest_wait_secs: f64,
                                        batch_writer: &mut BatchWriter<'_, '_>,
                                        acc: &mut PipelineAccumulators,
@@ -2278,6 +2323,20 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             } else {
                 0.0
             };
+
+            if let Some(sw) = store_writer_ref.as_deref_mut() {
+                let slot_meta: Vec<(u16, u32, u32)> = slots
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.contig_id,
+                            (s.win_start - 1) / config.window_size,
+                            s.win_start,
+                        )
+                    })
+                    .collect();
+                sw.write_window_tiles(&slot_meta, &table)?;
+            }
 
             if config.verbose && (batch_idx == 0 || total_batches <= 20) {
                 let active_windows = (0..num_slots)
@@ -2671,6 +2730,17 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     }
     let t_finish = Instant::now();
     let output_index_path = vcf_writer.finish_with_index()?;
+    if let Some(sw) = store_writer {
+        let store_stats = sw.finish()?;
+        if config.verbose {
+            eprintln!(
+                "[globster] Wrote .glst store ({} batch(es), {} tile(s), {:.2} MiB)",
+                store_stats.batches_written,
+                store_stats.tiles_written,
+                store_stats.bytes_written as f64 / (1024.0 * 1024.0),
+            );
+        }
+    }
     write_index_secs += t_finish.elapsed().as_secs_f64();
 
     Ok(MergeStats {
@@ -2805,6 +2875,736 @@ fn reconcile_pvcf_provenance(
     out
 }
 
+fn samples_are_monotonically_ordered(samples: &[SampleDataset], contigs: &[ContigInfo]) -> bool {
+    let rank: HashMap<&str, usize> = contigs
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.as_str(), i))
+        .collect();
+    for sample in samples {
+        let mut prev: Option<usize> = None;
+        for name in sample.index.active_contig_names() {
+            let Some(&r) = rank.get(name.as_str()) else {
+                return false;
+            };
+            if let Some(p) = prev
+                && r <= p
+            {
+                return false;
+            }
+            prev = Some(r);
+        }
+    }
+    true
+}
+
+fn run_store_merge_pipeline(
+    config: &MergeConfig,
+    store_dir: &std::path::Path,
+) -> Result<MergeStats> {
+    let _ = bgzf_compression_level(config.io_config.compression_level)?;
+    let pipeline_start = Instant::now();
+    let t_meta = Instant::now();
+
+    let store_reader = StoreReader::open(store_dir)?;
+    let capture_raw_headers =
+        config.write_store.is_some() && config.store_options.include_raw_headers;
+    let new_cohort = if config.input_gvcfs.is_empty() {
+        None
+    } else {
+        Some(load_cohort_metadata_full(
+            &config.input_gvcfs,
+            true,
+            capture_raw_headers,
+        )?)
+    };
+
+    let mut new_samples: Vec<SampleDataset> = Vec::new();
+    let new_contigs: Vec<ContigInfo> = if let Some(nc) = new_cohort {
+        for mut s in nc.samples {
+            if store_reader.sample_index(&s.sample_name).is_some() {
+                bail!(
+                    "sample '{}' in input gVCFs already exists in store {}",
+                    s.sample_name,
+                    store_dir.display()
+                );
+            }
+            s.sample_id = (store_reader.num_samples() + new_samples.len()) as u32;
+            new_samples.push(s);
+        }
+        nc.contigs
+    } else {
+        Vec::new()
+    };
+
+    let contigs = if new_contigs.is_empty() {
+        store_reader.contigs().to_vec()
+    } else {
+        unify_contigs_for_update(store_reader.contigs(), &new_contigs)
+    };
+    let active_contigs: Vec<ContigInfo> = contigs
+        .iter()
+        .filter(|c| {
+            store_reader.has_contig_data(&c.name)
+                || new_samples.iter().any(|s| s.index.has_contig_data(&c.name))
+        })
+        .cloned()
+        .collect();
+
+    let macro_regions = plan_macro_regions_with_targets(
+        &active_contigs,
+        config.macro_region_size,
+        config.window_size,
+        config.target_regions.as_ref(),
+    );
+    let metadata_load_secs = t_meta.elapsed().as_secs_f64();
+
+    let num_store = store_reader.num_samples();
+    let num_new = new_samples.len();
+    let total_samples = num_store + num_new;
+    let mut all_sample_names = Vec::with_capacity(total_samples);
+    all_sample_names.extend(store_reader.sample_names().iter().cloned());
+    all_sample_names.extend(new_samples.iter().map(|s| s.sample_name.clone()));
+
+    let mut provenance_inputs = Vec::with_capacity(total_samples);
+    provenance_inputs.extend(store_reader.sample_provenance().iter().cloned());
+    provenance_inputs.extend(new_samples.iter().map(|s| s.provenance.clone()));
+
+    let effective_index_format = if config.index_format == OutputIndexFormat::Tbi
+        && contigs
+            .iter()
+            .any(|c| c.length.unwrap_or(0) > TABIX_MAX_CONTIG_LEN)
+    {
+        OutputIndexFormat::Csi
+    } else {
+        config.index_format
+    };
+
+    let header_metadata = crate::writer::HeaderMetadata {
+        extra_header_lines: crate::writer::build_cohort_provenance_lines(
+            &provenance_inputs,
+            &config.filter_config,
+        ),
+        extra_info: config.filter_config.extra_info,
+        emit_rnc: config.filter_config.emit_rnc,
+        local_alleles: config.filter_config.local_alleles,
+    };
+    let mut vcf_writer = CohortVcfWriter::create_with_metadata(
+        &config.output_vcf,
+        &contigs,
+        &all_sample_names,
+        effective_index_format,
+        config.io_config.compression_level,
+        &header_metadata,
+    )?;
+    let output_format = vcf_writer.output_format();
+    let aggregator = DefaultDeepVariantAggregator;
+
+    let store_writer: Option<(StoreWriter, bool)> = if let Some(ref write_path) = config.write_store
+    {
+        if same_file_path(store_dir, write_path) {
+            if new_samples.is_empty() {
+                None
+            } else if config.target_regions.is_some() {
+                bail!(
+                    "cannot append in-place to {} with --regions/-r active; write to a separate --write-store path instead",
+                    write_path.display()
+                );
+            } else {
+                let new_inputs: Vec<StoreSampleInput> = new_samples
+                    .iter()
+                    .map(|s| StoreSampleInput {
+                        sample_name: s.sample_name.clone(),
+                        provenance: s.provenance.clone(),
+                        raw_header_lines: s.raw_header_lines.clone(),
+                    })
+                    .collect();
+                Some((
+                    StoreWriter::open_for_append(
+                        write_path,
+                        &contigs,
+                        &new_inputs,
+                        config.window_size,
+                        config.store_options,
+                    )?,
+                    true,
+                ))
+            }
+        } else if config.target_regions.is_none()
+            && config.window_size == store_reader.tile_size()
+            && config.store_options.external_index == store_reader.external_index()
+        {
+            if new_samples.is_empty() {
+                StoreWriter::copy_store(store_dir, write_path)?;
+                None
+            } else {
+                let new_inputs: Vec<StoreSampleInput> = new_samples
+                    .iter()
+                    .map(|s| StoreSampleInput {
+                        sample_name: s.sample_name.clone(),
+                        provenance: s.provenance.clone(),
+                        raw_header_lines: s.raw_header_lines.clone(),
+                    })
+                    .collect();
+                Some((
+                    StoreWriter::clone_and_open_for_append(
+                        store_dir,
+                        write_path,
+                        &contigs,
+                        &new_inputs,
+                        config.window_size,
+                        config.store_options,
+                    )?,
+                    true,
+                ))
+            }
+        } else {
+            let mut all_inputs: Vec<StoreSampleInput> = (0..num_store)
+                .map(|i| StoreSampleInput {
+                    sample_name: store_reader.sample_names()[i].clone(),
+                    provenance: store_reader.sample_provenance()[i].clone(),
+                    raw_header_lines: store_reader
+                        .export_sample_raw_header(i)
+                        .map(|s| s.to_vec()),
+                })
+                .collect();
+            for s in &new_samples {
+                all_inputs.push(StoreSampleInput {
+                    sample_name: s.sample_name.clone(),
+                    provenance: s.provenance.clone(),
+                    raw_header_lines: s.raw_header_lines.clone(),
+                });
+            }
+            Some((
+                StoreWriter::create(
+                    write_path,
+                    &contigs,
+                    &all_inputs,
+                    config.window_size,
+                    config.store_options,
+                )?,
+                false,
+            ))
+        }
+    } else {
+        None
+    };
+
+    let num_threads = rayon::current_num_threads().max(1);
+    let max_batch_windows = compute_max_batch_windows(
+        total_samples.max(1),
+        config.window_size,
+        config.macro_region_size,
+        num_threads,
+        config.memory_budget_bytes,
+    );
+    let exec_regions = split_regions_for_batch_budget(&macro_regions, max_batch_windows);
+    let batches = build_macro_batches(&exec_regions, max_batch_windows);
+    let total_batches = batches.len();
+
+    let store_smap: Vec<(usize, usize)> = (0..num_store).map(|i| (i, i)).collect();
+    let wants_new_stream = !new_samples.is_empty()
+        && config.target_regions.is_none()
+        && config.io_config.mode != IoMode::Indexed
+        && config.io_config.read_ahead_blocks != Some(0)
+        && samples_are_monotonically_ordered(&new_samples, &contigs);
+    let new_has_cached_fds = new_samples.iter().any(|s| s.file.is_some());
+    let new_io_params = auto_stream_io_params_with_budget(
+        num_new.max(1),
+        wants_new_stream,
+        new_has_cached_fds,
+        config.memory_budget_bytes,
+        config.io_config.read_buffer_kb,
+        config.io_config.read_ahead_blocks,
+    );
+    let new_ring = if wants_new_stream && new_io_params.read_ahead_blocks > 0 {
+        let readers = num_threads.min(num_new).max(1);
+        Some(RingPrefetcher::new_with_concurrency(
+            &new_samples,
+            new_io_params.buf_cap,
+            new_io_params.read_ahead_blocks,
+            readers,
+            readers,
+        )?)
+    } else {
+        None
+    };
+    let new_streams: Option<Vec<SampleStreamState<'_>>> = new_ring
+        .as_ref()
+        .map(|ring| (0..num_new).map(|i| SampleStreamState::new(i, ring)).collect());
+    let contig_ranks: HashMap<&[u8], usize> = contigs
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.as_bytes(), i))
+        .collect();
+
+    if config.verbose {
+        eprintln!(
+            "[globster] Merging from .glst store {} ({} store + {} new samples, {} active contigs, {} batches) in {:.2}s",
+            store_dir.display(),
+            num_store,
+            num_new,
+            active_contigs.len(),
+            total_batches,
+            metadata_load_secs
+        );
+    }
+
+    let mut total_variant_sites = 0usize;
+    let mut next_seq_id = 1u64;
+    let mut ingest_parse_secs = 0.0f64;
+    let mut genotype_encode_secs = 0.0f64;
+    let mut write_index_secs = 0.0f64;
+
+    struct StoreIngestedBatch {
+        batch_idx: usize,
+        slots: Vec<WindowSlot>,
+        ploidy_contexts: Vec<ContigPloidyContext>,
+        slot_has_variants: Vec<bool>,
+        table: Vec<Vec<PackedWindowBuffer>>,
+        ingest_secs: f64,
+    }
+
+    let last_writer_timing = WriterTimingAtomics::default();
+    let last_writer_timing_ref = &last_writer_timing;
+
+    let (loop_writer_secs, returned_store_writer) = std::thread::scope(|scope| -> Result<(f64, Option<(StoreWriter, bool)>)> {
+        let mut batch_writer = {
+            let writer_ref = &mut vcf_writer;
+            let (tx, rx) = std::sync::mpsc::sync_channel::<WriteBatch>(ASYNC_WRITER_QUEUE_DEPTH);
+            let handle = std::thread::Builder::new()
+                .name(String::from("globster-wr"))
+                .spawn_scoped(scope, move || -> Result<f64> {
+                    let mut total_secs = 0.0f64;
+                    while let Ok(batch) = rx.recv() {
+                        last_writer_timing_ref.dec_queued();
+                        let t_write = Instant::now();
+                        let mut timing = WriterBatchTiming::default();
+                        for (slot_idx, chunk) in batch.chunks {
+                            let t = writer_ref.write_encoded_window_timed(
+                                &batch.contig_names[slot_idx],
+                                &chunk,
+                            )?;
+                            timing.idx_us += t.idx_us;
+                            timing.write_us += t.write_us;
+                            timing.reclaim_us += t.reclaim_us;
+                        }
+                        last_writer_timing_ref.store(timing);
+                        total_secs += t_write.elapsed().as_secs_f64();
+                    }
+                    Ok(total_secs)
+                })
+                .context("failed spawning background writer thread")?;
+            BatchWriter {
+                tx,
+                handle,
+                last_timing: last_writer_timing_ref,
+            }
+        };
+
+        let (tx_ingest, rx_ingest) = std::sync::mpsc::sync_channel::<StoreIngestedBatch>(1);
+        let batches_ref = &batches;
+        let store_reader_ref = &store_reader;
+        let store_smap_ref = &store_smap;
+        let new_samples_ref = &new_samples;
+        let all_sample_names_ref = &all_sample_names;
+        let ploidy_ref = &config.ploidy_config;
+        let contig_ranks_ref = &contig_ranks;
+        let new_ring_ref = new_ring.as_ref();
+        let window_size = config.window_size;
+        let new_buf_cap = new_io_params.buf_cap;
+
+        let ingest_handle = std::thread::Builder::new()
+            .name(String::from("globster-store-ing"))
+            .spawn_scoped(scope, move || -> Result<Option<(StoreWriter, bool)>> {
+                let mut local_streams = new_streams;
+                let mut local_store_writer = store_writer;
+
+                for (batch_idx, batch_regions) in batches_ref.iter().enumerate() {
+                    let t_ing = Instant::now();
+                    let (slots, ploidy_contexts, region_plans) = build_batch_slots_and_region_plans(
+                        batch_regions,
+                        all_sample_names_ref,
+                        ploidy_ref,
+                    );
+                    if slots.is_empty() {
+                        continue;
+                    }
+
+                    let (store_res, new_res) = rayon::join(
+                        || -> Result<Vec<(usize, Vec<Vec<PackedWindowBuffer>>)>> {
+                            batch_regions
+                                .par_iter()
+                                .enumerate()
+                                .map(|(r_idx, region)| {
+                                    let slot_base = region_plans[r_idx].region_slot_base;
+                                    let wins = store_reader_ref.read_macro_region_windows(
+                                        region,
+                                        window_size,
+                                        store_smap_ref,
+                                        num_store,
+                                    )?;
+                                    Ok((slot_base, wins))
+                                })
+                                .collect()
+                        },
+                        || -> Result<Vec<Vec<(usize, u32, Vec<(u32, PackedWindowBuffer)>)>>> {
+                            if let Some(streams) = local_streams.as_mut() {
+                                if let Some(ring) = new_ring_ref {
+                                    let all_new_idx: Vec<usize> = (0..num_new).collect();
+                                    ring.mark_urgent(&all_new_idx);
+                                }
+                                streams
+                                    .par_iter_mut()
+                                    .enumerate()
+                                    .map(|(m_idx, stream)| {
+                                        let mut out_regions =
+                                            Vec::with_capacity(region_plans.len());
+                                        for rp in &region_plans {
+                                            let (sparse, _) = stream.read_region(
+                                                rp.contig_name,
+                                                rp.target_rank,
+                                                contig_ranks_ref,
+                                                rp.start,
+                                                rp.end,
+                                                rp.window_size,
+                                            )?;
+                                            for (_, buf) in &sparse {
+                                                ploidy_ref.validate_sample_window(
+                                                    rp.contig_name,
+                                                    &new_samples_ref[m_idx].sample_name,
+                                                    buf,
+                                                )?;
+                                            }
+                                            if !sparse.is_empty() {
+                                                out_regions.push((
+                                                    rp.region_slot_base,
+                                                    rp.region_start_win,
+                                                    sparse,
+                                                ));
+                                            }
+                                        }
+                                        Ok(out_regions)
+                                    })
+                                    .collect()
+                            } else if !new_samples_ref.is_empty() {
+                                new_samples_ref
+                                    .par_iter()
+                                    .map(|sample| {
+                                        let mut out_regions =
+                                            Vec::with_capacity(region_plans.len());
+                                        for (reg, rp) in
+                                            batch_regions.iter().zip(region_plans.iter())
+                                        {
+                                            let (sparse, _) = read_sample_sub_region_with_options(
+                                                sample,
+                                                rp.contig_name,
+                                                rp.start,
+                                                rp.end,
+                                                rp.window_size,
+                                                reg.target_intervals.as_deref(),
+                                                new_buf_cap,
+                                            )?;
+                                            for (_, buf) in &sparse {
+                                                ploidy_ref.validate_sample_window(
+                                                    rp.contig_name,
+                                                    &sample.sample_name,
+                                                    buf,
+                                                )?;
+                                            }
+                                            if !sparse.is_empty() {
+                                                out_regions.push((
+                                                    rp.region_slot_base,
+                                                    rp.region_start_win,
+                                                    sparse,
+                                                ));
+                                            }
+                                        }
+                                        Ok(out_regions)
+                                    })
+                                    .collect()
+                            } else {
+                                Ok(Vec::new())
+                            }
+                        },
+                    );
+
+                    let store_chunks = store_res?;
+                    let new_chunks = new_res?;
+                    let mut table: Vec<Vec<PackedWindowBuffer>> = (0..slots.len())
+                        .map(|_| vec![PackedWindowBuffer::new(); total_samples])
+                        .collect();
+                    for (slot_base, store_wins) in store_chunks {
+                        for (w_idx, mut win_row) in store_wins.into_iter().enumerate() {
+                            for s_idx in 0..num_store {
+                                table[slot_base + w_idx][s_idx] = std::mem::take(&mut win_row[s_idx]);
+                            }
+                        }
+                    }
+                    for (m_idx, reg_chunks) in new_chunks.into_iter().enumerate() {
+                        for (slot_base, start_win, sparse) in reg_chunks {
+                            for (win_id, buf) in sparse {
+                                let slot_idx = slot_base + (win_id - start_win) as usize;
+                                if slot_idx < table.len() {
+                                    table[slot_idx][num_store + m_idx] = buf;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((ref mut sw, append_only_new)) = local_store_writer {
+                        let slot_meta: Vec<(u16, u32, u32)> = slots
+                            .iter()
+                            .map(|s| {
+                                (
+                                    s.contig_id,
+                                    (s.win_start - 1) / window_size,
+                                    s.win_start,
+                                )
+                            })
+                            .collect();
+                        if append_only_new {
+                            let new_only: Vec<Vec<PackedWindowBuffer>> =
+                                table.iter().map(|row| row[num_store..].to_vec()).collect();
+                            sw.write_window_tiles(&slot_meta, &new_only)?;
+                        } else {
+                            sw.write_window_tiles(&slot_meta, &table)?;
+                        }
+                    }
+
+                    let slot_has_variants: Vec<bool> = table
+                        .iter()
+                        .map(|row| row.iter().any(|b| !b.variants.is_empty()))
+                        .collect();
+                    let ingest_secs = t_ing.elapsed().as_secs_f64();
+                    if tx_ingest
+                        .send(StoreIngestedBatch {
+                            batch_idx,
+                            slots,
+                            ploidy_contexts,
+                            slot_has_variants,
+                            table,
+                            ingest_secs,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(local_store_writer)
+            })
+            .context("failed spawning background store ingest thread")?;
+
+        let mut loop_res: Result<()> = Ok(());
+        while let Ok(ingested) = rx_ingest.recv() {
+            let StoreIngestedBatch {
+                batch_idx,
+                slots,
+                ploidy_contexts,
+                slot_has_variants,
+                table,
+                ingest_secs,
+            } = ingested;
+            ingest_parse_secs += ingest_secs;
+
+            let t_geno = Instant::now();
+            let per_slot_res: Result<Vec<Vec<(usize, EncodedWindowChunk)>>> =
+                if config.filter_config.id_mode == VariantIdMode::Sequential {
+                    let unified_slots: Vec<(Vec<PackedWindowBuffer>, Option<UnifiedWindow>)> = table
+                        .into_par_iter()
+                        .with_max_len(1)
+                        .enumerate()
+                        .map(|(slot_idx, sample_windows)| {
+                            let slot = &slots[slot_idx];
+                            if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
+                                return (sample_windows, None);
+                            }
+                            let unified = unify_window_sites_with_carriers(
+                                &sample_windows,
+                                slot.win_start,
+                                slot.win_end,
+                                slot.win_targets.as_deref(),
+                                Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                config.filter_config.spanning_deletions,
+                            );
+                            (sample_windows, Some(unified))
+                        })
+                        .collect();
+                    let mut slot_base_ids = Vec::with_capacity(slots.len());
+                    for (_, u_opt) in &unified_slots {
+                        slot_base_ids.push(next_seq_id);
+                        if let Some(u) = u_opt {
+                            next_seq_id = next_seq_id.saturating_add(u.sites.len() as u64);
+                        }
+                    }
+                    unified_slots
+                        .into_par_iter()
+                        .with_max_len(1)
+                        .enumerate()
+                        .map(|(slot_idx, (sample_windows, u_opt))| {
+                            let Some(unified) = u_opt else {
+                                return Ok(Vec::new());
+                            };
+                            let total_sites = unified.sites.len();
+                            if total_sites == 0 {
+                                return Ok(Vec::new());
+                            }
+                            let slot = &slots[slot_idx];
+                            let chunk_size = adaptive_site_par_chunk_size(sample_windows.len());
+                            let num_chunks = total_sites.div_ceil(chunk_size);
+                            (0..num_chunks)
+                                .into_par_iter()
+                                .map(|chunk_idx| {
+                                    let start = chunk_idx * chunk_size;
+                                    let end = (start + chunk_size).min(total_sites);
+                                    encode_site_slice_indexed_for_format(
+                                        slot.contig_id,
+                                        &slot.contig_name,
+                                        &sample_windows,
+                                        &unified,
+                                        start,
+                                        end,
+                                        slot.win_end,
+                                        Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                        &config.filter_config,
+                                        &aggregator,
+                                        output_format,
+                                        config.io_config.compression_level,
+                                        slot_base_ids[slot_idx].saturating_add(start as u64),
+                                    )
+                                })
+                                .collect::<Result<Vec<_>>>()
+                        })
+                        .collect()
+                } else {
+                    table
+                        .into_par_iter()
+                        .with_max_len(1)
+                        .enumerate()
+                        .map(|(slot_idx, sample_windows)| {
+                            let slot = &slots[slot_idx];
+                            if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
+                                return Ok(Vec::new());
+                            }
+                            let unified = unify_window_sites_with_carriers(
+                                &sample_windows,
+                                slot.win_start,
+                                slot.win_end,
+                                slot.win_targets.as_deref(),
+                                Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                config.filter_config.spanning_deletions,
+                            );
+                            let total_sites = unified.sites.len();
+                            if total_sites == 0 {
+                                return Ok(Vec::new());
+                            }
+                            let chunk_size = adaptive_site_par_chunk_size(sample_windows.len());
+                            let num_chunks = total_sites.div_ceil(chunk_size);
+                            (0..num_chunks)
+                                .into_par_iter()
+                                .map(|chunk_idx| {
+                                    let start = chunk_idx * chunk_size;
+                                    let end = (start + chunk_size).min(total_sites);
+                                    encode_site_slice_indexed_for_format(
+                                        slot.contig_id,
+                                        &slot.contig_name,
+                                        &sample_windows,
+                                        &unified,
+                                        start,
+                                        end,
+                                        slot.win_end,
+                                        Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                        &config.filter_config,
+                                        &aggregator,
+                                        output_format,
+                                        config.io_config.compression_level,
+                                        0,
+                                    )
+                                })
+                                .collect::<Result<Vec<_>>>()
+                        })
+                        .collect()
+                };
+            let per_slot = match per_slot_res {
+                Ok(v) => v,
+                Err(e) => {
+                    loop_res = Err(e);
+                    break;
+                }
+            };
+            genotype_encode_secs += t_geno.elapsed().as_secs_f64();
+
+            let mut chunks = Vec::new();
+            for (slot_idx, slot_chunks) in per_slot.into_iter().enumerate() {
+                for (site_count, chunk) in slot_chunks {
+                    total_variant_sites += site_count;
+                    if !chunk.bytes.is_empty() {
+                        chunks.push((slot_idx, chunk));
+                    }
+                }
+            }
+            let contig_names: Vec<String> = slots.into_iter().map(|s| s.contig_name).collect();
+            let (writer_ok, _, _, _) = match batch_writer.send_or_write(WriteBatch {
+                contig_names,
+                chunks,
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    loop_res = Err(e);
+                    break;
+                }
+            };
+            if !writer_ok {
+                break;
+            }
+            if config.verbose
+                && (batch_idx == 0 || batch_idx + 1 == total_batches || total_batches <= 20)
+            {
+                eprintln!(
+                    "[globster] [batch {}/{} | +{:.1}s] total sites: {}",
+                    batch_idx + 1,
+                    total_batches,
+                    pipeline_start.elapsed().as_secs_f64(),
+                    total_variant_sites
+                );
+            }
+        }
+        drop(rx_ingest);
+        let writer_res = batch_writer.finish();
+        let ingest_res = ingest_handle
+            .join()
+            .expect("background store ingest thread panicked");
+        let writer_secs = writer_res?;
+        loop_res?;
+        let sw_ret = ingest_res?;
+        Ok((writer_secs, sw_ret))
+    })?;
+    write_index_secs += loop_writer_secs;
+
+    let t_finish = Instant::now();
+    let output_index_path = vcf_writer.finish_with_index()?;
+    if let Some((sw, _)) = returned_store_writer {
+        sw.finish()?;
+    }
+    write_index_secs += t_finish.elapsed().as_secs_f64();
+
+    Ok(MergeStats {
+        num_samples: total_samples,
+        num_contigs: contigs.len(),
+        num_macro_regions: macro_regions.len(),
+        total_variant_sites,
+        output_index_path,
+        metadata_load_secs,
+        ingest_parse_secs,
+        genotype_encode_secs,
+        write_index_secs,
+        total_pread_calls: 0,
+        total_pread_bytes: 0,
+        total_seeks: 0,
+        total_pread_secs: 0.0,
+    })
+}
+
 /// Executes an incremental `N+M` cohort merge against an existing indexed population VCF/BCF
 /// (`pvcf_path`). Auto-detects Strategy 1 (sparse gVCF lookup on dirty intervals when existing
 /// sample gVCFs are provided) vs. Strategy 3 (fast pVCF-only update when omitted).
@@ -2834,7 +3634,21 @@ fn run_pvcf_update_pipeline(
         );
     }
     let pvcf = BasePvcfDataset::load(pvcf_path)?;
-    let cohort = load_cohort_metadata(&config.input_gvcfs)?;
+    let store_reader: Option<StoreReader> = match &config.input_store {
+        Some(dir) => Some(StoreReader::open(dir)?),
+        None => None,
+    };
+    let capture_raw_headers =
+        config.write_store.is_some() && config.store_options.include_raw_headers;
+    let (cohort_samples, cohort_contigs) = if config.input_gvcfs.is_empty() {
+        if store_reader.is_none() {
+            bail!("no input gVCFs or --store provided for --pvcf update");
+        }
+        (Vec::new(), Vec::new())
+    } else {
+        let c = load_cohort_metadata_full(&config.input_gvcfs, true, capture_raw_headers)?;
+        (c.samples, c.contigs)
+    };
 
     let existing_idx_by_name: HashMap<&str, usize> = pvcf
         .sample_names
@@ -2847,7 +3661,7 @@ fn run_pvcf_update_pipeline(
     let mut existing_gvcfs: Vec<Option<SampleDataset>> = vec![None; num_existing];
     let mut new_samples: Vec<SampleDataset> = Vec::new();
 
-    for mut sample in cohort.samples {
+    for mut sample in cohort_samples {
         if let Some(&pvcf_idx) = existing_idx_by_name.get(sample.sample_name.as_str()) {
             sample.sample_id = pvcf_idx as u32;
             existing_gvcfs[pvcf_idx] = Some(sample);
@@ -2857,11 +3671,34 @@ fn run_pvcf_update_pipeline(
         }
     }
 
-    let contigs = unify_contigs_for_update(&pvcf.contigs, &cohort.contigs);
+    let mut store_existing_map: Vec<(usize, usize)> = Vec::new();
+    let mut existing_has_backing: Vec<bool> =
+        existing_gvcfs.iter().map(|g| g.is_some()).collect();
+    let mut store_prov_by_pvcf_idx: Vec<Option<&crate::index::SampleCallerProvenance>> =
+        vec![None; num_existing];
+    if let Some(ref sr) = store_reader {
+        for (pvcf_idx, name) in pvcf.sample_names.iter().enumerate() {
+            if !existing_has_backing[pvcf_idx]
+                && let Some(store_idx) = sr.sample_index(name)
+            {
+                store_existing_map.push((store_idx, pvcf_idx));
+                existing_has_backing[pvcf_idx] = true;
+                store_prov_by_pvcf_idx[pvcf_idx] = Some(&sr.sample_provenance()[store_idx]);
+            }
+        }
+    }
+
+    let mut contigs = unify_contigs_for_update(&pvcf.contigs, &cohort_contigs);
+    if let Some(ref sr) = store_reader {
+        contigs = unify_contigs_for_update(&contigs, sr.contigs());
+    }
     let active_contigs: Vec<ContigInfo> = contigs
         .iter()
         .filter(|c| {
             pvcf.index.has_contig_data(&c.name)
+                || store_reader
+                    .as_ref()
+                    .is_some_and(|sr| sr.has_contig_data(&c.name))
                 || existing_gvcfs
                     .iter()
                     .flatten()
@@ -2907,7 +3744,12 @@ fn run_pvcf_update_pipeline(
 
     let supplied_existing: Vec<Option<&crate::index::SampleCallerProvenance>> = existing_gvcfs
         .iter()
-        .map(|g| g.as_ref().map(|s| &s.provenance))
+        .enumerate()
+        .map(|(i, g)| {
+            g.as_ref()
+                .map(|s| &s.provenance)
+                .or(store_prov_by_pvcf_idx[i])
+        })
         .collect();
     let new_provenance: Vec<&crate::index::SampleCallerProvenance> =
         new_samples.iter().map(|s| &s.provenance).collect();
@@ -2936,21 +3778,154 @@ fn run_pvcf_update_pipeline(
     let output_format = vcf_writer.output_format();
     let aggregator = DefaultDeepVariantAggregator;
 
+    let mut store_writer: Option<StoreWriter> = if let Some(ref write_path) = config.write_store {
+        let new_inputs: Vec<StoreSampleInput> = new_samples
+            .iter()
+            .map(|s| StoreSampleInput {
+                sample_name: s.sample_name.clone(),
+                provenance: s.provenance.clone(),
+                raw_header_lines: s.raw_header_lines.clone(),
+            })
+            .collect();
+        if let Some(ref store_path) = config.input_store
+            && let Some(ref sr) = store_reader
+        {
+            if same_file_path(store_path, write_path) {
+                if new_inputs.is_empty() {
+                    None
+                } else if config.target_regions.is_some() {
+                    bail!(
+                        "cannot append in-place to {} with --regions/-r active; write to a separate --write-store path instead",
+                        write_path.display()
+                    );
+                } else {
+                    Some(StoreWriter::open_for_append(
+                        write_path,
+                        &contigs,
+                        &new_inputs,
+                        config.window_size,
+                        config.store_options,
+                    )?)
+                }
+            } else if config.target_regions.is_none()
+                && config.window_size == sr.tile_size()
+                && config.store_options.external_index == sr.external_index()
+            {
+                if new_inputs.is_empty() {
+                    StoreWriter::copy_store(store_path, write_path)?;
+                    None
+                } else {
+                    Some(StoreWriter::clone_and_open_for_append(
+                        store_path,
+                        write_path,
+                        &contigs,
+                        &new_inputs,
+                        config.window_size,
+                        config.store_options,
+                    )?)
+                }
+            } else {
+                bail!(
+                    "cannot write a new combined .glst store in --pvcf mode when --regions, --window-size, or --store-external-index differs from {}; use --store without --pvcf to rebuild or match existing store settings",
+                    store_path.display()
+                );
+            }
+        } else if write_path.is_file() {
+            if new_inputs.is_empty() {
+                None
+            } else {
+                Some(StoreWriter::open_for_append(
+                    write_path,
+                    &contigs,
+                    &new_inputs,
+                    config.window_size,
+                    config.store_options,
+                )?)
+            }
+        } else if new_inputs.is_empty() {
+            None
+        } else {
+            Some(StoreWriter::create(
+                write_path,
+                &contigs,
+                &new_inputs,
+                config.window_size,
+                config.store_options,
+            )?)
+        }
+    } else {
+        None
+    };
+
+    let wants_new_stream = !new_samples.is_empty()
+        && config.target_regions.is_none()
+        && config.io_config.mode != IoMode::Indexed
+        && config.io_config.read_ahead_blocks != Some(0)
+        && samples_are_monotonically_ordered(&new_samples, &contigs);
+    let new_has_cached_fds = new_samples.iter().any(|s| s.file.is_some());
+    let new_io_params = auto_stream_io_params_with_budget(
+        new_samples.len().max(1),
+        wants_new_stream,
+        new_has_cached_fds,
+        config.memory_budget_bytes,
+        config.io_config.read_buffer_kb,
+        config.io_config.read_ahead_blocks,
+    );
+    let new_ring = if wants_new_stream && new_io_params.read_ahead_blocks > 0 {
+        let readers = num_threads.min(new_samples.len()).max(1);
+        Some(RingPrefetcher::new_with_concurrency(
+            &new_samples,
+            new_io_params.buf_cap,
+            new_io_params.read_ahead_blocks,
+            readers,
+            readers,
+        )?)
+    } else {
+        None
+    };
+    let mut new_streams: Option<Vec<SampleStreamState<'_>>> = new_ring
+        .as_ref()
+        .map(|ring| (0..new_samples.len()).map(|i| SampleStreamState::new(i, ring)).collect());
+    let new_contig_ranks: HashMap<&[u8], usize> = contigs
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.as_bytes(), i))
+        .collect();
+    let new_all_indices: Vec<usize> = (0..new_samples.len()).collect();
+
     let mut total_variant_sites = 0usize;
     let mut next_seq_id = 1u64;
     let mut ingest_parse_secs = 0.0f64;
     let mut genotype_encode_secs = 0.0f64;
     let mut write_index_secs = 0.0f64;
     let has_any_existing_gvcf = existing_gvcfs.iter().any(|g| g.is_some());
+    let has_any_existing_source = has_any_existing_gvcf || !store_existing_map.is_empty();
     let mut cached_contig_ploidy: Option<(u16, ContigPloidyContext, ContigPloidyContext)> = None;
     let total_regions = macro_regions.len();
+    let total_bp: u64 = macro_regions
+        .iter()
+        .map(|r| u64::from(r.end.saturating_sub(r.start) + 1))
+        .sum();
+    let mut done_bp = 0u64;
     let mut verbose_gate = VerboseLogGate::new();
 
     if config.verbose {
+        let store_note = if !store_existing_map.is_empty() {
+            format!(", {} via .glst store", store_existing_map.len())
+        } else {
+            String::new()
+        };
+        let stream_note = if new_streams.is_some() {
+            "stream"
+        } else {
+            "indexed"
+        };
         eprintln!(
-            "[globster] Loaded {} existing + {} new samples and {} active contigs across {} macro-region(s) in {:.2}s",
+            "[globster] Loaded {} existing{} + {} new ({}) samples and {} active contigs across {} macro-region(s) in {:.2}s",
             num_existing,
+            store_note,
             new_samples.len(),
+            stream_note,
             active_contigs.len(),
             total_regions,
             metadata_load_secs
@@ -2958,8 +3933,8 @@ fn run_pvcf_update_pipeline(
     }
 
     for (reg_idx, region) in macro_regions.iter().enumerate() {
-        let pct_before = if total_regions > 0 {
-            (reg_idx as f64) * 100.0 / (total_regions as f64)
+        let pct_before = if total_bp > 0 {
+            (done_bp as f64) * 100.0 / (total_bp as f64)
         } else {
             0.0
         };
@@ -3005,21 +3980,52 @@ fn run_pvcf_update_pipeline(
         let t_ingest = Instant::now();
         let (pvcf_res, new_samples_res) = rayon::join(
             || read_pvcf_macro_region(&pvcf, region),
-            || {
-                new_samples
-                    .par_iter()
-                    .map(|sample| -> Result<Vec<(u32, PackedWindowBuffer)>> {
-                        let sparse_wins = read_sample_macro_region(sample, region)?;
-                        for (_, buf) in &sparse_wins {
-                            config.ploidy_config.validate_sample_window(
+            || -> Result<Vec<Vec<(u32, PackedWindowBuffer)>>> {
+                if let (Some(ring), Some(streams)) = (new_ring.as_ref(), new_streams.as_mut()) {
+                    let target_rank = *new_contig_ranks
+                        .get(region.contig_name.as_bytes())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("missing contig rank for {}", region.contig_name)
+                        })?;
+                    ring.mark_urgent(&new_all_indices);
+                    streams
+                        .par_iter_mut()
+                        .enumerate()
+                        .map(|(m_idx, stream)| -> Result<Vec<(u32, PackedWindowBuffer)>> {
+                            let (sparse_wins, _) = stream.read_region(
                                 &region.contig_name,
-                                &sample.sample_name,
-                                buf,
+                                target_rank,
+                                &new_contig_ranks,
+                                region.start,
+                                region.end,
+                                region.window_size,
                             )?;
-                        }
-                        Ok(sparse_wins)
-                    })
-                    .collect::<Result<Vec<Vec<(u32, PackedWindowBuffer)>>>>()
+                            for (_, buf) in &sparse_wins {
+                                config.ploidy_config.validate_sample_window(
+                                    &region.contig_name,
+                                    &new_samples[m_idx].sample_name,
+                                    buf,
+                                )?;
+                            }
+                            Ok(sparse_wins)
+                        })
+                        .collect()
+                } else {
+                    new_samples
+                        .par_iter()
+                        .map(|sample| -> Result<Vec<(u32, PackedWindowBuffer)>> {
+                            let sparse_wins = read_sample_macro_region(sample, region)?;
+                            for (_, buf) in &sparse_wins {
+                                config.ploidy_config.validate_sample_window(
+                                    &region.contig_name,
+                                    &sample.sample_name,
+                                    buf,
+                                )?;
+                            }
+                            Ok(sparse_wins)
+                        })
+                        .collect()
+                }
             },
         );
         let pvcf_data = pvcf_res?;
@@ -3035,6 +4041,16 @@ fn run_pvcf_update_pipeline(
                     new_window_buffers[(win_id - start_win) as usize][m_idx] = buf;
                 }
             }
+        }
+        if let Some(ref mut sw) = store_writer {
+            let slot_meta: Vec<(u16, u32, u32)> = (0..num_windows)
+                .map(|w_idx| {
+                    let win_id = start_win + (w_idx as u32);
+                    let (ws, _) = region.window_bounds(win_id);
+                    (region.contig_id, win_id, ws)
+                })
+                .collect();
+            sw.write_window_tiles(&slot_meta, &new_window_buffers)?;
         }
         ingest_parse_secs += t_ingest.elapsed().as_secs_f64();
 
@@ -3071,17 +4087,31 @@ fn run_pvcf_update_pipeline(
         TargetRegions::coalesce_in_place(&mut macro_dirty_intervals);
         genotype_encode_secs += t_classify.elapsed().as_secs_f64();
 
-        // Phase 3: Sparse on-demand lookup on existing gVCFs (only if dirty intervals exist)
+        // Phase 3: Sparse on-demand lookup on existing store / gVCFs (only if dirty intervals exist)
         let t_sparse = Instant::now();
-        let mut dirty_existing: Vec<Vec<PackedWindowBuffer>> = (0..num_windows)
-            .map(|w_idx| {
-                if per_window_dirty[w_idx].is_empty() {
-                    Vec::new()
-                } else {
-                    vec![PackedWindowBuffer::new(); num_existing]
-                }
-            })
-            .collect();
+        let mut dirty_existing: Vec<Vec<PackedWindowBuffer>> = if !macro_dirty_intervals.is_empty()
+            && has_any_existing_source
+            && let Some(ref sr) = store_reader
+            && !store_existing_map.is_empty()
+        {
+            sr.read_dirty_intervals(
+                region,
+                config.window_size,
+                &per_window_dirty,
+                &store_existing_map,
+                num_existing,
+            )?
+        } else {
+            (0..num_windows)
+                .map(|w_idx| {
+                    if per_window_dirty[w_idx].is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![PackedWindowBuffer::new(); num_existing]
+                    }
+                })
+                .collect()
+        };
         if !macro_dirty_intervals.is_empty() && has_any_existing_gvcf {
             let loaded: Vec<(usize, Vec<(u32, PackedWindowBuffer)>)> = existing_gvcfs
                 .par_iter()
@@ -3164,8 +4194,8 @@ fn run_pvcf_update_pipeline(
             } else {
                 let mut sample_buffers = dirty_existing[w_idx].clone();
                 let mut any_synthesized_existing = false;
-                for (s_idx, gvcf_opt) in existing_gvcfs.iter().enumerate() {
-                    if gvcf_opt.is_none() {
+                for (s_idx, &has_backing) in existing_has_backing.iter().enumerate() {
+                    if !has_backing {
                         any_synthesized_existing = true;
                         sample_buffers[s_idx] = synthesize_existing_sample_window_buffer(
                             &pvcf_data.window_records[w_idx],
@@ -3267,9 +4297,10 @@ fn run_pvcf_update_pipeline(
             vcf_writer.write_encoded_window(&region.contig_name, &chunk)?;
         }
         write_index_secs += t_write.elapsed().as_secs_f64();
+        done_bp = done_bp.saturating_add(u64::from(region.end.saturating_sub(region.start) + 1));
         if config.verbose {
-            let pct_after = if total_regions > 0 {
-                ((reg_idx + 1) as f64) * 100.0 / (total_regions as f64)
+            let pct_after = if total_bp > 0 {
+                (done_bp as f64) * 100.0 / (total_bp as f64)
             } else {
                 100.0
             };
@@ -3296,6 +4327,17 @@ fn run_pvcf_update_pipeline(
     }
     let t_finish = Instant::now();
     let output_index_path = vcf_writer.finish_with_index()?;
+    if let Some(sw) = store_writer {
+        let store_stats = sw.finish()?;
+        if config.verbose {
+            eprintln!(
+                "[globster] Wrote .glst store ({} batch(es), {} tile(s), {:.2} MiB)",
+                store_stats.batches_written,
+                store_stats.tiles_written,
+                store_stats.bytes_written as f64 / (1024.0 * 1024.0),
+            );
+        }
+    }
     write_index_secs += t_finish.elapsed().as_secs_f64();
 
     Ok(MergeStats {
@@ -3392,6 +4434,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
+            ..MergeConfig::default()
         };
 
         let stats = run_merge_pipeline(&config)?;
@@ -3455,6 +4498,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
+            ..MergeConfig::default()
         };
         let filtered_stats = run_merge_pipeline(&filtered_config)?;
         assert_eq!(filtered_stats.num_macro_regions, 1); // chr2 skipped completely
@@ -3482,6 +4526,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=200000\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
+            ..MergeConfig::default()
         };
         let bcf_stats = run_merge_pipeline(&bcf_config)?;
         assert_eq!(bcf_stats.total_variant_sites, 2);
@@ -3614,6 +4659,7 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0:40:60:0,400
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
+            ..MergeConfig::default()
         };
         let vcf_stats = run_merge_pipeline(&vcf_config)?;
         // 5 cohort sites total (chrY:8000000 female artifact is suppressed!)
@@ -3665,6 +4711,7 @@ chrM\t1\t.\tN\t<*>\t0\t.\tEND=16569\tGT:GQ:MIN_DP:PL\t0:40:60:0,400
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
+            ..MergeConfig::default()
         };
         let bcf_stats = run_merge_pipeline(&bcf_config)?;
         assert_eq!(bcf_stats.total_variant_sites, 5);
@@ -3748,6 +4795,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
+            ..MergeConfig::default()
         };
         let sex_err = run_merge_pipeline(&sex_cfg)
             .expect_err("expected diploid male chrX call to fail when --sex-map is set");
@@ -3770,6 +4818,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
+            ..MergeConfig::default()
         };
         let hap_err = run_merge_pipeline(&hap_cfg)
             .expect_err("expected diploid chrM call to fail when --haploid-contigs chrM is set");
@@ -3789,6 +4838,7 @@ chrM\t1000\t.\tT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:80:40,40,0:0.
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
+            ..MergeConfig::default()
         };
         let stats = run_merge_pipeline(&default_cfg)?;
         assert_eq!(stats.total_variant_sites, 2);
@@ -3857,6 +4907,7 @@ chr1\t2501\t.\tN\t<*>\t0\t.\tEND=3500\tGT:GQ:MIN_DP:PL\t0/0:40:22:0,40,400
                     memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
+                ..MergeConfig::default()
             };
             let stats = run_merge_pipeline(&cfg)?;
             assert_eq!(stats.total_variant_sites, 5);
@@ -4032,6 +5083,7 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
                     memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
+                ..MergeConfig::default()
             };
             let stats = run_merge_pipeline(&cfg)?;
             assert_eq!(stats.total_variant_sites, 4);
@@ -4106,6 +5158,7 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
+            ..MergeConfig::default()
         };
         let no_span_stats = run_merge_pipeline(&no_span_cfg)?;
         assert_eq!(no_span_stats.total_variant_sites, 4);
@@ -4203,6 +5256,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
                     memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
+                ..MergeConfig::default()
             };
             let stats = run_merge_pipeline(&cfg)?;
             assert_eq!(stats.total_variant_sites, 4);
@@ -4225,6 +5279,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
                     memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
+                ..MergeConfig::default()
             };
             let stats = run_merge_pipeline(&cfg)?;
             assert_eq!(stats.total_variant_sites, 5);
@@ -4250,6 +5305,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
                     memory_budget_bytes: None,
                 verbose: false,
                 io_config: IoConfig::default(),
+                ..MergeConfig::default()
             };
             let stats = run_merge_pipeline(&cfg)?;
             assert_eq!(stats.num_samples, 3);
@@ -4307,6 +5363,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
+            ..MergeConfig::default()
         };
         let clean_only_stats = run_merge_pipeline(&clean_only_cfg)?;
         assert_eq!(clean_only_stats.num_samples, 3);
@@ -4326,6 +5383,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
+            ..MergeConfig::default()
         })?;
         assert_eq!(
             read_vcf_text(&clean_only_out)?,
@@ -4347,6 +5405,7 @@ chr1\t501\t.\tN\t<*>\t0\t.\tEND=3000\tGT:DP:GQ:MIN_DP:PL\t0/0:24:40:20:0,40,400
             memory_budget_bytes: None,
             verbose: false,
             io_config: IoConfig::default(),
+            ..MergeConfig::default()
         })?;
         assert_eq!(fast_stats.num_samples, 3);
         assert_eq!(fast_stats.total_variant_sites, 5);
@@ -4472,6 +5531,7 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
                     memory_budget_bytes: None,
                 verbose: false,
                 io_config,
+                ..MergeConfig::default()
             };
             let stats = run_merge_pipeline(&cfg)?;
             Ok((out_path, stats))
@@ -4571,6 +5631,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
                     mode,
                     ..IoConfig::default()
                 },
+                ..MergeConfig::default()
             };
             let stats = run_merge_pipeline(&cfg)?;
             let mut reader = bgzf::io::Reader::new(File::open(&out_path)?);
@@ -5415,6 +6476,7 @@ MemAvailable:   45678900 kB
                     memory_budget_bytes: None,
                 verbose: false,
                 io_config,
+                ..MergeConfig::default()
             };
             let stats = run_merge_pipeline(&cfg)?;
             let mut reader = bgzf::io::Reader::new(File::open(&out_path)?);
@@ -5512,6 +6574,7 @@ MemAvailable:   45678900 kB
                     memory_budget_bytes: None,
                 verbose: false,
                 io_config,
+                ..MergeConfig::default()
             };
             let stats = run_merge_pipeline(&cfg)?;
             let mut reader = bgzf::io::Reader::new(File::open(&out_path)?);
