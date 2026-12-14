@@ -4091,7 +4091,7 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
         // Now verify `spanning_deletions: false` (`--no-spanning-deletions`) omits `*`
         let no_span_vcf = dir.path().join("no_spanning_cohort.vcf.gz");
         let no_span_cfg = MergeConfig {
-            input_gvcfs: vec![s1_path, s2_path],
+            input_gvcfs: vec![s1_path.clone(), s2_path.clone()],
             output_vcf: no_span_vcf.clone(),
             base_pvcf: None,
             index_format: OutputIndexFormat::None,
@@ -4115,10 +4115,53 @@ chr1\t1003\t.\tN\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,50,500
         ns_reader.read_to_string(&mut ns_text)?;
         let ns_lines: Vec<&str> = ns_text.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(ns_lines.len(), 4);
-        assert!(ns_lines[1].starts_with("chr1\t502\tchr1_502_G_T\tG\tT\t50.0\tPASS\tDP=56;NS=2;AN=4;AC=1;AF=0.25;AQ=350\t"));
-        assert!(ns_lines[3].starts_with("chr1\t1002\tchr1_1002_T_C\tT\tC\t55.0\tPASS\tDP=52;NS=2;AN=4;AC=1;AF=0.25;AQ=360\t"));
+        // With `--no-spanning-deletions`, deletion-overlapped S1 is masked to `./.` instead of
+        // emitting `*` or a false `0/0`, leaving only S2 called (`NS=1;AN=2;AC=1;AF=0.5`).
+        assert!(ns_lines[1].starts_with("chr1\t502\tchr1_502_G_T\tG\tT\t50.0\tPASS\tDP=56;NS=1;AN=2;AC=1;AF=0.5;AQ=350\t"));
+        assert!(ns_lines[3].starts_with("chr1\t1002\tchr1_1002_T_C\tT\tC\t55.0\tPASS\tDP=52;NS=1;AN=2;AC=1;AF=0.5;AQ=360\t"));
+        assert_eq!(ns_lines[1].split('\t').nth(9).unwrap().split(':').next().unwrap(), "./.");
+        assert_eq!(ns_lines[3].split('\t').nth(9).unwrap().split(':').next().unwrap(), "./.");
         assert!(!ns_lines[1].contains('*'));
         assert!(!ns_lines[3].contains('*'));
+
+        // Also verify `--pvcf` Strategy 3 incremental update with `--no-spanning-deletions`:
+        // base pVCF has S2 SNPs (502, 1002); adding S1 (with in-window 500..=503 and cross-window
+        // 999..=1003 deletions) must mask S1 to `./.` with `RNC=--` at both sites.
+        let base_s2_vcf = dir.path().join("base_s2_nospan.vcf.gz");
+        let pvcf_nospan_vcf = dir.path().join("pvcf_s2_plus_s1_nospan.vcf.gz");
+        let base_s2_cfg = MergeConfig {
+            input_gvcfs: vec![s2_path.clone()],
+            output_vcf: base_s2_vcf.clone(),
+            index_format: OutputIndexFormat::Tbi,
+            filter_config: FilterConfig {
+                spanning_deletions: false,
+                emit_rnc: true,
+                ..FilterConfig::default()
+            },
+            ..no_span_cfg.clone()
+        };
+        run_merge_pipeline(&base_s2_cfg)?;
+        let pvcf_nospan_cfg = MergeConfig {
+            input_gvcfs: vec![s1_path.clone()],
+            base_pvcf: Some(base_s2_vcf),
+            output_vcf: pvcf_nospan_vcf.clone(),
+            filter_config: FilterConfig {
+                spanning_deletions: false,
+                emit_rnc: true,
+                ..FilterConfig::default()
+            },
+            ..no_span_cfg
+        };
+        run_merge_pipeline(&pvcf_nospan_cfg)?;
+        let mut pv_text = String::new();
+        bgzf::io::Reader::new(File::open(&pvcf_nospan_vcf)?).read_to_string(&mut pv_text)?;
+        let pv_lines: Vec<&str> = pv_text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(pv_lines.len(), 4);
+        for &idx in &[1usize, 3usize] {
+            let cols: Vec<&str> = pv_lines[idx].split('\t').collect();
+            assert!(cols[7].contains("NS=1;AN=2;AC=1;AF=0.5"), "{}", pv_lines[idx]);
+            assert!(cols[10].starts_with("./.:") && cols[10].ends_with(":--"), "{}", pv_lines[idx]);
+        }
 
         Ok(())
     }

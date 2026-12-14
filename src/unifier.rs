@@ -354,8 +354,7 @@ pub fn unify_window_sites_with_carriers(
                     continue;
                 }
                 let qual = is_qualifying_variant(var);
-                if spanning_deletions
-                    && qual
+                if qual
                     && var_end > var.pos
                     && var
                         .alt_alleles
@@ -546,9 +545,9 @@ pub fn unify_window_sites_with_carriers(
         let mut span_del_offsets = vec![0u32; num_sites + 1];
         let mut span_del_carriers = Vec::new();
 
-        // 5. Inject spanning deletion allele `*` into any downstream `UnifiedSite` overlapped by
-        //    an upstream called deletion, recording CSR spanning-deletion carriers.
-        if spanning_deletions && !multi_base_records.is_empty() && num_sites > 0 {
+        // 5. Record CSR spanning-deletion carriers for any downstream `UnifiedSite` overlapped by
+        //    an upstream called deletion, injecting `*` into `ALT` when `spanning_deletions` is enabled.
+        if !multi_base_records.is_empty() && num_sites > 0 {
             let mut span_del_hits: Vec<(u32, u32, u32)> = Vec::new();
             for &(s_idx, v_idx) in multi_base_records.iter() {
                 let var = &sample_windows[s_idx].variants[v_idx];
@@ -576,10 +575,12 @@ pub fn unify_window_sites_with_carriers(
                         let site_idx = first_idx + offset;
                         site_has_span_del[site_idx] = true;
                         span_del_hits.push((site_idx as u32, s_idx as u32, v_idx as u32));
-                        if !site.alt_alleles.iter().any(|a| a.as_slice() == b"*") {
-                            site.alt_alleles.push(AlleleBytes::from_slice(b"*"));
+                        if spanning_deletions {
+                            if !site.alt_alleles.iter().any(|a| a.as_slice() == b"*") {
+                                site.alt_alleles.push(AlleleBytes::from_slice(b"*"));
+                            }
+                            site.uncalled_alts.retain(|a| a.as_slice() != b"*");
                         }
-                        site.uncalled_alts.retain(|a| a.as_slice() != b"*");
                     }
                 }
             }

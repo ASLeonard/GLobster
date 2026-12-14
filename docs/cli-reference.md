@@ -25,7 +25,7 @@
 | `--min-dp <INT>` | Minimum cohort `INFO/DP` required for `PASS` (`LowDP` otherwise; `0` = disabled) | `0` |
 | `--min-call-rate <FLOAT>` | Minimum fraction (`0.0`–`1.0`) of eligible samples with called genotypes (`INFO/NS`) for `PASS` | `0.0` |
 | `--max-homopolymer-alleles <N>` | Minimum called 1-bp homopolymer indel `ALT` alleles of the same motif triggering `Homopolymer` (`0` = disabled; fixed allele-count cutoffs scale with cohort size) | `0` |
-| `--no-spanning-deletions` | Disable symbolic spanning deletion (`*`) allele emission at sites overlapped by upstream deletions | Enabled |
+| `--no-spanning-deletions` | Disable symbolic spanning deletion (`*`) allele emission; deletion-overlapped samples without a local called variant are masked to missing (`./.` or `.`, with `RNC` `--`/`-` if `--rnc` is enabled) | Enabled |
 
 ## Per-Sample Masking, `RNC` & Rich `INFO` Annotations
 

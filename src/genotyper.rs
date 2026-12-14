@@ -3166,6 +3166,50 @@ fn record_sample_call_into_merged(
     update_sample_allele_aq(call, k, local_alleles, &mut merged.info_aq);
 }
 
+/// Populates `call` from an active upstream spanning deletion (`span_var`), emitting `*` alleles
+/// (and recording `pending_evidence`) when `filter_config.spanning_deletions` is enabled, or
+/// masking `call` to missing (`./.` / `.`, `RNC` `--` / `-`) otherwise.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn apply_active_spanning_deletion<A: FormatAggregator>(
+    site: &UnifiedSite,
+    span_var: &VariantRecord,
+    span_ploidy: EffectivePloidy,
+    filter_config: &FilterConfig,
+    aggregator: &A,
+    pending_evidence: &mut Option<(FilterStatus, EffectivePloidy)>,
+    call: &mut SampleGenotypeCall,
+) {
+    if filter_config.spanning_deletions {
+        *pending_evidence = Some((span_var.filter, span_ploidy));
+        if filter_config.local_alleles {
+            aggregator.fill_from_spanning_variant_local_with_ploidy(
+                site,
+                span_var,
+                span_ploidy,
+                call,
+            );
+        } else {
+            aggregator.fill_from_spanning_variant_with_ploidy(site, span_var, span_ploidy, call);
+        }
+    } else {
+        if filter_config.local_alleles {
+            aggregator.fill_from_missing_local_with_ploidy(site, span_ploidy, call);
+        } else {
+            aggregator.fill_from_missing_with_ploidy(site, span_ploidy, call);
+        }
+        if span_ploidy != EffectivePloidy::Zero {
+            call.rnc = if span_ploidy == EffectivePloidy::Haploid {
+                [NoCallReason::SpanningDeletion, NoCallReason::None]
+            } else {
+                [NoCallReason::SpanningDeletion, NoCallReason::SpanningDeletion]
+            };
+            call.dp = Some(span_var.dp);
+            call.min_dp = span_var.min_dp;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn genotype_sample_call_into<A: FormatAggregator>(
@@ -3199,22 +3243,15 @@ fn genotype_sample_call_into<A: FormatAggregator>(
             .any(|alt_idx| is_local_allele_called(var, alt_idx + 1, ploidy));
 
         if !var_has_called_alt && let Some((span_var, span_ploidy)) = active_span_del {
-            pending_evidence = Some((span_var.filter, span_ploidy));
-            if local_alleles {
-                aggregator.fill_from_spanning_variant_local_with_ploidy(
-                    &merged.site,
-                    span_var,
-                    span_ploidy,
-                    call,
-                );
-            } else {
-                aggregator.fill_from_spanning_variant_with_ploidy(
-                    &merged.site,
-                    span_var,
-                    span_ploidy,
-                    call,
-                );
-            }
+            apply_active_spanning_deletion(
+                &merged.site,
+                span_var,
+                span_ploidy,
+                filter_config,
+                aggregator,
+                &mut pending_evidence,
+                call,
+            );
             span_ploidy
         } else {
             pending_evidence = Some((var.filter, ploidy));
@@ -3240,7 +3277,10 @@ fn genotype_sample_call_into<A: FormatAggregator>(
                     local_alleles,
                 );
             }
-            if var_has_called_alt && let Some((span_var, span_ploidy)) = active_span_del {
+            if filter_config.spanning_deletions
+                && var_has_called_alt
+                && let Some((span_var, span_ploidy)) = active_span_del
+            {
                 merge_compound_het_spanning_del(
                     call,
                     &merged.site,
@@ -3254,22 +3294,15 @@ fn genotype_sample_call_into<A: FormatAggregator>(
             ploidy
         }
     } else if let Some((span_var, span_ploidy)) = active_span_del {
-        pending_evidence = Some((span_var.filter, span_ploidy));
-        if local_alleles {
-            aggregator.fill_from_spanning_variant_local_with_ploidy(
-                &merged.site,
-                span_var,
-                span_ploidy,
-                call,
-            );
-        } else {
-            aggregator.fill_from_spanning_variant_with_ploidy(
-                &merged.site,
-                span_var,
-                span_ploidy,
-                call,
-            );
-        }
+        apply_active_spanning_deletion(
+            &merged.site,
+            span_var,
+            span_ploidy,
+            filter_config,
+            aggregator,
+            &mut pending_evidence,
+            call,
+        );
         span_ploidy
     } else if let Some(agg_block) = aggregate_ref_blocks_with_variants(
         &ref_blocks[ref_cursor..],
@@ -3569,8 +3602,8 @@ where
                 tile_end[t] = s_end;
                 tile_clamped_end[t] = clamped_end;
                 tile_k[t] = site.alt_alleles.len();
-                tile_has_span_del[t] = filter_config.spanning_deletions
-                    && unified_window.is_none_or(|uw| uw.site_has_span_del[global_idx]);
+                tile_has_span_del[t] =
+                    unified_window.is_none_or(|uw| uw.site_has_span_del[global_idx]);
                 tile_max_end = tile_max_end.max(clamped_end);
                 tile_slots[t].reset_for_site(site, num_samples, allow_fast_ref, filter_config);
             }
@@ -3938,16 +3971,15 @@ pub(crate) fn genotype_sample_with_cursors<A: FormatAggregator>(
     let site_end = merged.site.end_pos();
 
     // Check if any upstream variant (`pos < site_pos && end_pos >= site_pos`) has a called
-    // deletion overlapping `site_pos`.
+    // deletion overlapping `site_pos` (emitted as `*` when `spanning_deletions` is enabled, or
+    // masked to missing with `RNC=-` when `--no-spanning-deletions` is set).
     let mut active_span_del: Option<(&VariantRecord, EffectivePloidy)> = None;
-    if filter_config.spanning_deletions {
-        for v in &variants[var_overlap_cursor..var_cursor] {
-            if v.end_pos() >= site_pos {
-                let v_ploidy =
-                    resolve_effective_ploidy(ploidy_context, s_idx, site_pos, site_end, v.is_haploid());
-                if has_called_spanning_deletion(v, site_pos, v_ploidy) {
-                    active_span_del = Some((v, v_ploidy));
-                }
+    for v in &variants[var_overlap_cursor..var_cursor] {
+        if v.end_pos() >= site_pos {
+            let v_ploidy =
+                resolve_effective_ploidy(ploidy_context, s_idx, site_pos, site_end, v.is_haploid());
+            if has_called_spanning_deletion(v, site_pos, v_ploidy) {
+                active_span_del = Some((v, v_ploidy));
             }
         }
     }
@@ -5451,68 +5483,81 @@ mod tests {
         };
 
         let verify_ploidy = |contig_name: &str, ploidy_ctx: Option<&ContigPloidyContext>, samples: &[PackedWindowBuffer]| {
-            let indexed_window = unify_window_sites_with_carriers(
-                samples,
-                1,
-                100_000,
-                None,
-                ploidy_ctx,
-                filter_cfg.spanning_deletions,
-            );
-            assert!(indexed_window.sites.len() > 100);
+            for spanning_deletions in [true, false] {
+                let mut cfg = filter_cfg;
+                cfg.spanning_deletions = spanning_deletions;
+                let indexed_window = unify_window_sites_with_carriers(
+                    samples,
+                    1,
+                    100_000,
+                    None,
+                    ploidy_ctx,
+                    cfg.spanning_deletions,
+                );
+                assert!(indexed_window.sites.len() > 100);
 
-            let mut fast_records = Vec::new();
-            let count_fast = for_each_genotyped_site_slice_indexed(
-                samples,
-                &indexed_window,
-                0,
-                indexed_window.sites.len(),
-                100_000,
-                ploidy_ctx,
-                &filter_cfg,
-                &DefaultDeepVariantAggregator,
-                |rec| {
-                    fast_records.push(rec.clone());
-                    Ok(())
-                },
-            )
-            .unwrap();
+                let mut fast_records = Vec::new();
+                let count_fast = for_each_genotyped_site_slice_indexed(
+                    samples,
+                    &indexed_window,
+                    0,
+                    indexed_window.sites.len(),
+                    100_000,
+                    ploidy_ctx,
+                    &cfg,
+                    &DefaultDeepVariantAggregator,
+                    |rec| {
+                        fast_records.push(rec.clone());
+                        Ok(())
+                    },
+                )
+                .unwrap();
 
-            let mut general_records = Vec::new();
-            let count_general = for_each_genotyped_site_with_context(
-                samples,
-                1,
-                100_000,
-                None,
-                ploidy_ctx,
-                &filter_cfg,
-                &GeneralOnlyAggregator(DefaultDeepVariantAggregator),
-                |rec| {
-                    general_records.push(rec.clone());
-                    Ok(())
-                },
-            )
-            .unwrap();
+                let mut general_records = Vec::new();
+                let count_general = for_each_genotyped_site_with_context(
+                    samples,
+                    1,
+                    100_000,
+                    None,
+                    ploidy_ctx,
+                    &cfg,
+                    &GeneralOnlyAggregator(DefaultDeepVariantAggregator),
+                    |rec| {
+                        general_records.push(rec.clone());
+                        Ok(())
+                    },
+                )
+                .unwrap();
 
-            assert_eq!(count_fast, count_general);
-            assert_eq!(fast_records.len(), general_records.len());
+                assert_eq!(count_fast, count_general);
+                assert_eq!(fast_records.len(), general_records.len());
 
-            let mut fast_bcf = Vec::new();
-            let mut gen_bcf = Vec::new();
-            let mut fast_vcf = Vec::new();
-            let mut gen_vcf = Vec::new();
-            for (idx, (f, g)) in fast_records.iter().zip(general_records.iter()).enumerate() {
-                assert_eq!(f, g, "MergedSiteRecord mismatch at site {idx} ({contig_name})");
-                fast_bcf.clear();
-                gen_bcf.clear();
-                format_bcf_site_record(0, f, &mut fast_bcf);
-                format_bcf_site_record(0, g, &mut gen_bcf);
-                assert_eq!(fast_bcf, gen_bcf, "BCF bytes mismatch at site {idx} ({contig_name})");
-                fast_vcf.clear();
-                gen_vcf.clear();
-                format_site_record(contig_name, f, &mut fast_vcf);
-                format_site_record(contig_name, g, &mut gen_vcf);
-                assert_eq!(fast_vcf, gen_vcf, "VCF bytes mismatch at site {idx} ({contig_name})");
+                let mut fast_bcf = Vec::new();
+                let mut gen_bcf = Vec::new();
+                let mut fast_vcf = Vec::new();
+                let mut gen_vcf = Vec::new();
+                for (idx, (f, g)) in fast_records.iter().zip(general_records.iter()).enumerate() {
+                    assert_eq!(
+                        f, g,
+                        "MergedSiteRecord mismatch at site {idx} ({contig_name}, span={spanning_deletions})"
+                    );
+                    fast_bcf.clear();
+                    gen_bcf.clear();
+                    format_bcf_site_record(0, f, &mut fast_bcf);
+                    format_bcf_site_record(0, g, &mut gen_bcf);
+                    assert_eq!(
+                        fast_bcf, gen_bcf,
+                        "BCF bytes mismatch at site {idx} ({contig_name}, span={spanning_deletions})"
+                    );
+                    fast_vcf.clear();
+                    gen_vcf.clear();
+                    format_site_record(contig_name, f, &mut fast_vcf);
+                    format_site_record(contig_name, g, &mut gen_vcf);
+                    assert_eq!(
+                        fast_vcf, gen_vcf,
+                        "VCF bytes mismatch at site {idx} ({contig_name}, span={spanning_deletions})"
+                    );
+                }
             }
         };
 
@@ -5916,10 +5961,15 @@ mod tests {
             site_1000.samples.rnc_pair(5),
             [NoCallReason::PartialCoverage, NoCallReason::PartialCoverage]
         );
-        // With --no-spanning-deletions, s6 falls back to reference coverage rather than emitting `*` or `-`
+        // With --no-spanning-deletions, s6 is masked to missing with RNC="--" rather than
+        // falling back to a false 0/0 reference call over its upstream deletion.
+        assert_eq!(
+            site_1000.samples.get(6).gt,
+            [GenotypeAllele::MISSING, GenotypeAllele::MISSING]
+        );
         assert_eq!(
             site_1000.samples.rnc_pair(6),
-            [NoCallReason::None, NoCallReason::None]
+            [NoCallReason::SpanningDeletion, NoCallReason::SpanningDeletion]
         );
         assert_eq!(
             site_1000.samples.rnc_pair(7),
@@ -6771,6 +6821,131 @@ mod tests {
         assert_eq!(cis_call.gt, [GenotypeAllele::allele(1), GenotypeAllele::allele(2)]);
         assert!(!cis_call.phased);
         assert_eq!(cis_call.ps, None);
+    }
+
+    #[test]
+    fn test_no_spanning_deletions_masks_carriers() {
+        use crate::schema::AlleleBytes;
+        // `--no-spanning-deletions` masks diploid (`0/1`, `1/1`) and haploid (`1`) deletion
+        // carriers without a local called variant to `./.` / `.` with `RNC` `--` / `-`
+        // across both dense and `--local-alleles` modes, while preserving local called variants.
+        let mut dad_het = PackedWindowBuffer::new();
+        dad_het.variants.push(VariantRecord {
+            pos: 1000,
+            qual: 45.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"ACGTA"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 40,
+            dp: 30,
+            min_dp: Some(24),
+            ad: smallvec![15, 15, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![450, 0, 450, 500, 500, 990],
+            ps: None,
+        });
+        let mut dad_hom = PackedWindowBuffer::new();
+        dad_hom.variants.push(VariantRecord {
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            gq: 50,
+            pl: smallvec![600, 60, 0, 600, 60, 990],
+            ..dad_het.variants[0].clone()
+        });
+        let mut mom_snv = PackedWindowBuffer::new();
+        mom_snv.variants.push(VariantRecord {
+            pos: 1002,
+            qual: 60.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"G"),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 50,
+            dp: 30,
+            min_dp: None,
+            ad: smallvec![0, 30, 0],
+            vaf: smallvec![1.0, 0.0],
+            pl: smallvec![600, 60, 0, 600, 60, 990],
+            ps: None,
+        });
+        let mut kid_comp = dad_het.clone();
+        kid_comp.variants.push(mom_snv.variants[0].clone());
+        let mut del_plus_het = dad_het.clone();
+        del_plus_het.variants.push(VariantRecord {
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            ad: smallvec![15, 15, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![450, 0, 450, 500, 500, 990],
+            ..mom_snv.variants[0].clone()
+        });
+        let mut del_plus_refcall = dad_het.clone();
+        del_plus_refcall.variants.push(VariantRecord {
+            qual: 0.0,
+            filter: FilterStatus::RefCall,
+            gt: [GenotypeAllele::REF, GenotypeAllele::REF],
+            gq: 30,
+            ad: smallvec![28, 2, 0],
+            vaf: smallvec![0.07, 0.0],
+            pl: smallvec![0, 30, 300, 40, 310, 990],
+            ..mom_snv.variants[0].clone()
+        });
+        let mut hap_del = PackedWindowBuffer::new();
+        hap_del.variants.push(VariantRecord {
+            gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
+            pl: smallvec![400, 0, 900],
+            ..dad_het.variants[0].clone()
+        });
+        let trio = vec![
+            dad_het,
+            dad_hom,
+            mom_snv,
+            kid_comp,
+            del_plus_het,
+            del_plus_refcall,
+            hap_del,
+        ];
+
+        for local_alleles in [false, true] {
+            let masked_recs = genotype_window_with_config(
+                &trio,
+                1,
+                2000,
+                None,
+                None,
+                &FilterConfig {
+                    spanning_deletions: false,
+                    emit_rnc: true,
+                    local_alleles,
+                    ..FilterConfig::default()
+                },
+                &DefaultDeepVariantAggregator,
+            );
+            let m1002 = masked_recs.iter().find(|r| r.site.pos == 1002).unwrap();
+            assert_eq!(m1002.site.alt_alleles.len(), 1);
+            for idx in [0, 1, 5] {
+                let s = m1002.samples.get(idx);
+                assert_eq!(s.gt, [GenotypeAllele::MISSING, GenotypeAllele::MISSING]);
+                assert_eq!(m1002.samples.rnc_pair(idx), [NoCallReason::SpanningDeletion, NoCallReason::SpanningDeletion]);
+                assert_eq!(s.dp, Some(30));
+                assert_eq!(s.min_dp, Some(24));
+                assert_eq!(s.gq, None);
+                assert_eq!(s.pl.as_slice(), if local_alleles { &[][..] } else { &[0, 0, 0][..] });
+            }
+            assert_eq!(m1002.samples.get(2).gt, [GenotypeAllele::allele(1), GenotypeAllele::allele(1)]);
+            assert_eq!(m1002.samples.get(3).gt, [GenotypeAllele::allele(1), GenotypeAllele::allele(1)]);
+            // Local 0/1 het SNV in a deletion carrier is retained without `*` merging.
+            assert_eq!(m1002.samples.get(4).gt, [GenotypeAllele::REF, GenotypeAllele::allele(1)]);
+            assert_eq!(m1002.samples.rnc_pair(4), [NoCallReason::None, NoCallReason::None]);
+            // Haploid carrier is masked to `.` with `RNC=-`.
+            let hap = m1002.samples.get(6);
+            assert_eq!(hap.gt, [GenotypeAllele::MISSING, GenotypeAllele::NONE]);
+            assert_eq!(m1002.samples.rnc_pair(6), [NoCallReason::SpanningDeletion, NoCallReason::None]);
+            assert_eq!(hap.dp, Some(30));
+            assert_eq!(hap.gq, None);
+            assert_eq!(hap.pl.as_slice(), if local_alleles { &[][..] } else { &[0, 0][..] });
+        }
     }
 
     #[test]
