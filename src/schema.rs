@@ -4,6 +4,11 @@ use smallvec::SmallVec;
 /// Bitflags for [`RefBlock::flags`].
 pub const REF_FLAG_MISSING_GT: u8 = 1 << 0;
 pub const REF_FLAG_PHASED: u8 = 1 << 1;
+/// Restricts a `--pVCF`-synthesized multi-base missing-GT `RefBlock` so it applies only when
+/// wholly contained within the queried site span (`b.start >= span_start && b.end <= span_end`),
+/// preventing multi-base `./.` sites from poisoning overlapping neighboring `0/0` sites while
+/// leaving regular batch gVCF merges untouched.
+pub const REF_FLAG_EXACT_SITE_ONLY: u8 = 1 << 2;
 pub const REF_FLAG_HAPLOID: u8 = 1 << 3;
 pub const REF_FLAG_HAS_PS: u8 = 1 << 4;
 pub const REF_FLAG_HAS_GQ: u8 = 1 << 5;
@@ -157,6 +162,12 @@ impl RefBlock {
     #[inline]
     pub const fn has_partial_gap(&self) -> bool {
         (self.flags & REF_FLAG_PARTIAL_GAP) != 0
+    }
+
+    #[inline]
+    pub const fn is_exact_site_only(&self) -> bool {
+        (self.flags & (REF_FLAG_MISSING_GT | REF_FLAG_EXACT_SITE_ONLY))
+            == (REF_FLAG_MISSING_GT | REF_FLAG_EXACT_SITE_ONLY)
     }
 
     #[inline]
@@ -332,6 +343,8 @@ impl VariantRecord {
 pub struct PackedWindowBuffer {
     pub ref_blocks: Vec<RefBlock>,
     pub variants: Vec<VariantRecord>,
+    /// True when synthesized from an existing `--pVCF` cohort rather than a raw gVCF.
+    pub is_pvcf_synthesized: bool,
 }
 
 impl PackedWindowBuffer {
@@ -346,6 +359,7 @@ impl PackedWindowBuffer {
     pub fn clear(&mut self) {
         self.ref_blocks.clear();
         self.variants.clear();
+        self.is_pvcf_synthesized = false;
     }
 }
 
