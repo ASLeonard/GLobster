@@ -431,12 +431,12 @@ pub fn format_vcf_header_with_metadata(
     }
     if metadata.extra_info.contains(ExtraInfoFlags::HWE) {
         out.extend_from_slice(
-            b"##INFO=<ID=HWE,Number=1,Type=Float,Description=\"Exact Hardy-Weinberg equilibrium two-sided p-value\">\n",
+            b"##INFO=<ID=HWE,Number=A,Type=Float,Description=\"Exact Hardy-Weinberg equilibrium two-sided p-value for each ALT allele\">\n",
         );
     }
     if metadata.extra_info.contains(ExtraInfoFlags::EXC_HET) {
         out.extend_from_slice(
-            b"##INFO=<ID=ExcHet,Number=1,Type=Float,Description=\"Exact test one-sided p-value for excess heterozygosity\">\n",
+            b"##INFO=<ID=ExcHet,Number=A,Type=Float,Description=\"Exact test one-sided p-value for excess heterozygosity for each ALT allele\">\n",
         );
     }
     if metadata.extra_info.contains(ExtraInfoFlags::AB) {
@@ -872,13 +872,23 @@ pub fn format_site_record_with_id(
                 out.extend_from_slice(itoa_buf.format(v).as_bytes());
             }
         }
-        if let Some(hwe) = rich.hwe {
+        if !rich.hwe.is_empty() {
             out.extend_from_slice(b";HWE=");
-            format_pvalue_float(hwe, &mut ryu_buf, out);
+            for (i, &hwe) in rich.hwe.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                format_pvalue_float(hwe, &mut ryu_buf, out);
+            }
         }
-        if let Some(exc_het) = rich.exc_het {
+        if !rich.exc_het.is_empty() {
             out.extend_from_slice(b";ExcHet=");
-            format_pvalue_float(exc_het, &mut ryu_buf, out);
+            for (i, &exc_het) in rich.exc_het.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                format_pvalue_float(exc_het, &mut ryu_buf, out);
+            }
         }
         if !rich.ab.is_empty() {
             out.extend_from_slice(b";AB=");
@@ -1597,8 +1607,8 @@ pub fn format_bcf_site_record_with_options(
         + u16::from(!rich.ac_hom.is_empty())
         + u16::from(!rich.ac_het.is_empty())
         + u16::from(!rich.ac_hemi.is_empty())
-        + u16::from(rich.hwe.is_some())
-        + u16::from(rich.exc_het.is_some())
+        + u16::from(!rich.hwe.is_empty())
+        + u16::from(!rich.exc_het.is_empty())
         + u16::from(!rich.ab.is_empty())
         + u16::from(!rich.pass_ac.is_empty())
         + u16::from(rich.hp.is_some());
@@ -1734,13 +1744,19 @@ pub fn format_bcf_site_record_with_options(
             out.extend_from_slice(&[0x11, dict.info_ac_hemi]);
             write_bcf_u32_array(out, &rich.ac_hemi);
         }
-        if let Some(hwe) = rich.hwe {
-            out.extend_from_slice(&[0x11, dict.info_hwe, 0x15]);
-            out.extend_from_slice(&hwe.to_le_bytes());
+        if !rich.hwe.is_empty() {
+            out.extend_from_slice(&[0x11, dict.info_hwe]);
+            write_bcf_type_descriptor(out, 5, rich.hwe.len());
+            for &hwe in &rich.hwe {
+                out.extend_from_slice(&hwe.to_le_bytes());
+            }
         }
-        if let Some(exc_het) = rich.exc_het {
-            out.extend_from_slice(&[0x11, dict.info_exc_het, 0x15]);
-            out.extend_from_slice(&exc_het.to_le_bytes());
+        if !rich.exc_het.is_empty() {
+            out.extend_from_slice(&[0x11, dict.info_exc_het]);
+            write_bcf_type_descriptor(out, 5, rich.exc_het.len());
+            for &exc_het in &rich.exc_het {
+                out.extend_from_slice(&exc_het.to_le_bytes());
+            }
         }
         if !rich.ab.is_empty() {
             out.extend_from_slice(&[0x11, dict.info_ab]);
@@ -3686,8 +3702,8 @@ mod tests {
                 ac_hom: smallvec![2],
                 ac_het: smallvec![0],
                 ac_hemi: smallvec![1],
-                hwe: Some(1e-12),
-                exc_het: Some(1.0),
+                hwe: smallvec![1e-12],
+                exc_het: smallvec![1.0],
                 ab: smallvec![None],
                 pass_ac: smallvec![3],
                 hp: Some(0),
@@ -3695,17 +3711,17 @@ mod tests {
             samples: r1_samples,
         };
 
-        // Site 2: Conditional RNC emitted ("..", "DD", "QQ", "Z") on mixed diploid/haploid samples
-        let mut r2_samples = SampleColumns::with_capacity(4, 1);
+        // Site 2: Multiallelic (K=2) + conditional RNC emitted ("..", "DD", "QQ", "Z")
+        let mut r2_samples = SampleColumns::with_capacity(4, 2);
         r2_samples.set_rnc_enabled(true);
         r2_samples.push_ref(&SampleGenotypeCall {
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             ft: Some(FilterStatus::Pass),
             gq: Some(50),
             dp: Some(30),
-            ad: smallvec![15, 15],
-            vaf: smallvec![0.5],
-            pl: smallvec![500, 0, 480],
+            ad: smallvec![15, 15, 0],
+            vaf: smallvec![0.5, 0.0],
+            pl: smallvec![500, 0, 480, 600, 600, 600],
             rnc: [NoCallReason::None, NoCallReason::None],
             ..SampleGenotypeCall::default()
         });
@@ -3734,28 +3750,28 @@ mod tests {
             site: UnifiedSite {
                 pos: 200,
                 ref_allele: smallvec![b'C'],
-                alt_alleles: smallvec![smallvec![b'T']],
+                alt_alleles: smallvec![smallvec![b'T'], smallvec![b'G']],
                 uncalled_alts: smallvec![],
                 qual: 50.0,
             },
             filter: SiteFilter::PASS,
             info_ns: 1,
             info_an: 2,
-            info_ac: smallvec![1],
-            info_af: smallvec![0.5],
-            info_aq: smallvec![500],
+            info_ac: smallvec![1, 0],
+            info_af: smallvec![0.5, 0.0],
+            info_aq: smallvec![500, 0],
             info_dp: 59,
             rich_info: RichInfoFields {
                 flags: ExtraInfoFlags::ALL,
                 maf: Some(0.5),
                 f_missing: Some(0.75),
-                ac_hom: smallvec![0],
-                ac_het: smallvec![1],
-                ac_hemi: smallvec![0],
-                hwe: Some(1.0),
-                exc_het: Some(0.5),
-                ab: smallvec![Some(0.5)],
-                pass_ac: smallvec![1],
+                ac_hom: smallvec![0, 0],
+                ac_het: smallvec![1, 0],
+                ac_hemi: smallvec![0, 0],
+                hwe: smallvec![1.0, 0.25],
+                exc_het: smallvec![0.5, 0.75],
+                ab: smallvec![Some(0.5), None],
+                pass_ac: smallvec![1, 0],
                 hp: Some(2),
             },
             samples: r2_samples,
@@ -3795,6 +3811,9 @@ mod tests {
         let mut bgzf_reader = bgzf::io::Reader::new(vcf_file);
         let mut vcf_text = String::new();
         bgzf_reader.read_to_string(&mut vcf_text)?;
+        assert!(vcf_text.contains("##INFO=<ID=F_MISSING,Number=1,Type=Float,"));
+        assert!(vcf_text.contains("##INFO=<ID=HWE,Number=A,Type=Float,"));
+        assert!(vcf_text.contains("##INFO=<ID=ExcHet,Number=A,Type=Float,"));
         let data_lines: Vec<&str> = vcf_text.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(data_lines.len(), 2);
         let cols1: Vec<&str> = data_lines[0].split('\t').collect();
@@ -3802,6 +3821,8 @@ mod tests {
         assert!(cols1[7].contains("AB=."));
         assert_eq!(cols1[8], "GT:GQ:DP:MIN_DP:AD:VAF:PL:FT"); // no RNC at site 1
         let cols2: Vec<&str> = data_lines[1].split('\t').collect();
+        assert!(cols2[7].contains("HWE=1,0.25"));
+        assert!(cols2[7].contains("ExcHet=0.5,0.75"));
         assert_eq!(cols2[8], "GT:GQ:DP:MIN_DP:AD:VAF:PL:FT:RNC");
         assert!(cols2[9].ends_with(":.."));
         assert!(cols2[10].ends_with(":DD"));
@@ -3830,10 +3851,38 @@ mod tests {
         }
         assert_eq!(bcf_recs.len(), 2);
 
+        let bcf_r1_f_missing = bcf_recs[0].info().get("F_MISSING");
+        match bcf_r1_f_missing {
+            Some(Some(InfoVal::Float(v))) => assert!((*v - 0.0).abs() < 1e-6),
+            other => panic!("unexpected BCF F_MISSING={other:?}"),
+        }
+        let bcf_r2_f_missing = bcf_recs[1].info().get("F_MISSING");
+        match bcf_r2_f_missing {
+            Some(Some(InfoVal::Float(v))) => assert!((*v - 0.75).abs() < 1e-6),
+            other => panic!("unexpected BCF site 2 F_MISSING={other:?}"),
+        }
         let bcf_r1_hwe = bcf_recs[0].info().get("HWE");
         match bcf_r1_hwe {
-            Some(Some(InfoVal::Float(v))) => assert!((*v - 1e-12).abs() < 1e-15),
+            Some(Some(InfoVal::Array(InfoArr::Float(vals)))) if vals.len() == 1 => {
+                assert!((vals[0].unwrap() - 1e-12).abs() < 1e-15);
+            }
             other => panic!("unexpected BCF HWE={other:?}"),
+        }
+        let bcf_r2_hwe = bcf_recs[1].info().get("HWE");
+        match bcf_r2_hwe {
+            Some(Some(InfoVal::Array(InfoArr::Float(vals)))) if vals.len() == 2 => {
+                assert!((vals[0].unwrap() - 1.0).abs() < 1e-6);
+                assert!((vals[1].unwrap() - 0.25).abs() < 1e-6);
+            }
+            other => panic!("unexpected BCF multiallelic HWE={other:?}"),
+        }
+        let bcf_r2_exchet = bcf_recs[1].info().get("ExcHet");
+        match bcf_r2_exchet {
+            Some(Some(InfoVal::Array(InfoArr::Float(vals)))) if vals.len() == 2 => {
+                assert!((vals[0].unwrap() - 0.5).abs() < 1e-6);
+                assert!((vals[1].unwrap() - 0.75).abs() < 1e-6);
+            }
+            other => panic!("unexpected BCF multiallelic ExcHet={other:?}"),
         }
         let bcf_r1_ab = bcf_recs[0].info().get("AB");
         match bcf_r1_ab {
