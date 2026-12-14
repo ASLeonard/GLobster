@@ -4,7 +4,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
@@ -32,6 +35,14 @@ const TRAILER_SIZE: usize = 32;
 
 const FLAG_HAS_RAW_HEADERS: u8 = 1 << 0;
 const FLAG_EXTERNAL_INDEX: u8 = 1 << 1;
+
+pub const ASYNC_STORE_WRITER_QUEUE_DEPTH: usize = 2;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const STORE_DEEP_SWEEP_INTERVAL: u64 = 1024 * 1024 * 1024;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const STORE_READ_COALESCE_GAP: u64 = 4096;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const STORE_PAGE_ALIGN: u64 = 4096;
 
 pub fn external_index_path(path: &Path) -> PathBuf {
     let mut os: OsString = path.as_os_str().to_os_string();
@@ -385,12 +396,18 @@ fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+struct RawHeaderStore {
+    templates: Vec<Vec<String>>,
+    sample_refs: Vec<Option<(u32, Option<String>)>>,
+}
+
+#[derive(Debug, Clone)]
 struct BatchHeaderData {
     contigs: Vec<ContigInfo>,
     provenance_profiles: Vec<SampleCallerProvenance>,
     sample_names: Vec<String>,
     sample_prov_ids: Vec<u32>,
-    raw_headers: Option<Vec<Vec<String>>>,
+    raw_headers: Option<RawHeaderStore>,
 }
 
 fn split_raw_header(lines: &[String]) -> (Vec<String>, Option<String>) {
@@ -573,29 +590,36 @@ fn decode_batch_header(bytes: &[u8], has_raw_headers: bool) -> Result<BatchHeade
             templates.push(lines);
         }
 
-        let mut out_headers = Vec::with_capacity(num_samples);
+        let mut sample_refs = Vec::with_capacity(num_samples);
         let mut any_raw = false;
         for _ in 0..num_samples {
             let flag = read_bytes(bytes, &mut pos, 1)?[0];
             if flag == 0 {
-                out_headers.push(Vec::new());
+                sample_refs.push(None);
             } else {
                 any_raw = true;
-                let tid = read_u32_le(bytes, &mut pos)? as usize;
-                let mut lines = templates
-                    .get(tid)
-                    .ok_or_else(|| anyhow!("invalid raw header template id {tid}"))?
-                    .clone();
-                let has_chrom = read_bytes(bytes, &mut pos, 1)?[0];
-                if has_chrom != 0 {
-                    let cl = read_u32_le(bytes, &mut pos)? as usize;
-                    let cline = std::str::from_utf8(read_bytes(bytes, &mut pos, cl)?)?.to_string();
-                    lines.push(cline);
+                let tid = read_u32_le(bytes, &mut pos)?;
+                if (tid as usize) >= templates.len() {
+                    bail!("invalid raw header template id {tid}");
                 }
-                out_headers.push(lines);
+                let has_chrom = read_bytes(bytes, &mut pos, 1)?[0];
+                let chrom_line = if has_chrom != 0 {
+                    let cl = read_u32_le(bytes, &mut pos)? as usize;
+                    Some(std::str::from_utf8(read_bytes(bytes, &mut pos, cl)?)?.to_string())
+                } else {
+                    None
+                };
+                sample_refs.push(Some((tid, chrom_line)));
             }
         }
-        if any_raw { Some(out_headers) } else { None }
+        if any_raw {
+            Some(RawHeaderStore {
+                templates,
+                sample_refs,
+            })
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -612,6 +636,13 @@ fn decode_batch_header(bytes: &[u8], has_raw_headers: bool) -> Result<BatchHeade
 // ---------------------------------------------------------------------------
 // Tile encoding & decoding
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct DictKeyRef<'a> {
+    pos: u32,
+    ref_allele: &'a [u8],
+    alt_alleles: &'a [AlleleBytes],
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct DictKey {
@@ -731,21 +762,21 @@ fn encode_tile_blob(
     // Stream 3: VariantRecords with per-tile allele dictionary
     let mut var_raw = Vec::with_capacity(total_var * 24 + 16);
     if total_var > 0 {
-        let mut dict_keys: Vec<DictKey> = Vec::with_capacity(total_var.min(4096));
+        let mut dict_keys: Vec<DictKeyRef<'_>> = Vec::with_capacity(total_var.min(4096));
         for buf in samples_slice {
             for v in &buf.variants {
-                dict_keys.push(DictKey {
+                dict_keys.push(DictKeyRef {
                     pos: v.pos,
-                    ref_allele: v.ref_allele.clone(),
-                    alt_alleles: v.alt_alleles.clone(),
+                    ref_allele: v.ref_allele.as_slice(),
+                    alt_alleles: v.alt_alleles.as_slice(),
                 });
             }
         }
-        dict_keys.sort();
+        dict_keys.sort_unstable();
         dict_keys.dedup();
 
-        let mut key_to_id: HashMap<&DictKey, u32> = HashMap::with_capacity(dict_keys.len());
-        for (idx, k) in dict_keys.iter().enumerate() {
+        let mut key_to_id: HashMap<DictKeyRef<'_>, u32> = HashMap::with_capacity(dict_keys.len());
+        for (idx, &k) in dict_keys.iter().enumerate() {
             key_to_id.insert(k, idx as u32);
         }
 
@@ -759,9 +790,9 @@ fn encode_tile_blob(
             }
             prev_pos = dk.pos;
             push_uleb128(&mut var_raw, dk.ref_allele.len() as u64);
-            var_raw.extend_from_slice(&dk.ref_allele);
+            var_raw.extend_from_slice(dk.ref_allele);
             push_uleb128(&mut var_raw, dk.alt_alleles.len() as u64);
-            for alt in &dk.alt_alleles {
+            for alt in dk.alt_alleles {
                 push_uleb128(&mut var_raw, alt.len() as u64);
                 var_raw.extend_from_slice(alt);
             }
@@ -769,10 +800,10 @@ fn encode_tile_blob(
 
         for buf in samples_slice {
             for v in &buf.variants {
-                let lookup = DictKey {
+                let lookup = DictKeyRef {
                     pos: v.pos,
-                    ref_allele: v.ref_allele.clone(),
-                    alt_alleles: v.alt_alleles.clone(),
+                    ref_allele: v.ref_allele.as_slice(),
+                    alt_alleles: v.alt_alleles.as_slice(),
                 };
                 let dict_id = *key_to_id.get(&lookup).unwrap();
                 push_uleb128(&mut var_raw, u64::from(dict_id));
@@ -1399,8 +1430,188 @@ fn decode_master_directory(blob: &[u8]) -> Result<MasterDirectory> {
 }
 
 // ---------------------------------------------------------------------------
-// StoreWriter
+// StoreWriter, StoreTileEncoder & AsyncStoreWriter
 // ---------------------------------------------------------------------------
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn evict_clean_page_range(file: &File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::posix_fadvise(
+                file.as_raw_fd(),
+                offset as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, len);
+    }
+}
+
+/// Coalesces sorted `(offset, len)` byte spans and aligns each merged span strictly inward to
+/// 4 KiB page boundaries so `POSIX_FADV_DONTNEED` never drops shared boundary pages.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn coalesce_evict_ranges(spans: &[(u64, u32)]) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut cur: Option<(u64, u64)> = None;
+    for &(off, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        let end = off.saturating_add(u64::from(len));
+        match cur {
+            Some((c_start, c_end)) if off <= c_end.saturating_add(STORE_READ_COALESCE_GAP) => {
+                cur = Some((c_start, c_end.max(end)));
+            }
+            Some((c_start, c_end)) => {
+                let a_start = (c_start + STORE_PAGE_ALIGN - 1) & !(STORE_PAGE_ALIGN - 1);
+                let a_end = c_end & !(STORE_PAGE_ALIGN - 1);
+                if a_end > a_start {
+                    ranges.push((a_start, a_end - a_start));
+                }
+                cur = Some((off, end));
+            }
+            None => cur = Some((off, end)),
+        }
+    }
+    if let Some((c_start, c_end)) = cur {
+        let a_start = (c_start + STORE_PAGE_ALIGN - 1) & !(STORE_PAGE_ALIGN - 1);
+        let a_end = c_end & !(STORE_PAGE_ALIGN - 1);
+        if a_end > a_start {
+            ranges.push((a_start, a_end - a_start));
+        }
+    }
+    ranges
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn evict_read_tile_ranges(file: &File, spans: &[(u64, u32)]) {
+    #[cfg(target_os = "linux")]
+    {
+        for (off, len) in coalesce_evict_ranges(spans) {
+            evict_clean_page_range(file, off, len);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, spans);
+    }
+}
+
+pub struct EncodedTileBatch {
+    tiles: Vec<(usize, Option<EncodedTileBlob>)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreWriteBatchTiming {
+    pub write_us: u64,
+    pub reclaim_us: u64,
+    pub bytes_written: u64,
+}
+
+impl StoreWriteBatchTiming {
+    #[inline]
+    pub fn total_us(self) -> u64 {
+        self.write_us + self.reclaim_us
+    }
+}
+
+#[derive(Clone)]
+pub struct StoreTileEncoder {
+    batch_ranges: Vec<(usize, usize)>, // (relative_sample_start, num_samples)
+    codec: StoreCodec,
+    compression_level: u8,
+}
+
+impl StoreTileEncoder {
+    /// Parallel-compresses all tiles for `slots` aligned with `table` (`table[slot][s]`).
+    pub fn encode_window_tiles(
+        &self,
+        slots: &[(u16, u32, u32)],
+        table: &[Vec<PackedWindowBuffer>],
+    ) -> Result<EncodedTileBatch> {
+        self.encode_window_tiles_slice(slots, table, 0)
+    }
+
+    /// Parallel-compresses all tiles for `slots` reading sample slice starting at `sample_start`
+    /// in each row of `table` without cloning `PackedWindowBuffer`s.
+    pub fn encode_window_tiles_slice(
+        &self,
+        slots: &[(u16, u32, u32)],
+        table: &[Vec<PackedWindowBuffer>],
+        sample_start: usize,
+    ) -> Result<EncodedTileBatch> {
+        if slots.len() != table.len() {
+            bail!(
+                "write_window_tiles length mismatch: {} slots vs {} table rows",
+                slots.len(),
+                table.len()
+            );
+        }
+        if self.batch_ranges.is_empty() || slots.is_empty() {
+            return Ok(EncodedTileBatch { tiles: Vec::new() });
+        }
+
+        let needed_row_len = self
+            .batch_ranges
+            .iter()
+            .map(|&(rel_s0, len)| sample_start + rel_s0 + len)
+            .max()
+            .unwrap_or(sample_start);
+        for (slot_idx, row) in table.iter().enumerate() {
+            if row.len() < needed_row_len {
+                bail!(
+                    "write_window_tiles row {} length {} < required {}",
+                    slot_idx,
+                    row.len(),
+                    needed_row_len
+                );
+            }
+        }
+
+        // Interleave (slot_idx, b_idx) so tiles across batches in the same genomic window
+        // sit adjacently on disk for sequential Macro-Region read locality.
+        let jobs: Vec<(usize, usize, usize, usize)> = (0..slots.len())
+            .flat_map(|slot_idx| {
+                self.batch_ranges
+                    .iter()
+                    .enumerate()
+                    .map(move |(b_idx, &(rel_s0, len))| {
+                        let s0 = sample_start + rel_s0;
+                        (b_idx, slot_idx, s0, s0 + len)
+                    })
+            })
+            .collect();
+
+        let codec = self.codec;
+        let level = self.compression_level;
+        let tiles: Vec<(usize, Option<EncodedTileBlob>)> = jobs
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|(b_idx, slot_idx, s0, s1)| -> Result<(usize, Option<EncodedTileBlob>)> {
+                let (contig_id, tile_id, tile_start) = slots[slot_idx];
+                let row = &table[slot_idx];
+                let slice_refs: Vec<&PackedWindowBuffer> = row[s0..s1].iter().collect();
+                let blob = encode_tile_blob(
+                    contig_id,
+                    tile_id,
+                    tile_start,
+                    &slice_refs,
+                    codec,
+                    level,
+                )?;
+                Ok((b_idx, blob))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(EncodedTileBatch { tiles })
+    }
+}
 
 struct ActiveBatchState {
     batch_id: u32,
@@ -1420,6 +1631,11 @@ pub struct StoreWriter {
     writer: BufWriter<File>,
     file_offset: u64,
     prev_trailer_offset: u64,
+    wave_start_offset: u64,
+    last_sync_offset: u64,
+    last_evict_offset: u64,
+    last_sweep_offset: u64,
+    last_deep_sweep_offset: u64,
     options: StoreOptions,
     contigs: Vec<ContigInfo>,
     existing_batches: Vec<BatchDirEntry>,
@@ -1554,7 +1770,7 @@ impl StoreWriter {
         let start_batch_id = existing.dir_batches.len() as u32;
         let start_sample_offset = existing.num_samples() as u32;
         let existing_batches = existing.dir_batches.clone();
-        let existing_tiles = existing.dir_tiles.clone();
+        let existing_tiles = existing.collect_dir_tiles();
 
         let mut merged_options = options;
         merged_options.batch_size = existing.batch_size();
@@ -1691,11 +1907,23 @@ impl StoreWriter {
             batch_id += 1;
         }
 
+        let wave_start_offset = if prev_trailer_offset == 0 {
+            0
+        } else {
+            (initial_file_offset_start(file_offset) + crate::writer::OUTPUT_CACHE_ALIGN - 1)
+                & !(crate::writer::OUTPUT_CACHE_ALIGN - 1)
+        };
+
         Ok(Self {
             path,
             writer,
             file_offset,
             prev_trailer_offset,
+            wave_start_offset,
+            last_sync_offset: wave_start_offset,
+            last_evict_offset: wave_start_offset,
+            last_sweep_offset: wave_start_offset,
+            last_deep_sweep_offset: wave_start_offset,
             options,
             contigs: contigs.to_vec(),
             existing_batches,
@@ -1708,83 +1936,99 @@ impl StoreWriter {
         })
     }
 
-    /// Encodes and appends tiles for a batch of windows (`slots` aligned with `table`).
-    /// When appending, pass only the slice of `M` new samples per row.
-    pub fn write_window_tiles(
-        &mut self,
-        slots: &[(u16, u32, u32)], // (contig_id, tile_id, tile_start)
-        table: &[Vec<PackedWindowBuffer>],
-    ) -> Result<()> {
-        if slots.len() != table.len() {
-            bail!(
-                "write_window_tiles length mismatch: {} slots vs {} table rows",
-                slots.len(),
-                table.len()
-            );
-        }
-        if self.new_batches.is_empty() || slots.is_empty() {
-            return Ok(());
-        }
-
-        let base_sample_offset = self.new_batches[0].sample_offset as usize;
-        let codec = self.options.codec();
-        let level = self.options.compression_level;
-
-        let batch_ranges: Vec<(usize, usize, usize)> = self
+    pub fn tile_encoder(&self) -> StoreTileEncoder {
+        let base_sample_offset = self
+            .new_batches
+            .first()
+            .map_or(0usize, |b| b.sample_offset as usize);
+        let batch_ranges = self
             .new_batches
             .iter()
-            .enumerate()
-            .map(|(b_idx, b)| {
-                let s0 = b.sample_offset as usize - base_sample_offset;
-                let s1 = s0 + b.num_samples as usize;
-                (b_idx, s0, s1)
-            })
+            .map(|b| (b.sample_offset as usize - base_sample_offset, b.num_samples as usize))
             .collect();
+        StoreTileEncoder {
+            batch_ranges,
+            codec: self.options.codec(),
+            compression_level: self.options.compression_level,
+        }
+    }
 
-        // Interleave (slot_idx, b_idx) so tiles across batches in the same genomic window
-        // sit adjacently on disk for sequential Macro-Region read locality.
-        let jobs: Vec<(usize, usize, usize, usize)> = (0..slots.len())
-            .flat_map(|slot_idx| {
-                batch_ranges
-                    .iter()
-                    .map(move |&(b_idx, s0, s1)| (b_idx, slot_idx, s0, s1))
-            })
-            .collect();
+    /// Evicts clean `.glst` output pages on Linux using the trailing 256 MiB / 1.5 GiB cursors
+    /// plus a periodic non-blocking full-wave sweep every 1 GiB of advanced sweep cursor.
+    #[inline]
+    fn maybe_reclaim_output_cache(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let kernel_written = self
+                .file_offset
+                .saturating_sub(self.writer.buffer().len() as u64);
+            let Some(plan) = crate::writer::plan_output_cache_reclaim(
+                kernel_written,
+                self.last_sync_offset,
+                self.last_evict_offset,
+                self.last_sweep_offset,
+            ) else {
+                return;
+            };
+            if let Some((offset, len)) = plan.evict_range {
+                evict_clean_page_range(self.writer.get_ref(), offset, len);
+            }
+            if let Some((offset, len)) = plan.sweep_range {
+                evict_clean_page_range(self.writer.get_ref(), offset, len);
+            }
+            if plan
+                .next_sweep_offset
+                .saturating_sub(self.last_deep_sweep_offset)
+                >= STORE_DEEP_SWEEP_INTERVAL
+                && plan.next_sweep_offset > self.wave_start_offset
+            {
+                evict_clean_page_range(
+                    self.writer.get_ref(),
+                    self.wave_start_offset,
+                    plan.next_sweep_offset - self.wave_start_offset,
+                );
+                self.last_deep_sweep_offset = plan.next_sweep_offset;
+            }
+            self.last_sync_offset = plan.next_sync_offset;
+            self.last_evict_offset = plan.next_evict_offset;
+            self.last_sweep_offset = plan.next_sweep_offset;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (
+                self.wave_start_offset,
+                self.last_sync_offset,
+                self.last_evict_offset,
+                self.last_sweep_offset,
+                self.last_deep_sweep_offset,
+            );
+        }
+    }
 
-        let encoded: Vec<(usize, Option<EncodedTileBlob>)> = jobs
-            .into_par_iter()
-            .map(|(b_idx, slot_idx, s0, s1)| -> Result<(usize, Option<EncodedTileBlob>)> {
-                let (contig_id, tile_id, tile_start) = slots[slot_idx];
-                let row = &table[slot_idx];
-                let slice_refs: Vec<&PackedWindowBuffer> = row[s0..s1].iter().collect();
-                let blob = encode_tile_blob(
-                    contig_id,
-                    tile_id,
-                    tile_start,
-                    &slice_refs,
-                    codec,
-                    level,
-                )?;
-                Ok((b_idx, blob))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        for (b_idx, maybe_blob) in encoded {
+    /// Writes a pre-compressed `EncodedTileBatch` sequentially to disk and reclaims Linux page cache.
+    pub fn write_encoded_batch(
+        &mut self,
+        batch: EncodedTileBatch,
+    ) -> Result<StoreWriteBatchTiming> {
+        let t_write = Instant::now();
+        let mut batch_bytes = 0u64;
+        for (b_idx, maybe_blob) in batch.tiles {
             if let Some(blob) = maybe_blob {
                 let offset = self.file_offset;
                 let comp_len = blob.bytes.len() as u32;
                 self.writer.write_all(&blob.bytes)?;
                 self.file_offset += u64::from(comp_len);
                 self.bytes_written += u64::from(comp_len);
+                batch_bytes += u64::from(comp_len);
 
-                let batch = &mut self.new_batches[b_idx];
+                let batch_state = &mut self.new_batches[b_idx];
                 let cid = blob.contig_id as usize;
-                if cid / 8 >= batch.active_bitmap.len() {
-                    batch.active_bitmap.resize(cid / 8 + 1, 0);
+                if cid / 8 >= batch_state.active_bitmap.len() {
+                    batch_state.active_bitmap.resize(cid / 8 + 1, 0);
                 }
-                batch.active_bitmap[cid / 8] |= 1 << (cid % 8);
+                batch_state.active_bitmap[cid / 8] |= 1 << (cid % 8);
                 self.new_tiles.push(SingleFileTileEntry {
-                    batch_id: batch.batch_id,
+                    batch_id: batch_state.batch_id,
                     contig_id: blob.contig_id,
                     tile_id: blob.tile_id,
                     file_offset: offset,
@@ -1793,6 +2037,26 @@ impl StoreWriter {
                 self.tiles_written += 1;
             }
         }
+        let write_us = t_write.elapsed().as_micros() as u64;
+        let t_reclaim = Instant::now();
+        self.maybe_reclaim_output_cache();
+        let reclaim_us = t_reclaim.elapsed().as_micros() as u64;
+        Ok(StoreWriteBatchTiming {
+            write_us,
+            reclaim_us,
+            bytes_written: batch_bytes,
+        })
+    }
+
+    /// Encodes and appends tiles for a batch of windows (`slots` aligned with `table`).
+    /// When appending, pass only the slice of `M` new samples per row.
+    pub fn write_window_tiles(
+        &mut self,
+        slots: &[(u16, u32, u32)], // (contig_id, tile_id, tile_start)
+        table: &[Vec<PackedWindowBuffer>],
+    ) -> Result<()> {
+        let encoded = self.tile_encoder().encode_window_tiles(slots, table)?;
+        let _ = self.write_encoded_batch(encoded)?;
         Ok(())
     }
 
@@ -1884,6 +2148,7 @@ impl StoreWriter {
         self.writer.write_all(&trailer)?;
         self.writer.flush()?;
         self.writer.get_ref().sync_all()?;
+        evict_clean_page_range(self.writer.get_ref(), self.wave_start_offset, 0);
         self.file_offset += TRAILER_SIZE as u64;
         self.bytes_written += TRAILER_SIZE as u64;
 
@@ -1892,6 +2157,118 @@ impl StoreWriter {
             tiles_written: self.tiles_written,
             bytes_written: self.bytes_written,
         })
+    }
+}
+
+#[inline]
+fn initial_file_offset_start(offset: u64) -> u64 {
+    offset
+}
+
+#[derive(Default)]
+struct StoreWriterTimingAtomics {
+    write_us: AtomicU64,
+    reclaim_us: AtomicU64,
+    bytes_written: AtomicU64,
+    queued: AtomicUsize,
+}
+
+impl StoreWriterTimingAtomics {
+    fn store(&self, timing: StoreWriteBatchTiming) {
+        self.write_us.store(timing.write_us, Ordering::Relaxed);
+        self.reclaim_us.store(timing.reclaim_us, Ordering::Relaxed);
+        self.bytes_written
+            .store(timing.bytes_written, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> StoreWriteBatchTiming {
+        StoreWriteBatchTiming {
+            write_us: self.write_us.load(Ordering::Relaxed),
+            reclaim_us: self.reclaim_us.load(Ordering::Relaxed),
+            bytes_written: self.bytes_written.load(Ordering::Relaxed),
+        }
+    }
+
+    fn inc_queued(&self) -> usize {
+        self.queued.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn dec_queued(&self) {
+        self.queued.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Dedicated background writer thread (`globster-stwr`) for streaming encoded `.glst` tiles to
+/// disk and reclaiming Linux page cache concurrently with ingestion and genotyping.
+pub struct AsyncStoreWriter {
+    encoder: StoreTileEncoder,
+    tx: Option<std::sync::mpsc::SyncSender<EncodedTileBatch>>,
+    handle: Option<JoinHandle<Result<(StoreWriteStats, f64)>>>,
+    timings: Arc<StoreWriterTimingAtomics>,
+}
+
+impl AsyncStoreWriter {
+    pub fn spawn(mut writer: StoreWriter, queue_depth: usize) -> Result<Self> {
+        let encoder = writer.tile_encoder();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<EncodedTileBatch>(queue_depth.max(1));
+        let timings = Arc::new(StoreWriterTimingAtomics::default());
+        let timings_worker = Arc::clone(&timings);
+        let handle = std::thread::Builder::new()
+            .name(String::from("globster-stwr"))
+            .spawn(move || -> Result<(StoreWriteStats, f64)> {
+                let mut total_secs = 0.0f64;
+                while let Ok(batch) = rx.recv() {
+                    timings_worker.dec_queued();
+                    let t = Instant::now();
+                    let bt = writer.write_encoded_batch(batch)?;
+                    timings_worker.store(bt);
+                    total_secs += t.elapsed().as_secs_f64();
+                }
+                let t_fin = Instant::now();
+                let stats = writer.finish()?;
+                total_secs += t_fin.elapsed().as_secs_f64();
+                Ok((stats, total_secs))
+            })
+            .context("failed spawning background .glst writer thread")?;
+        Ok(Self {
+            encoder,
+            tx: Some(tx),
+            handle: Some(handle),
+            timings,
+        })
+    }
+
+    #[inline]
+    pub fn encoder(&self) -> &StoreTileEncoder {
+        &self.encoder
+    }
+
+    pub fn send(
+        &self,
+        batch: EncodedTileBatch,
+    ) -> Result<(bool, f64, usize, StoreWriteBatchTiming)> {
+        let Some(ref tx) = self.tx else {
+            return Ok((false, 0.0, 0, self.timings.load()));
+        };
+        let queued = self.timings.inc_queued();
+        let t_wait = Instant::now();
+        let ok = tx.send(batch).is_ok();
+        let wait_secs = t_wait.elapsed().as_secs_f64();
+        if !ok {
+            self.timings.dec_queued();
+        }
+        Ok((ok, wait_secs, queued, self.timings.load()))
+    }
+
+    pub fn finish(mut self) -> Result<(StoreWriteStats, f64)> {
+        drop(self.tx.take());
+        let handle = self
+            .handle
+            .take()
+            .ok_or_else(|| anyhow!("AsyncStoreWriter already finished"))?;
+        handle
+            .join()
+            .expect("background .glst writer thread panicked")
     }
 }
 
@@ -1927,7 +2304,6 @@ pub struct StoreReader {
     contigs: Vec<ContigInfo>,
     batches: Vec<OpenBatch>,
     dir_batches: Vec<BatchDirEntry>,
-    dir_tiles: Vec<SingleFileTileEntry>,
     sample_names: Vec<String>,
     sample_provenance: Vec<SampleCallerProvenance>,
     sample_to_batch: Vec<(usize, usize)>, // global_sample_idx -> (batch_idx, local_sample_idx)
@@ -2158,13 +2534,30 @@ impl StoreReader {
             contigs: dir.contigs,
             batches,
             dir_batches: dir.batches,
-            dir_tiles: dir.tiles,
             sample_names,
             sample_provenance,
             sample_to_batch,
             sample_idx_by_name,
             active_contig_names,
         })
+    }
+
+    fn collect_dir_tiles(&self) -> Vec<SingleFileTileEntry> {
+        let total: usize = self.batches.iter().map(|b| b.tiles.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for (b_idx, b) in self.batches.iter().enumerate() {
+            let batch_id = self.dir_batches[b_idx].batch_id;
+            for &t in &b.tiles {
+                out.push(SingleFileTileEntry {
+                    batch_id,
+                    contig_id: t.contig_id,
+                    tile_id: t.tile_id,
+                    file_offset: t.file_offset,
+                    compressed_len: t.compressed_len,
+                });
+            }
+        }
+        out
     }
 
     pub fn path(&self) -> &Path {
@@ -2219,15 +2612,15 @@ impl StoreReader {
         self.active_contig_names.contains(contig_name)
     }
 
-    pub fn export_sample_raw_header(&self, global_sample_idx: usize) -> Option<&[String]> {
+    pub fn export_sample_raw_header(&self, global_sample_idx: usize) -> Option<Vec<String>> {
         let &(b_idx, local_idx) = self.sample_to_batch.get(global_sample_idx)?;
-        self.batches[b_idx]
-            .header
-            .raw_headers
-            .as_ref()
-            .and_then(|hdrs| hdrs.get(local_idx))
-            .filter(|v| !v.is_empty())
-            .map(|v| v.as_slice())
+        let store = self.batches[b_idx].header.raw_headers.as_ref()?;
+        let (tid, chrom_line) = store.sample_refs.get(local_idx)?.as_ref()?;
+        let mut lines = store.templates.get(*tid as usize)?.clone();
+        if let Some(cl) = chrom_line {
+            lines.push(cl.clone());
+        }
+        Some(lines)
     }
 
     /// Reads all windows in `region` (with caller-requested `window_size`) for `sample_map`
@@ -2274,6 +2667,10 @@ impl StoreReader {
             })
             .collect();
         jobs.sort_unstable_by_key(|j| j.2.file_offset);
+        let evict_spans: Vec<(u64, u32)> = jobs
+            .iter()
+            .map(|j| (j.2.file_offset, j.2.compressed_len))
+            .collect();
 
         let decoded_tiles: Vec<(usize, u32, Vec<PackedWindowBuffer>)> = jobs
             .into_par_iter()
@@ -2292,6 +2689,7 @@ impl StoreReader {
                 Ok((b_idx, tile_id, bufs))
             })
             .collect::<Result<Vec<_>>>()?;
+        evict_read_tile_ranges(&self.file, &evict_spans);
 
         if aligned_same_size {
             for (b_idx, tile_id, mut bufs) in decoded_tiles {
@@ -2429,6 +2827,10 @@ impl StoreReader {
             })
             .collect();
         jobs.sort_unstable_by_key(|j| j.2.file_offset);
+        let evict_spans: Vec<(u64, u32)> = jobs
+            .iter()
+            .map(|j| (j.2.file_offset, j.2.compressed_len))
+            .collect();
 
         let decoded: Vec<(usize, u32, Vec<PackedWindowBuffer>)> = jobs
             .into_par_iter()
@@ -2449,6 +2851,7 @@ impl StoreReader {
                 },
             )
             .collect::<Result<Vec<_>>>()?;
+        evict_read_tile_ranges(&self.file, &evict_spans);
 
         if aligned_same_size {
             for (b_idx, tile_id, mut bufs) in decoded {
@@ -2885,5 +3288,97 @@ mod tests {
         fs::write(&store_path, &bad_magic).unwrap();
         let err = StoreReader::open(&store_path).err().unwrap().to_string();
         assert!(err.contains("homarus") && err.contains("ornatus"));
+    }
+
+    #[test]
+    fn test_async_store_writer_and_slice_encoder_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_path = tmp.path().join("sync.glst");
+        let async_path = tmp.path().join("async.glst");
+        let contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr1".to_string(),
+            length: Some(250_000),
+        }];
+        let s_inputs = vec![
+            make_sample_input("S0", "1.10.0", true),
+            make_sample_input("S1", "1.10.0", true),
+            make_sample_input("S2", "1.10.0", true),
+        ];
+        let opts = StoreOptions {
+            batch_size: 2,
+            compression_level: 4,
+            include_raw_headers: true,
+            external_index: false,
+        };
+
+        let row0 = vec![
+            sample_window_fixture(1),
+            sample_window_fixture(2),
+            sample_window_fixture(3),
+        ];
+        let mut sync_w = StoreWriter::create(&sync_path, &contigs, &s_inputs, 100_000, opts).unwrap();
+        sync_w.write_window_tiles(&[(0, 0, 1)], &[row0.clone()]).unwrap();
+        sync_w.finish().unwrap();
+
+        // Also prepend a dummy column before S0..S2 to exercise encode_window_tiles_slice(.., sample_start = 1)
+        let mut padded_row0 = vec![sample_window_fixture(99)];
+        padded_row0.extend(row0.clone());
+        let async_w = StoreWriter::create(&async_path, &contigs, &s_inputs, 100_000, opts).unwrap();
+        let st = AsyncStoreWriter::spawn(async_w, ASYNC_STORE_WRITER_QUEUE_DEPTH).unwrap();
+        let encoded = st
+            .encoder()
+            .encode_window_tiles_slice(&[(0, 0, 1)], &[padded_row0], 1)
+            .unwrap();
+        let (ok, _, _, _) = st.send(encoded).unwrap();
+        assert!(ok);
+        st.finish().unwrap();
+
+        let r_sync = StoreReader::open(&sync_path).unwrap();
+        let r_async = StoreReader::open(&async_path).unwrap();
+        assert_eq!(r_sync.sample_names(), r_async.sample_names());
+        assert_eq!(
+            r_sync.export_sample_raw_header(1),
+            r_async.export_sample_raw_header(1)
+        );
+        let region = MacroRegion {
+            contig_id: 0,
+            contig_name: "chr1".to_string(),
+            start: 1,
+            end: 100_000,
+            window_size: 100_000,
+            target_intervals: None,
+        };
+        let smap: Vec<(usize, usize)> = (0..3).map(|i| (i, i)).collect();
+        assert_eq!(
+            r_sync
+                .read_macro_region_windows(&region, 100_000, &smap, 3)
+                .unwrap(),
+            r_async
+                .read_macro_region_windows(&region, 100_000, &smap, 3)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_coalesce_evict_ranges_interior_4k_alignment() {
+        // Empty and zero-len spans produce nothing
+        assert!(coalesce_evict_ranges(&[]).is_empty());
+        assert!(coalesce_evict_ranges(&[(100, 0), (500, 1000)]).is_empty());
+
+        // Single small interior span (< 1 full page) aligns inward to empty
+        assert!(coalesce_evict_ranges(&[(100, 5000)]).is_empty());
+
+        // Contiguous/within-gap spans merge and evict only full interior 4 KiB pages
+        let spans = vec![
+            (100, 5000),  // 100..5100
+            (6000, 7000), // gap 900 <= 4096 -> merges to 100..13000 -> interior 4096..12288
+            (30_000, 1000), // separate, < 1 full interior page (32768 > 28672) -> dropped
+            (40_000, 20_000), // 40000..60000 -> interior 40960..57344
+        ];
+        assert_eq!(
+            coalesce_evict_ranges(&spans),
+            vec![(4096, 8192), (40960, 16384)]
+        );
     }
 }

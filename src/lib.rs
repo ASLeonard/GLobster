@@ -41,7 +41,8 @@ use crate::pvcf::{
 };
 use crate::schema::PackedWindowBuffer;
 use crate::store::{
-    StoreOptions, StoreReader, StoreSampleInput, StoreWriter, same_file_path,
+    ASYNC_STORE_WRITER_QUEUE_DEPTH, AsyncStoreWriter, StoreOptions, StoreReader, StoreSampleInput,
+    StoreWriter, same_file_path,
 };
 use crate::unifier::{UnifiedWindow, unify_window_sites_with_carriers};
 use crate::writer::{
@@ -2037,7 +2038,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         config.io_config.read_buffer_kb,
         config.io_config.read_ahead_blocks,
     );
-    let cohort = if use_stream && io_params.read_ahead_blocks == 0 {
+    let mut cohort = if use_stream && io_params.read_ahead_blocks == 0 {
         use_stream = false;
         stream_fallback_reason =
             Some("stream read-ahead disabled or file handles uncached; falling back to indexed mode");
@@ -2105,14 +2106,14 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         config.io_config.compression_level,
         &header_metadata,
     )?;
-    let mut store_writer: Option<StoreWriter> = if let Some(ref write_dir) = config.write_store {
+    let store_writer: Option<StoreWriter> = if let Some(ref write_dir) = config.write_store {
         let store_inputs: Vec<StoreSampleInput> = cohort
             .samples
-            .iter()
+            .iter_mut()
             .map(|s| StoreSampleInput {
                 sample_name: s.sample_name.clone(),
                 provenance: s.provenance.clone(),
-                raw_header_lines: s.raw_header_lines.clone(),
+                raw_header_lines: s.raw_header_lines.take(),
             })
             .collect();
         Some(StoreWriter::create(
@@ -2125,6 +2126,9 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     } else {
         None
     };
+    let async_store_writer: Option<AsyncStoreWriter> = store_writer
+        .map(|sw| AsyncStoreWriter::spawn(sw, ASYNC_STORE_WRITER_QUEUE_DEPTH))
+        .transpose()?;
     let output_format = vcf_writer.output_format();
     let aggregator = DefaultDeepVariantAggregator;
 
@@ -2296,8 +2300,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
 
         let mut mem_log = MemLogCache::new();
         let mut verbose_gate = VerboseLogGate::new();
-        let mut store_writer_ref = store_writer.as_mut();
-        let mut process_in_memory_batch = |ingested: IngestedBatch,
+        let async_store_ref = async_store_writer.as_ref();
+        let process_in_memory_batch = |ingested: IngestedBatch,
                                        ingest_wait_secs: f64,
                                        batch_writer: &mut BatchWriter<'_, '_>,
                                        acc: &mut PipelineAccumulators,
@@ -2324,20 +2328,6 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 0.0
             };
 
-            if let Some(sw) = store_writer_ref.as_deref_mut() {
-                let slot_meta: Vec<(u16, u32, u32)> = slots
-                    .iter()
-                    .map(|s| {
-                        (
-                            s.contig_id,
-                            (s.win_start - 1) / config.window_size,
-                            s.win_start,
-                        )
-                    })
-                    .collect();
-                sw.write_window_tiles(&slot_meta, &table)?;
-            }
-
             if config.verbose && (batch_idx == 0 || total_batches <= 20) {
                 let active_windows = (0..num_slots)
                     .filter(|&i| slot_has_variants[i] && slots[i].overlaps_targets)
@@ -2361,205 +2351,268 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             }
 
             // Phase 2: Fused per-window parallel Micro-Window unification, genotyping, VCF/BCF2 & BGZF encoding
+            // Overlapped on the shared Rayon pool with .glst tile compression when --write-store is active.
             struct Phase2Output {
                 per_slot: Vec<Vec<(usize, EncodedWindowChunk)>>,
                 unify_max_ms: f64,
                 total_slices: usize,
             }
-            let t_geno = Instant::now();
+            let seq_id_start = acc.next_seq_id;
+            let ((store_encode_res, store_enc_secs), (phase2_res, new_next_seq_id, batch_geno_secs)) =
+                rayon::join(
+                    || -> (Option<Result<_>>, f64) {
+                        let Some(st) = async_store_ref else {
+                            return (None, 0.0);
+                        };
+                        let t_store = Instant::now();
+                        let slot_meta: Vec<(u16, u32, u32)> = slots
+                            .iter()
+                            .map(|s| {
+                                (
+                                    s.contig_id,
+                                    (s.win_start - 1) / config.window_size,
+                                    s.win_start,
+                                )
+                            })
+                            .collect();
+                        let encoded = st.encoder().encode_window_tiles(&slot_meta, &table);
+                        (Some(encoded), t_store.elapsed().as_secs_f64())
+                    },
+                    || -> (Result<Phase2Output>, u64, f64) {
+                        let t_geno = Instant::now();
+                        if config.filter_config.id_mode == VariantIdMode::Sequential {
+                            let unify_max_us = AtomicU64::new(0);
+                            let unified_slots: Vec<Option<UnifiedWindow>> = table
+                                .par_iter()
+                                .with_max_len(1)
+                                .enumerate()
+                                .map(|(slot_idx, sample_windows)| {
+                                    let slot = &slots[slot_idx];
+                                    if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
+                                        return None;
+                                    }
+                                    let t_unify = Instant::now();
+                                    let unified = unify_window_sites_with_carriers(
+                                        sample_windows,
+                                        slot.win_start,
+                                        slot.win_end,
+                                        slot.win_targets.as_deref(),
+                                        Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                        config.filter_config.spanning_deletions,
+                                    );
+                                    let u_us = t_unify.elapsed().as_micros() as u64;
+                                    unify_max_us.fetch_max(u_us, Ordering::Relaxed);
+                                    Some(unified)
+                                })
+                                .collect();
+                            let mut cur_seq_id = seq_id_start;
+                            let mut slot_base_ids = Vec::with_capacity(num_slots);
+                            for unified_opt in &unified_slots {
+                                slot_base_ids.push(cur_seq_id);
+                                if let Some(unified) = unified_opt {
+                                    cur_seq_id =
+                                        cur_seq_id.saturating_add(unified.sites.len() as u64);
+                                }
+                            }
+                            let per_slot_res: Result<Vec<Vec<(usize, EncodedWindowChunk)>>> =
+                                unified_slots
+                                    .into_par_iter()
+                                    .with_max_len(1)
+                                    .enumerate()
+                                    .map(|(slot_idx, unified_opt)| {
+                                        let Some(unified) = unified_opt else {
+                                            return Ok(Vec::new());
+                                        };
+                                        let total_sites = unified.sites.len();
+                                        if total_sites == 0 {
+                                            return Ok(Vec::new());
+                                        }
+                                        let slot = &slots[slot_idx];
+                                        let sample_windows = &table[slot_idx];
+                                        let slot_base_id = slot_base_ids[slot_idx];
+                                        let chunk_size =
+                                            adaptive_site_par_chunk_size(sample_windows.len());
+                                        let num_chunks = total_sites.div_ceil(chunk_size);
+                                        if num_chunks == 1 {
+                                            return Ok(vec![encode_site_slice_indexed_for_format(
+                                                slot.contig_id,
+                                                &slot.contig_name,
+                                                sample_windows,
+                                                &unified,
+                                                0,
+                                                total_sites,
+                                                slot.win_end,
+                                                Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                                &config.filter_config,
+                                                &aggregator,
+                                                output_format,
+                                                config.io_config.compression_level,
+                                                slot_base_id,
+                                            )?]);
+                                        }
+                                        (0..num_chunks)
+                                            .into_par_iter()
+                                            .with_max_len(1)
+                                            .map(|chunk_idx| {
+                                                let start = chunk_idx * chunk_size;
+                                                let end = (start + chunk_size).min(total_sites);
+                                                encode_site_slice_indexed_for_format(
+                                                    slot.contig_id,
+                                                    &slot.contig_name,
+                                                    sample_windows,
+                                                    &unified,
+                                                    start,
+                                                    end,
+                                                    slot.win_end,
+                                                    Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                                    &config.filter_config,
+                                                    &aggregator,
+                                                    output_format,
+                                                    config.io_config.compression_level,
+                                                    slot_base_id.saturating_add(start as u64),
+                                                )
+                                            })
+                                            .collect::<Result<Vec<_>>>()
+                                    })
+                                    .collect();
+                            let elapsed = t_geno.elapsed().as_secs_f64();
+                            match per_slot_res {
+                                Ok(per_slot) => {
+                                    let total_slices = per_slot.iter().map(Vec::len).sum();
+                                    (
+                                        Ok(Phase2Output {
+                                            per_slot,
+                                            unify_max_ms: unify_max_us.load(Ordering::Relaxed)
+                                                as f64
+                                                / 1000.0,
+                                            total_slices,
+                                        }),
+                                        cur_seq_id,
+                                        elapsed,
+                                    )
+                                }
+                                Err(e) => (Err(e), seq_id_start, elapsed),
+                            }
+                        } else {
+                            let unify_max_us = AtomicU64::new(0);
+                            let unify_sum_us = AtomicU64::new(0);
+                            let per_slot_res: Result<Vec<Vec<(usize, EncodedWindowChunk)>>> = table
+                                .par_iter()
+                                .with_max_len(1)
+                                .enumerate()
+                                .map(
+                                    |(slot_idx, sample_windows)| -> Result<Vec<(usize, EncodedWindowChunk)>> {
+                                        let slot = &slots[slot_idx];
+                                        if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
+                                            return Ok(Vec::new());
+                                        }
+                                        let t_unify = Instant::now();
+                                        let unified = unify_window_sites_with_carriers(
+                                            sample_windows,
+                                            slot.win_start,
+                                            slot.win_end,
+                                            slot.win_targets.as_deref(),
+                                            Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                            config.filter_config.spanning_deletions,
+                                        );
+                                        let u_us = t_unify.elapsed().as_micros() as u64;
+                                        unify_max_us.fetch_max(u_us, Ordering::Relaxed);
+                                        unify_sum_us.fetch_add(u_us, Ordering::Relaxed);
+                                        let total_sites = unified.sites.len();
+                                        if total_sites == 0 {
+                                            return Ok(Vec::new());
+                                        }
+                                        let chunk_size =
+                                            adaptive_site_par_chunk_size(sample_windows.len());
+                                        let num_chunks = total_sites.div_ceil(chunk_size);
+                                        if num_chunks == 1 {
+                                            return Ok(vec![encode_site_slice_indexed_for_format(
+                                                slot.contig_id,
+                                                &slot.contig_name,
+                                                sample_windows,
+                                                &unified,
+                                                0,
+                                                total_sites,
+                                                slot.win_end,
+                                                Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                                &config.filter_config,
+                                                &aggregator,
+                                                output_format,
+                                                config.io_config.compression_level,
+                                                0,
+                                            )?]);
+                                        }
+                                        (0..num_chunks)
+                                            .into_par_iter()
+                                            .with_max_len(1)
+                                            .map(|chunk_idx| {
+                                                let start = chunk_idx * chunk_size;
+                                                let end = (start + chunk_size).min(total_sites);
+                                                encode_site_slice_indexed_for_format(
+                                                    slot.contig_id,
+                                                    &slot.contig_name,
+                                                    sample_windows,
+                                                    &unified,
+                                                    start,
+                                                    end,
+                                                    slot.win_end,
+                                                    Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                                    &config.filter_config,
+                                                    &aggregator,
+                                                    output_format,
+                                                    config.io_config.compression_level,
+                                                    0,
+                                                )
+                                            })
+                                            .collect::<Result<Vec<_>>>()
+                                    },
+                                )
+                                .collect();
+                            let elapsed = t_geno.elapsed().as_secs_f64();
+                            match per_slot_res {
+                                Ok(per_slot) => {
+                                    let total_slices = per_slot.iter().map(Vec::len).sum();
+                                    let _ = unify_sum_us.load(Ordering::Relaxed);
+                                    (
+                                        Ok(Phase2Output {
+                                            per_slot,
+                                            unify_max_ms: unify_max_us.load(Ordering::Relaxed)
+                                                as f64
+                                                / 1000.0,
+                                            total_slices,
+                                        }),
+                                        seq_id_start,
+                                        elapsed,
+                                    )
+                                }
+                                Err(e) => (Err(e), seq_id_start, elapsed),
+                            }
+                        }
+                    },
+                );
+
+            drop(table);
+            acc.next_seq_id = new_next_seq_id;
+
+            let store_log_info = if let (Some(st), Some(enc_res)) =
+                (async_store_ref, store_encode_res)
+            {
+                let batch_blob = enc_res?;
+                let (st_ok, st_wait_secs, st_q, st_timing) = st.send(batch_blob)?;
+                if !st_ok {
+                    return Ok(false);
+                }
+                Some((store_enc_secs, st_wait_secs, st_q, st_timing))
+            } else {
+                None
+            };
+
             let Phase2Output {
                 per_slot,
                 unify_max_ms,
                 total_slices,
-            } = if config.filter_config.id_mode == VariantIdMode::Sequential {
-                let unify_max_us = AtomicU64::new(0);
-                let run_unify = || -> Vec<(Vec<PackedWindowBuffer>, Option<UnifiedWindow>)> {
-                    table
-                        .into_par_iter()
-                        .with_max_len(1)
-                        .enumerate()
-                        .map(|(slot_idx, sample_windows)| {
-                            let slot = &slots[slot_idx];
-                            if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
-                                return (sample_windows, None);
-                            }
-                            let t_unify = Instant::now();
-                            let unified = unify_window_sites_with_carriers(
-                                &sample_windows,
-                                slot.win_start,
-                                slot.win_end,
-                                slot.win_targets.as_deref(),
-                                Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                config.filter_config.spanning_deletions,
-                            );
-                            let u_us = t_unify.elapsed().as_micros() as u64;
-                            unify_max_us.fetch_max(u_us, Ordering::Relaxed);
-                            (sample_windows, Some(unified))
-                        })
-                        .collect()
-                };
-                let unified_slots = run_unify();
-                let mut slot_base_ids = Vec::with_capacity(num_slots);
-                for (_, unified_opt) in &unified_slots {
-                    slot_base_ids.push(acc.next_seq_id);
-                    if let Some(unified) = unified_opt {
-                        acc.next_seq_id = acc.next_seq_id.saturating_add(unified.sites.len() as u64);
-                    }
-                }
-                let run_encode = || -> Result<Vec<Vec<(usize, EncodedWindowChunk)>>> {
-                    unified_slots
-                        .into_par_iter()
-                        .with_max_len(1)
-                        .enumerate()
-                        .map(
-                            |(slot_idx, (sample_windows, unified_opt))| -> Result<Vec<(usize, EncodedWindowChunk)>> {
-                                let Some(unified) = unified_opt else {
-                                    return Ok(Vec::new());
-                                };
-                                let total_sites = unified.sites.len();
-                                if total_sites == 0 {
-                                    return Ok(Vec::new());
-                                }
-                                let slot = &slots[slot_idx];
-                                let slot_base_id = slot_base_ids[slot_idx];
-                                let chunk_size = adaptive_site_par_chunk_size(sample_windows.len());
-                                let num_chunks = total_sites.div_ceil(chunk_size);
-                                if num_chunks == 1 {
-                                    return Ok(vec![encode_site_slice_indexed_for_format(
-                                        slot.contig_id,
-                                        &slot.contig_name,
-                                        &sample_windows,
-                                        &unified,
-                                        0,
-                                        total_sites,
-                                        slot.win_end,
-                                        Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                        &config.filter_config,
-                                        &aggregator,
-                                        output_format,
-                                        config.io_config.compression_level,
-                                        slot_base_id,
-                                    )?]);
-                                }
-                                (0..num_chunks)
-                                    .into_par_iter()
-                                    .with_max_len(1)
-                                    .map(|chunk_idx| {
-                                        let start = chunk_idx * chunk_size;
-                                        let end = (start + chunk_size).min(total_sites);
-                                        encode_site_slice_indexed_for_format(
-                                            slot.contig_id,
-                                            &slot.contig_name,
-                                            &sample_windows,
-                                            &unified,
-                                            start,
-                                            end,
-                                            slot.win_end,
-                                            Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                            &config.filter_config,
-                                            &aggregator,
-                                            output_format,
-                                            config.io_config.compression_level,
-                                            slot_base_id.saturating_add(start as u64),
-                                        )
-                                    })
-                                    .collect::<Result<Vec<_>>>()
-                            },
-                        )
-                        .collect::<Result<Vec<_>>>()
-                };
-                let per_slot = run_encode()?;
-                let total_slices = per_slot.iter().map(Vec::len).sum();
-                Phase2Output {
-                    per_slot,
-                    unify_max_ms: unify_max_us.load(Ordering::Relaxed) as f64 / 1000.0,
-                    total_slices,
-                }
-            } else {
-                let unify_max_us = AtomicU64::new(0);
-                let unify_sum_us = AtomicU64::new(0);
-                let per_slot: Vec<Vec<(usize, EncodedWindowChunk)>> = table
-                    .into_par_iter()
-                    .with_max_len(1)
-                    .enumerate()
-                    .map(
-                        |(slot_idx, sample_windows)| -> Result<Vec<(usize, EncodedWindowChunk)>> {
-                            let slot = &slots[slot_idx];
-                            if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
-                                return Ok(Vec::new());
-                            }
-                            let t_unify = Instant::now();
-                            let unified = unify_window_sites_with_carriers(
-                                &sample_windows,
-                                slot.win_start,
-                                slot.win_end,
-                                slot.win_targets.as_deref(),
-                                Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                config.filter_config.spanning_deletions,
-                            );
-                            let u_us = t_unify.elapsed().as_micros() as u64;
-                            unify_max_us.fetch_max(u_us, Ordering::Relaxed);
-                            unify_sum_us.fetch_add(u_us, Ordering::Relaxed);
-                            let total_sites = unified.sites.len();
-                            if total_sites == 0 {
-                                return Ok(Vec::new());
-                            }
-                            let chunk_size = adaptive_site_par_chunk_size(sample_windows.len());
-                            let num_chunks = total_sites.div_ceil(chunk_size);
-                            if num_chunks == 1 {
-                                return Ok(vec![encode_site_slice_indexed_for_format(
-                                    slot.contig_id,
-                                    &slot.contig_name,
-                                    &sample_windows,
-                                    &unified,
-                                    0,
-                                    total_sites,
-                                    slot.win_end,
-                                    Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                    &config.filter_config,
-                                    &aggregator,
-                                    output_format,
-                                    config.io_config.compression_level,
-                                    0,
-                                )?]);
-                            }
-                            (0..num_chunks)
-                                .into_par_iter()
-                                .with_max_len(1)
-                                .map(|chunk_idx| {
-                                    let start = chunk_idx * chunk_size;
-                                    let end = (start + chunk_size).min(total_sites);
-                                    encode_site_slice_indexed_for_format(
-                                        slot.contig_id,
-                                        &slot.contig_name,
-                                        &sample_windows,
-                                        &unified,
-                                        start,
-                                        end,
-                                        slot.win_end,
-                                        Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                        &config.filter_config,
-                                        &aggregator,
-                                        output_format,
-                                        config.io_config.compression_level,
-                                        0,
-                                    )
-                                })
-                                .collect::<Result<Vec<_>>>()
-                        },
-                    )
-                    .collect::<Result<Vec<_>>>()?;
+            } = phase2_res?;
 
-                let total_slices = per_slot.iter().map(Vec::len).sum();
-                let _ = unify_sum_us.load(Ordering::Relaxed);
-                Phase2Output {
-                    per_slot,
-                    unify_max_ms: unify_max_us.load(Ordering::Relaxed) as f64 / 1000.0,
-                    total_slices,
-                }
-            };
-
-            let batch_geno_secs = t_geno.elapsed().as_secs_f64();
             acc.genotype_encode_secs += batch_geno_secs;
 
             // Phase 3: Hand off encoded chunks to writer
@@ -2595,8 +2648,22 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                     100.0
                 };
                 if verbose_gate.should_log(batch_idx, total_batches, pct_after) {
+                    let store_note = if let Some((enc_s, wait_s, st_q, st_t)) = store_log_info {
+                        format!(
+                            ", store={:.2}s (wait={:.2}s, q={}/{}, prev_stwr={:.1}ms (write={:.1} reclaim={:.1}))",
+                            enc_s,
+                            wait_s,
+                            st_q,
+                            ASYNC_STORE_WRITER_QUEUE_DEPTH,
+                            st_t.total_us() as f64 / 1000.0,
+                            st_t.write_us as f64 / 1000.0,
+                            st_t.reclaim_us as f64 / 1000.0,
+                        )
+                    } else {
+                        String::new()
+                    };
                     eprintln!(
-                        "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Completed {}: ingest={:.2}s (wait={:.2}s, {}), geno={:.2}s (unify_max={:.0}ms, slices={}), write_wait={:.2}s (q={}/{}, prev_writer={:.1}ms (idx={:.1} write={:.1} reclaim={:.1})) | +{} sites (total: {} sites){}",
+                        "[globster] [batch {}/{} | {:.1}% | +{:.1}s] Completed {}: ingest={:.2}s (wait={:.2}s, {}), geno={:.2}s (unify_max={:.0}ms, slices={}), write_wait={:.2}s (q={}/{}, prev_writer={:.1}ms (idx={:.1} write={:.1} reclaim={:.1})){} | +{} sites (total: {} sites){}",
                         batch_idx + 1,
                         total_batches,
                         pct_after,
@@ -2610,11 +2677,12 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         total_slices,
                         write_wait_secs,
                         writer_q,
-                        ASYNC_WRITER_QUEUE_DEPTH,
+                        ASYNC_STORE_WRITER_QUEUE_DEPTH,
                         last_writer_timing.total_us() as f64 / 1000.0,
                         last_writer_timing.idx_us as f64 / 1000.0,
                         last_writer_timing.write_us as f64 / 1000.0,
                         last_writer_timing.reclaim_us as f64 / 1000.0,
+                        store_note,
                         batch_sites,
                         acc.total_variant_sites,
                         mem_log.get(batch_idx + 1 == total_batches),
@@ -2730,14 +2798,15 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     }
     let t_finish = Instant::now();
     let output_index_path = vcf_writer.finish_with_index()?;
-    if let Some(sw) = store_writer {
-        let store_stats = sw.finish()?;
+    if let Some(st) = async_store_writer {
+        let (store_stats, store_wr_secs) = st.finish()?;
         if config.verbose {
             eprintln!(
-                "[globster] Wrote .glst store ({} batch(es), {} tile(s), {:.2} MiB)",
+                "[globster] Wrote .glst store ({} batch(es), {} tile(s), {:.2} MiB, async_wr={:.2}s)",
                 store_stats.batches_written,
                 store_stats.tiles_written,
                 store_stats.bytes_written as f64 / (1024.0 * 1024.0),
+                store_wr_secs,
             );
         }
     }
@@ -3012,11 +3081,11 @@ fn run_store_merge_pipeline(
                 );
             } else {
                 let new_inputs: Vec<StoreSampleInput> = new_samples
-                    .iter()
+                    .iter_mut()
                     .map(|s| StoreSampleInput {
                         sample_name: s.sample_name.clone(),
                         provenance: s.provenance.clone(),
-                        raw_header_lines: s.raw_header_lines.clone(),
+                        raw_header_lines: s.raw_header_lines.take(),
                     })
                     .collect();
                 Some((
@@ -3039,11 +3108,11 @@ fn run_store_merge_pipeline(
                 None
             } else {
                 let new_inputs: Vec<StoreSampleInput> = new_samples
-                    .iter()
+                    .iter_mut()
                     .map(|s| StoreSampleInput {
                         sample_name: s.sample_name.clone(),
                         provenance: s.provenance.clone(),
-                        raw_header_lines: s.raw_header_lines.clone(),
+                        raw_header_lines: s.raw_header_lines.take(),
                     })
                     .collect();
                 Some((
@@ -3063,16 +3132,14 @@ fn run_store_merge_pipeline(
                 .map(|i| StoreSampleInput {
                     sample_name: store_reader.sample_names()[i].clone(),
                     provenance: store_reader.sample_provenance()[i].clone(),
-                    raw_header_lines: store_reader
-                        .export_sample_raw_header(i)
-                        .map(|s| s.to_vec()),
+                    raw_header_lines: store_reader.export_sample_raw_header(i),
                 })
                 .collect();
-            for s in &new_samples {
+            for s in &mut new_samples {
                 all_inputs.push(StoreSampleInput {
                     sample_name: s.sample_name.clone(),
                     provenance: s.provenance.clone(),
-                    raw_header_lines: s.raw_header_lines.clone(),
+                    raw_header_lines: s.raw_header_lines.take(),
                 });
             }
             Some((
@@ -3089,6 +3156,15 @@ fn run_store_merge_pipeline(
     } else {
         None
     };
+    let async_store_writer: Option<(AsyncStoreWriter, usize)> = store_writer
+        .map(|(sw, append_only_new)| -> Result<(AsyncStoreWriter, usize)> {
+            let sample_start = if append_only_new { num_store } else { 0 };
+            Ok((
+                AsyncStoreWriter::spawn(sw, ASYNC_STORE_WRITER_QUEUE_DEPTH)?,
+                sample_start,
+            ))
+        })
+        .transpose()?;
 
     let num_threads = rayon::current_num_threads().max(1);
     let max_batch_windows = compute_max_batch_windows(
@@ -3168,7 +3244,7 @@ fn run_store_merge_pipeline(
     let last_writer_timing = WriterTimingAtomics::default();
     let last_writer_timing_ref = &last_writer_timing;
 
-    let (loop_writer_secs, returned_store_writer) = std::thread::scope(|scope| -> Result<(f64, Option<(StoreWriter, bool)>)> {
+    let loop_writer_secs = std::thread::scope(|scope| -> Result<f64> {
         let mut batch_writer = {
             let writer_ref = &mut vcf_writer;
             let (tx, rx) = std::sync::mpsc::sync_channel::<WriteBatch>(ASYNC_WRITER_QUEUE_DEPTH);
@@ -3216,9 +3292,8 @@ fn run_store_merge_pipeline(
 
         let ingest_handle = std::thread::Builder::new()
             .name(String::from("globster-store-ing"))
-            .spawn_scoped(scope, move || -> Result<Option<(StoreWriter, bool)>> {
+            .spawn_scoped(scope, move || -> Result<()> {
                 let mut local_streams = new_streams;
-                let mut local_store_writer = store_writer;
 
                 for (batch_idx, batch_regions) in batches_ref.iter().enumerate() {
                     let t_ing = Instant::now();
@@ -3352,26 +3427,6 @@ fn run_store_merge_pipeline(
                         }
                     }
 
-                    if let Some((ref mut sw, append_only_new)) = local_store_writer {
-                        let slot_meta: Vec<(u16, u32, u32)> = slots
-                            .iter()
-                            .map(|s| {
-                                (
-                                    s.contig_id,
-                                    (s.win_start - 1) / window_size,
-                                    s.win_start,
-                                )
-                            })
-                            .collect();
-                        if append_only_new {
-                            let new_only: Vec<Vec<PackedWindowBuffer>> =
-                                table.iter().map(|row| row[num_store..].to_vec()).collect();
-                            sw.write_window_tiles(&slot_meta, &new_only)?;
-                        } else {
-                            sw.write_window_tiles(&slot_meta, &table)?;
-                        }
-                    }
-
                     let slot_has_variants: Vec<bool> = table
                         .iter()
                         .map(|row| row.iter().any(|b| !b.variants.is_empty()))
@@ -3391,10 +3446,11 @@ fn run_store_merge_pipeline(
                         break;
                     }
                 }
-                Ok(local_store_writer)
+                Ok(())
             })
             .context("failed spawning background store ingest thread")?;
 
+        let async_store_ref = async_store_writer.as_ref();
         let mut loop_res: Result<()> = Ok(());
         while let Ok(ingested) = rx_ingest.recv() {
             let StoreIngestedBatch {
@@ -3407,124 +3463,179 @@ fn run_store_merge_pipeline(
             } = ingested;
             ingest_parse_secs += ingest_secs;
 
-            let t_geno = Instant::now();
-            let per_slot_res: Result<Vec<Vec<(usize, EncodedWindowChunk)>>> =
-                if config.filter_config.id_mode == VariantIdMode::Sequential {
-                    let unified_slots: Vec<(Vec<PackedWindowBuffer>, Option<UnifiedWindow>)> = table
-                        .into_par_iter()
-                        .with_max_len(1)
-                        .enumerate()
-                        .map(|(slot_idx, sample_windows)| {
-                            let slot = &slots[slot_idx];
-                            if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
-                                return (sample_windows, None);
+            let seq_id_start = next_seq_id;
+            let ((store_encode_res, _store_enc_secs), (per_slot_res, new_seq_id, geno_secs)) =
+                rayon::join(
+                    || -> (Option<Result<_>>, f64) {
+                        let Some((st, sample_start)) = async_store_ref else {
+                            return (None, 0.0);
+                        };
+                        let t_st = Instant::now();
+                        let slot_meta: Vec<(u16, u32, u32)> = slots
+                            .iter()
+                            .map(|s| {
+                                (
+                                    s.contig_id,
+                                    (s.win_start - 1) / window_size,
+                                    s.win_start,
+                                )
+                            })
+                            .collect();
+                        let encoded = st.encoder().encode_window_tiles_slice(
+                            &slot_meta,
+                            &table,
+                            *sample_start,
+                        );
+                        (Some(encoded), t_st.elapsed().as_secs_f64())
+                    },
+                    || -> (Result<Vec<Vec<(usize, EncodedWindowChunk)>>>, u64, f64) {
+                        let t_geno = Instant::now();
+                        if config.filter_config.id_mode == VariantIdMode::Sequential {
+                            let unified_slots: Vec<Option<UnifiedWindow>> = table
+                                .par_iter()
+                                .with_max_len(1)
+                                .enumerate()
+                                .map(|(slot_idx, sample_windows)| {
+                                    let slot = &slots[slot_idx];
+                                    if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
+                                        return None;
+                                    }
+                                    Some(unify_window_sites_with_carriers(
+                                        sample_windows,
+                                        slot.win_start,
+                                        slot.win_end,
+                                        slot.win_targets.as_deref(),
+                                        Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                        config.filter_config.spanning_deletions,
+                                    ))
+                                })
+                                .collect();
+                            let mut cur_seq_id = seq_id_start;
+                            let mut slot_base_ids = Vec::with_capacity(slots.len());
+                            for u_opt in &unified_slots {
+                                slot_base_ids.push(cur_seq_id);
+                                if let Some(u) = u_opt {
+                                    cur_seq_id = cur_seq_id.saturating_add(u.sites.len() as u64);
+                                }
                             }
-                            let unified = unify_window_sites_with_carriers(
-                                &sample_windows,
-                                slot.win_start,
-                                slot.win_end,
-                                slot.win_targets.as_deref(),
-                                Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                config.filter_config.spanning_deletions,
-                            );
-                            (sample_windows, Some(unified))
-                        })
-                        .collect();
-                    let mut slot_base_ids = Vec::with_capacity(slots.len());
-                    for (_, u_opt) in &unified_slots {
-                        slot_base_ids.push(next_seq_id);
-                        if let Some(u) = u_opt {
-                            next_seq_id = next_seq_id.saturating_add(u.sites.len() as u64);
+                            let res = unified_slots
+                                .into_par_iter()
+                                .with_max_len(1)
+                                .enumerate()
+                                .map(|(slot_idx, u_opt)| {
+                                    let Some(unified) = u_opt else {
+                                        return Ok(Vec::new());
+                                    };
+                                    let total_sites = unified.sites.len();
+                                    if total_sites == 0 {
+                                        return Ok(Vec::new());
+                                    }
+                                    let slot = &slots[slot_idx];
+                                    let sample_windows = &table[slot_idx];
+                                    let chunk_size =
+                                        adaptive_site_par_chunk_size(sample_windows.len());
+                                    let num_chunks = total_sites.div_ceil(chunk_size);
+                                    (0..num_chunks)
+                                        .into_par_iter()
+                                        .map(|chunk_idx| {
+                                            let start = chunk_idx * chunk_size;
+                                            let end = (start + chunk_size).min(total_sites);
+                                            encode_site_slice_indexed_for_format(
+                                                slot.contig_id,
+                                                &slot.contig_name,
+                                                sample_windows,
+                                                &unified,
+                                                start,
+                                                end,
+                                                slot.win_end,
+                                                Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                                &config.filter_config,
+                                                &aggregator,
+                                                output_format,
+                                                config.io_config.compression_level,
+                                                slot_base_ids[slot_idx]
+                                                    .saturating_add(start as u64),
+                                            )
+                                        })
+                                        .collect::<Result<Vec<_>>>()
+                                })
+                                .collect();
+                            (res, cur_seq_id, t_geno.elapsed().as_secs_f64())
+                        } else {
+                            let res = table
+                                .par_iter()
+                                .with_max_len(1)
+                                .enumerate()
+                                .map(|(slot_idx, sample_windows)| {
+                                    let slot = &slots[slot_idx];
+                                    if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
+                                        return Ok(Vec::new());
+                                    }
+                                    let unified = unify_window_sites_with_carriers(
+                                        sample_windows,
+                                        slot.win_start,
+                                        slot.win_end,
+                                        slot.win_targets.as_deref(),
+                                        Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                        config.filter_config.spanning_deletions,
+                                    );
+                                    let total_sites = unified.sites.len();
+                                    if total_sites == 0 {
+                                        return Ok(Vec::new());
+                                    }
+                                    let chunk_size =
+                                        adaptive_site_par_chunk_size(sample_windows.len());
+                                    let num_chunks = total_sites.div_ceil(chunk_size);
+                                    (0..num_chunks)
+                                        .into_par_iter()
+                                        .map(|chunk_idx| {
+                                            let start = chunk_idx * chunk_size;
+                                            let end = (start + chunk_size).min(total_sites);
+                                            encode_site_slice_indexed_for_format(
+                                                slot.contig_id,
+                                                &slot.contig_name,
+                                                sample_windows,
+                                                &unified,
+                                                start,
+                                                end,
+                                                slot.win_end,
+                                                Some(&ploidy_contexts[slot.batch_contig_idx]),
+                                                &config.filter_config,
+                                                &aggregator,
+                                                output_format,
+                                                config.io_config.compression_level,
+                                                0,
+                                            )
+                                        })
+                                        .collect::<Result<Vec<_>>>()
+                                })
+                                .collect();
+                            (res, seq_id_start, t_geno.elapsed().as_secs_f64())
                         }
+                    },
+                );
+
+            drop(table);
+            next_seq_id = new_seq_id;
+            genotype_encode_secs += geno_secs;
+
+            if let (Some((st, _)), Some(enc_res)) = (async_store_ref, store_encode_res) {
+                match enc_res {
+                    Ok(batch_blob) => match st.send(batch_blob) {
+                        Ok((true, _, _, _)) => {}
+                        Ok((false, _, _, _)) => break,
+                        Err(e) => {
+                            loop_res = Err(e);
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        loop_res = Err(e);
+                        break;
                     }
-                    unified_slots
-                        .into_par_iter()
-                        .with_max_len(1)
-                        .enumerate()
-                        .map(|(slot_idx, (sample_windows, u_opt))| {
-                            let Some(unified) = u_opt else {
-                                return Ok(Vec::new());
-                            };
-                            let total_sites = unified.sites.len();
-                            if total_sites == 0 {
-                                return Ok(Vec::new());
-                            }
-                            let slot = &slots[slot_idx];
-                            let chunk_size = adaptive_site_par_chunk_size(sample_windows.len());
-                            let num_chunks = total_sites.div_ceil(chunk_size);
-                            (0..num_chunks)
-                                .into_par_iter()
-                                .map(|chunk_idx| {
-                                    let start = chunk_idx * chunk_size;
-                                    let end = (start + chunk_size).min(total_sites);
-                                    encode_site_slice_indexed_for_format(
-                                        slot.contig_id,
-                                        &slot.contig_name,
-                                        &sample_windows,
-                                        &unified,
-                                        start,
-                                        end,
-                                        slot.win_end,
-                                        Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                        &config.filter_config,
-                                        &aggregator,
-                                        output_format,
-                                        config.io_config.compression_level,
-                                        slot_base_ids[slot_idx].saturating_add(start as u64),
-                                    )
-                                })
-                                .collect::<Result<Vec<_>>>()
-                        })
-                        .collect()
-                } else {
-                    table
-                        .into_par_iter()
-                        .with_max_len(1)
-                        .enumerate()
-                        .map(|(slot_idx, sample_windows)| {
-                            let slot = &slots[slot_idx];
-                            if !slot_has_variants[slot_idx] || !slot.overlaps_targets {
-                                return Ok(Vec::new());
-                            }
-                            let unified = unify_window_sites_with_carriers(
-                                &sample_windows,
-                                slot.win_start,
-                                slot.win_end,
-                                slot.win_targets.as_deref(),
-                                Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                config.filter_config.spanning_deletions,
-                            );
-                            let total_sites = unified.sites.len();
-                            if total_sites == 0 {
-                                return Ok(Vec::new());
-                            }
-                            let chunk_size = adaptive_site_par_chunk_size(sample_windows.len());
-                            let num_chunks = total_sites.div_ceil(chunk_size);
-                            (0..num_chunks)
-                                .into_par_iter()
-                                .map(|chunk_idx| {
-                                    let start = chunk_idx * chunk_size;
-                                    let end = (start + chunk_size).min(total_sites);
-                                    encode_site_slice_indexed_for_format(
-                                        slot.contig_id,
-                                        &slot.contig_name,
-                                        &sample_windows,
-                                        &unified,
-                                        start,
-                                        end,
-                                        slot.win_end,
-                                        Some(&ploidy_contexts[slot.batch_contig_idx]),
-                                        &config.filter_config,
-                                        &aggregator,
-                                        output_format,
-                                        config.io_config.compression_level,
-                                        0,
-                                    )
-                                })
-                                .collect::<Result<Vec<_>>>()
-                        })
-                        .collect()
-                };
+                }
+            }
+
             let per_slot = match per_slot_res {
                 Ok(v) => v,
                 Err(e) => {
@@ -3532,7 +3643,6 @@ fn run_store_merge_pipeline(
                     break;
                 }
             };
-            genotype_encode_secs += t_geno.elapsed().as_secs_f64();
 
             let mut chunks = Vec::new();
             for (slot_idx, slot_chunks) in per_slot.into_iter().enumerate() {
@@ -3576,15 +3686,24 @@ fn run_store_merge_pipeline(
             .expect("background store ingest thread panicked");
         let writer_secs = writer_res?;
         loop_res?;
-        let sw_ret = ingest_res?;
-        Ok((writer_secs, sw_ret))
+        ingest_res?;
+        Ok(writer_secs)
     })?;
     write_index_secs += loop_writer_secs;
 
     let t_finish = Instant::now();
     let output_index_path = vcf_writer.finish_with_index()?;
-    if let Some((sw, _)) = returned_store_writer {
-        sw.finish()?;
+    if let Some((st, _)) = async_store_writer {
+        let (store_stats, store_wr_secs) = st.finish()?;
+        if config.verbose {
+            eprintln!(
+                "[globster] Wrote .glst store ({} batch(es), {} tile(s), {:.2} MiB, async_wr={:.2}s)",
+                store_stats.batches_written,
+                store_stats.tiles_written,
+                store_stats.bytes_written as f64 / (1024.0 * 1024.0),
+                store_wr_secs,
+            );
+        }
     }
     write_index_secs += t_finish.elapsed().as_secs_f64();
 
@@ -3778,13 +3897,13 @@ fn run_pvcf_update_pipeline(
     let output_format = vcf_writer.output_format();
     let aggregator = DefaultDeepVariantAggregator;
 
-    let mut store_writer: Option<StoreWriter> = if let Some(ref write_path) = config.write_store {
+    let store_writer: Option<StoreWriter> = if let Some(ref write_path) = config.write_store {
         let new_inputs: Vec<StoreSampleInput> = new_samples
-            .iter()
+            .iter_mut()
             .map(|s| StoreSampleInput {
                 sample_name: s.sample_name.clone(),
                 provenance: s.provenance.clone(),
-                raw_header_lines: s.raw_header_lines.clone(),
+                raw_header_lines: s.raw_header_lines.take(),
             })
             .collect();
         if let Some(ref store_path) = config.input_store
@@ -3856,6 +3975,9 @@ fn run_pvcf_update_pipeline(
     } else {
         None
     };
+    let async_store_writer: Option<AsyncStoreWriter> = store_writer
+        .map(|sw| AsyncStoreWriter::spawn(sw, ASYNC_STORE_WRITER_QUEUE_DEPTH))
+        .transpose()?;
 
     let wants_new_stream = !new_samples.is_empty()
         && config.target_regions.is_none()
@@ -4042,7 +4164,7 @@ fn run_pvcf_update_pipeline(
                 }
             }
         }
-        if let Some(ref mut sw) = store_writer {
+        if let Some(ref st) = async_store_writer {
             let slot_meta: Vec<(u16, u32, u32)> = (0..num_windows)
                 .map(|w_idx| {
                     let win_id = start_win + (w_idx as u32);
@@ -4050,7 +4172,13 @@ fn run_pvcf_update_pipeline(
                     (region.contig_id, win_id, ws)
                 })
                 .collect();
-            sw.write_window_tiles(&slot_meta, &new_window_buffers)?;
+            let batch_blob = st
+                .encoder()
+                .encode_window_tiles(&slot_meta, &new_window_buffers)?;
+            let (ok, _, _, _) = st.send(batch_blob)?;
+            if !ok {
+                break;
+            }
         }
         ingest_parse_secs += t_ingest.elapsed().as_secs_f64();
 
@@ -4327,14 +4455,15 @@ fn run_pvcf_update_pipeline(
     }
     let t_finish = Instant::now();
     let output_index_path = vcf_writer.finish_with_index()?;
-    if let Some(sw) = store_writer {
-        let store_stats = sw.finish()?;
+    if let Some(st) = async_store_writer {
+        let (store_stats, store_wr_secs) = st.finish()?;
         if config.verbose {
             eprintln!(
-                "[globster] Wrote .glst store ({} batch(es), {} tile(s), {:.2} MiB)",
+                "[globster] Wrote .glst store ({} batch(es), {} tile(s), {:.2} MiB, async_wr={:.2}s)",
                 store_stats.batches_written,
                 store_stats.tiles_written,
                 store_stats.bytes_written as f64 / (1024.0 * 1024.0),
+                store_wr_secs,
             );
         }
     }
