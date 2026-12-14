@@ -26,7 +26,7 @@ pub const GLST_FORMAT_NAME: &str = "ornatus";
 pub const GLST_MAGIC: &[u8; 16] = b"GLST:ornatus\0\0\0\0";
 pub const GLST_END_MAGIC: &[u8; 8] = b"ornatus!";
 pub const DEFAULT_STORE_BATCH_SIZE: usize = 256;
-pub const DEFAULT_STORE_COMPRESSION_LEVEL: u8 = 4;
+pub const DEFAULT_STORE_COMPRESSION_LEVEL: u8 = 2;
 
 const STORE_VERSION: u16 = 1;
 const PREAMBLE_SIZE: usize = 32;
@@ -36,13 +36,32 @@ const TRAILER_SIZE: usize = 32;
 const FLAG_HAS_RAW_HEADERS: u8 = 1 << 0;
 const FLAG_EXTERNAL_INDEX: u8 = 1 << 1;
 
-pub const ASYNC_STORE_WRITER_QUEUE_DEPTH: usize = 2;
+pub const ASYNC_STORE_WRITER_QUEUE_DEPTH: usize = 6;
+const STORE_READ_COALESCE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const STORE_DEEP_SWEEP_INTERVAL: u64 = 1024 * 1024 * 1024;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const STORE_READ_COALESCE_GAP: u64 = 4096;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const STORE_PAGE_ALIGN: u64 = 4096;
+
+#[inline]
+pub fn recommended_store_writer_queue_depth(memory_budget_bytes: Option<u64>) -> usize {
+    if memory_budget_bytes.is_some_and(|b| b < 16 * 1024 * 1024 * 1024) {
+        2
+    } else {
+        ASYNC_STORE_WRITER_QUEUE_DEPTH
+    }
+}
+
+#[inline]
+pub fn recommended_store_prefetch_depth(memory_budget_bytes: Option<u64>) -> usize {
+    if memory_budget_bytes.is_some_and(|b| b < 8 * 1024 * 1024 * 1024) {
+        1
+    } else {
+        2
+    }
+}
 
 pub fn external_index_path(path: &Path) -> PathBuf {
     let mut os: OsString = path.as_os_str().to_os_string();
@@ -2276,6 +2295,29 @@ impl AsyncStoreWriter {
 // StoreReader
 // ---------------------------------------------------------------------------
 
+struct CoalescedReadChunk {
+    file_offset: u64,
+    byte_len: usize,
+    /// `(job_idx, offset_in_chunk, compressed_len)`
+    slices: Vec<(usize, usize, usize)>,
+}
+
+pub struct PlannedRegionTiles {
+    region: MacroRegion,
+    window_size: u32,
+    first_tile: u32,
+    aligned_same_size: bool,
+    jobs: Vec<(usize, u32, TileIndexEntry)>,
+    chunks: Vec<CoalescedReadChunk>,
+}
+
+pub struct PrefetchedRegionTiles {
+    plan: PlannedRegionTiles,
+    chunk_bufs: Vec<Vec<u8>>,
+    pub read_bytes: u64,
+    pub read_calls: usize,
+}
+
 struct OpenBatch {
     num_samples: usize,
     codec: StoreCodec,
@@ -2623,31 +2665,31 @@ impl StoreReader {
         Some(lines)
     }
 
-    /// Reads all windows in `region` (with caller-requested `window_size`) for `sample_map`
-    /// (`(store_sample_idx, output_slot)` pairs) into `out[w_idx][output_slot]`.
-    pub fn read_macro_region_windows(
+    /// Plans coalesced contiguous `.glst` tile read chunks for `region`.
+    pub fn plan_region_tiles(
         &self,
         region: &MacroRegion,
         window_size: u32,
         sample_map: &[(usize, usize)],
-        total_out_samples: usize,
-    ) -> Result<Vec<Vec<PackedWindowBuffer>>> {
+    ) -> PlannedRegionTiles {
         let (start_win, end_win) = region.window_id_range();
         let num_windows = (end_win - start_win + 1) as usize;
-        let mut out: Vec<Vec<PackedWindowBuffer>> = (0..num_windows)
-            .map(|_| vec![PackedWindowBuffer::new(); total_out_samples])
-            .collect();
-        if sample_map.is_empty() || num_windows == 0 {
-            return Ok(out);
-        }
-
         let tile_size = self.tile_size;
         let first_tile = (region.start - 1) / tile_size;
         let last_tile = (region.end - 1) / tile_size;
         let aligned_same_size = window_size == tile_size && ((region.start - 1) % tile_size == 0);
+        if sample_map.is_empty() || num_windows == 0 {
+            return PlannedRegionTiles {
+                region: region.clone(),
+                window_size,
+                first_tile,
+                aligned_same_size,
+                jobs: Vec::new(),
+                chunks: Vec::new(),
+            };
+        }
 
         let batch_to_slots = self.group_sample_map_by_batch(sample_map);
-
         let mut jobs: Vec<(usize, u32, TileIndexEntry)> = batch_to_slots
             .iter()
             .enumerate()
@@ -2667,20 +2709,143 @@ impl StoreReader {
             })
             .collect();
         jobs.sort_unstable_by_key(|j| j.2.file_offset);
-        let evict_spans: Vec<(u64, u32)> = jobs
+
+        let mut chunks: Vec<CoalescedReadChunk> = Vec::new();
+        for (job_idx, &(_, _, entry)) in jobs.iter().enumerate() {
+            let len = entry.compressed_len as usize;
+            if len == 0 {
+                continue;
+            }
+            let off = entry.file_offset;
+            let append_to_last = if let Some(last) = chunks.last() {
+                off == last.file_offset + last.byte_len as u64
+                    && (last.byte_len as u64 + len as u64) <= STORE_READ_COALESCE_MAX_BYTES
+            } else {
+                false
+            };
+            if append_to_last {
+                let last = chunks.last_mut().unwrap();
+                let rel_off = last.byte_len;
+                last.byte_len += len;
+                last.slices.push((job_idx, rel_off, len));
+            } else {
+                chunks.push(CoalescedReadChunk {
+                    file_offset: off,
+                    byte_len: len,
+                    slices: vec![(job_idx, 0, len)],
+                });
+            }
+        }
+
+        PlannedRegionTiles {
+            region: region.clone(),
+            window_size,
+            first_tile,
+            aligned_same_size,
+            jobs,
+            chunks,
+        }
+    }
+
+    /// Executes coalesced parallel `pread` calls for `plan` (optionally on `io_pool`)
+    /// and evicts clean interior 4 KiB read pages on Linux.
+    pub fn read_planned_region_tiles(
+        &self,
+        plan: PlannedRegionTiles,
+        io_pool: Option<&rayon::ThreadPool>,
+    ) -> Result<PrefetchedRegionTiles> {
+        if plan.chunks.is_empty() {
+            return Ok(PrefetchedRegionTiles {
+                plan,
+                chunk_bufs: Vec::new(),
+                read_bytes: 0,
+                read_calls: 0,
+            });
+        }
+
+        let read_all = || -> Result<Vec<Vec<u8>>> {
+            plan.chunks
+                .par_iter()
+                .with_max_len(1)
+                .map(|chunk| {
+                    let mut buf = vec![0u8; chunk.byte_len];
+                    pread_exact(&self.file, chunk.file_offset, &mut buf)?;
+                    Ok(buf)
+                })
+                .collect()
+        };
+        let chunk_bufs = match io_pool {
+            Some(pool) => pool.install(read_all)?,
+            None => read_all()?,
+        };
+
+        let evict_spans: Vec<(u64, u32)> = plan
+            .jobs
             .iter()
             .map(|j| (j.2.file_offset, j.2.compressed_len))
             .collect();
+        evict_read_tile_ranges(&self.file, &evict_spans);
 
-        let decoded_tiles: Vec<(usize, u32, Vec<PackedWindowBuffer>)> = jobs
+        let read_bytes: u64 = plan.chunks.iter().map(|c| c.byte_len as u64).sum();
+        let read_calls = plan.chunks.len();
+        Ok(PrefetchedRegionTiles {
+            plan,
+            chunk_bufs,
+            read_bytes,
+            read_calls,
+        })
+    }
+
+    /// Parallel-decodes `prefetched` tiles directly into caller-owned `table_slice`
+    /// (`table_slice[w_idx][out_s]`).
+    pub fn decode_prefetched_into_table(
+        &self,
+        prefetched: PrefetchedRegionTiles,
+        sample_map: &[(usize, usize)],
+        table_slice: &mut [Vec<PackedWindowBuffer>],
+    ) -> Result<()> {
+        let PrefetchedRegionTiles {
+            plan, chunk_bufs, ..
+        } = prefetched;
+        let (start_win, end_win) = plan.region.window_id_range();
+        let num_windows = (end_win - start_win + 1) as usize;
+        if sample_map.is_empty() || num_windows == 0 || plan.jobs.is_empty() {
+            return Ok(());
+        }
+        if table_slice.len() < num_windows {
+            bail!(
+                "decode_prefetched_into_table slice len {} < region windows {}",
+                table_slice.len(),
+                num_windows
+            );
+        }
+
+        let tile_size = self.tile_size;
+        let first_tile = plan.first_tile;
+        let aligned_same_size = plan.aligned_same_size;
+        let window_size = plan.window_size;
+        let region = plan.region;
+        let batch_to_slots = self.group_sample_map_by_batch(sample_map);
+
+        let mut job_slices = vec![(0usize, 0usize, 0usize); plan.jobs.len()];
+        for (chunk_idx, chunk) in plan.chunks.iter().enumerate() {
+            for &(job_idx, rel_off, len) in &chunk.slices {
+                job_slices[job_idx] = (chunk_idx, rel_off, len);
+            }
+        }
+
+        let decoded_tiles: Vec<(usize, u32, Vec<PackedWindowBuffer>)> = plan
+            .jobs
             .into_par_iter()
-            .map(|(b_idx, tile_id, entry)| -> Result<(usize, u32, Vec<PackedWindowBuffer>)> {
+            .with_max_len(1)
+            .enumerate()
+            .map(|(job_idx, (b_idx, tile_id, _entry))| -> Result<(usize, u32, Vec<PackedWindowBuffer>)> {
+                let (chunk_idx, rel_off, len) = job_slices[job_idx];
+                let blob = &chunk_bufs[chunk_idx][rel_off..rel_off + len];
                 let batch = &self.batches[b_idx];
-                let mut blob = vec![0u8; entry.compressed_len as usize];
-                pread_exact(&self.file, entry.file_offset, &mut blob)?;
                 let tile_start = tile_id * tile_size + 1;
                 let bufs = decode_tile_blob(
-                    &blob,
+                    blob,
                     batch.num_samples,
                     tile_start,
                     batch.codec,
@@ -2689,7 +2854,6 @@ impl StoreReader {
                 Ok((b_idx, tile_id, bufs))
             })
             .collect::<Result<Vec<_>>>()?;
-        evict_read_tile_ranges(&self.file, &evict_spans);
 
         if aligned_same_size {
             for (b_idx, tile_id, mut bufs) in decoded_tiles {
@@ -2707,10 +2871,10 @@ impl StoreReader {
                         buf.variants
                             .retain(|v| v.pos <= w_end && v.end_pos() >= w_start);
                     }
-                    out[w_idx][out_s] = buf;
+                    table_slice[w_idx][out_s] = buf;
                 }
             }
-            return Ok(out);
+            return Ok(());
         }
 
         // General re-windowing path (window_size != tile_size or unaligned region.start)
@@ -2744,12 +2908,36 @@ impl StoreReader {
                 }
                 for (w_id, win_buf) in packer.into_non_empty_windows() {
                     if w_id >= start_win && w_id <= end_win {
-                        out[(w_id - start_win) as usize][out_s] = win_buf;
+                        table_slice[(w_id - start_win) as usize][out_s] = win_buf;
                     }
                 }
             }
         }
 
+        Ok(())
+    }
+
+    /// Reads all windows in `region` (with caller-requested `window_size`) for `sample_map`
+    /// (`(store_sample_idx, output_slot)` pairs) into `out[w_idx][output_slot]`.
+    pub fn read_macro_region_windows(
+        &self,
+        region: &MacroRegion,
+        window_size: u32,
+        sample_map: &[(usize, usize)],
+        total_out_samples: usize,
+    ) -> Result<Vec<Vec<PackedWindowBuffer>>> {
+        let (start_win, end_win) = region.window_id_range();
+        let num_windows = (end_win - start_win + 1) as usize;
+        let mut out: Vec<Vec<PackedWindowBuffer>> = (0..num_windows)
+            .map(|_| vec![PackedWindowBuffer::new(); total_out_samples])
+            .collect();
+        if sample_map.is_empty() || num_windows == 0 {
+            return Ok(out);
+        }
+
+        let plan = self.plan_region_tiles(region, window_size, sample_map);
+        let prefetched = self.read_planned_region_tiles(plan, None)?;
+        self.decode_prefetched_into_table(prefetched, sample_map, &mut out)?;
         Ok(out)
     }
 
@@ -2834,6 +3022,7 @@ impl StoreReader {
 
         let decoded: Vec<(usize, u32, Vec<PackedWindowBuffer>)> = jobs
             .into_par_iter()
+            .with_max_len(1)
             .map(
                 |(b_idx, tile_id, entry, ivs)| -> Result<(usize, u32, Vec<PackedWindowBuffer>)> {
                     let batch = &self.batches[b_idx];
@@ -3380,5 +3569,101 @@ mod tests {
             coalesce_evict_ranges(&spans),
             vec![(4096, 8192), (40960, 16384)]
         );
+    }
+
+    #[test]
+    fn test_coalesced_prefetch_and_decode_into_table_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join("prefetch.glst");
+        let contigs = vec![
+            ContigInfo {
+                id: 0,
+                name: "chr1".to_string(),
+                length: Some(300_000),
+            },
+            ContigInfo {
+                id: 1,
+                name: "chr2".to_string(),
+                length: Some(200_000),
+            },
+        ];
+        let s_inputs = vec![
+            make_sample_input("S0", "1.10.0", false),
+            make_sample_input("S1", "1.10.0", false),
+            make_sample_input("S2", "1.10.0", false),
+        ];
+        let opts = StoreOptions {
+            batch_size: 2, // 2 contiguous interleaved batches per window
+            compression_level: 2,
+            include_raw_headers: false,
+            external_index: false,
+        };
+        let mut w = StoreWriter::create(&store_path, &contigs, &s_inputs, 100_000, opts).unwrap();
+        let row0 = vec![
+            sample_window_fixture(1),
+            sample_window_fixture(2),
+            sample_window_fixture(3),
+        ];
+        let mut row1 = row0.clone();
+        for buf in &mut row1 {
+            for rb in &mut buf.ref_blocks {
+                rb.start += 100_000;
+                rb.end += 100_000;
+            }
+            for v in &mut buf.variants {
+                v.pos += 100_000;
+            }
+        }
+        w.write_window_tiles(
+            &[(0, 0, 1), (0, 1, 100_001), (1, 0, 1)],
+            &[row0.clone(), row1.clone(), row0.clone()],
+        )
+        .unwrap();
+        w.finish().unwrap();
+
+        let reader = StoreReader::open(&store_path).unwrap();
+        let io_pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let smap: Vec<(usize, usize)> = (0..3).map(|i| (i, i)).collect();
+
+        for (win_sz, c_name, cid, end) in [
+            (100_000, "chr1", 0u16, 200_000u32),
+            (50_000, "chr1", 0u16, 200_000u32),
+            (200_000, "chr1", 0u16, 200_000u32),
+            (100_000, "chr2", 1u16, 100_000u32),
+        ] {
+            let reg = MacroRegion {
+                contig_id: cid,
+                contig_name: c_name.to_string(),
+                start: 1,
+                end,
+                window_size: win_sz,
+                target_intervals: None,
+            };
+            let plan = reader.plan_region_tiles(&reg, win_sz, &smap);
+            assert!(
+                !plan.chunks.is_empty() && plan.chunks.len() <= plan.jobs.len(),
+                "expected contiguous coalescing (chunks={}, jobs={})",
+                plan.chunks.len(),
+                plan.jobs.len()
+            );
+            let pf = reader
+                .read_planned_region_tiles(plan, Some(&io_pool))
+                .unwrap();
+            let (sw, ew) = reg.window_id_range();
+            let n_win = (ew - sw + 1) as usize;
+            let mut table: Vec<Vec<PackedWindowBuffer>> = (0..n_win)
+                .map(|_| vec![PackedWindowBuffer::new(); 4]) // 3 store + 1 extra sample slot
+                .collect();
+            reader
+                .decode_prefetched_into_table(pf, &smap, &mut table)
+                .unwrap();
+
+            let expected = reader
+                .read_macro_region_windows(&reg, win_sz, &smap, 3)
+                .unwrap();
+            for w_idx in 0..n_win {
+                assert_eq!(&table[w_idx][..3], &expected[w_idx][..]);
+            }
+        }
     }
 }

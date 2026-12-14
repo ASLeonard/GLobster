@@ -261,7 +261,7 @@ struct Cli {
     #[arg(long = "store-batch-size", default_value_t = DEFAULT_STORE_BATCH_SIZE, value_name = "N")]
     store_batch_size: usize,
 
-    /// Compression level for `.glst` store payloads (0 = uncompressed raw, 1..=9 = DEFLATE, default: 4).
+    /// Compression level for `.glst` store payloads (0 = uncompressed raw, 1..=9 = DEFLATE, default: 2).
     #[arg(
         long = "store-compression-level",
         default_value_t = DEFAULT_STORE_COMPRESSION_LEVEL,
