@@ -40,7 +40,7 @@ use crate::parser::{
     parse_ad_slice, parse_f32_fast, parse_filter_status, parse_gt, parse_pl_slice,
     parse_u8_clamped, parse_u16_clamped, parse_u32_fast, parse_vaf_slice,
 };
-use crate::pl::{allele_matches_padded, diploid_pl_index};
+use crate::pl::{allele_deletes_pos, allele_matches_padded, diploid_pl_index};
 use crate::ploidy::{ContigPloidyContext, EffectivePloidy};
 use crate::schema::{
     AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_EXACT_SITE_ONLY,
@@ -2714,11 +2714,22 @@ pub fn synthesize_existing_sample_window_buffer(
             call.gt.iter().any(|g| g.index() == Some(si))
         });
 
-        // Omit redundant downstream `*`-only records (`0/*`, `*/*`, `*`) when an upstream
-        // deletion already present in `buf.variants` spans `rec.site.pos`, preventing double
-        // `*` injection during dirty-interval re-genotyping.
-        if has_called_star && !has_called_non_star_alt {
-            let covered_by_upstream_del = buf.variants.iter().any(|v| {
+        let is_missing_gt_call =
+            call.gt[0].is_missing() || (!call.is_haploid() && call.gt[1].is_missing());
+
+        // Omit redundant downstream `*`-only records (`0/*`, `*/*`, `*`) when they start
+        // before `win_start` (cannot emit in `[win_start, win_end]` and cannot act as an
+        // upstream deletion) or when the active (latest) upstream deletion in `buf.variants`
+        // spans `rec.site.pos` and reproduces this record's phasing/PS. Otherwise keep the
+        // record (compacted to 1-bp `ref_allele` below so it cannot spill downstream);
+        // `merge_compound_het_spanning_del` guards against double `*` injection via
+        // `existing_star_count >= del_hap_count.max(1)`.
+        let is_star_only = has_called_star && !has_called_non_star_alt;
+        if is_star_only {
+            if rec.site.pos < win_start {
+                continue;
+            }
+            let active_upstream_del = buf.variants.iter().rev().find(|v| {
                 v.pos < rec.site.pos
                     && v.end_pos() >= rec.site.pos
                     && has_called_spanning_deletion(
@@ -2731,13 +2742,44 @@ pub fn synthesize_existing_sample_window_buffer(
                         },
                     )
             });
-            if covered_by_upstream_del {
-                continue;
+            if let Some(up) = active_upstream_del {
+                let up_hap_deletes = |g: GenotypeAllele| -> bool {
+                    g.index().is_some_and(|idx| {
+                        idx >= 1
+                            && up.alt_alleles.get(idx - 1).is_some_and(|a| {
+                                allele_deletes_pos(up.pos, &up.ref_allele, a, rec.site.pos)
+                            })
+                    })
+                };
+                let up_has_missing =
+                    up.gt[0].is_missing() || (!up.is_haploid() && up.gt[1].is_missing());
+                let preserves_phase = if is_missing_gt_call || up_has_missing {
+                    false
+                } else if !call.phased {
+                    let up_del_count = usize::from(up_hap_deletes(up.gt[0]))
+                        + usize::from(!up.is_haploid() && up_hap_deletes(up.gt[1]));
+                    let star_count = call
+                        .gt
+                        .iter()
+                        .filter(|g| g.index() == star_idx)
+                        .count();
+                    !up.phased
+                        && call.is_haploid() == up.is_haploid()
+                        && up_del_count == star_count
+                } else {
+                    up.phased
+                        && up.ps == call.ps
+                        && !call.is_haploid()
+                        && !up.is_haploid()
+                        && up_hap_deletes(up.gt[0]) == (call.gt[0].index() == star_idx)
+                        && up_hap_deletes(up.gt[1]) == (call.gt[1].index() == star_idx)
+                };
+                if preserves_phase {
+                    continue;
+                }
             }
         }
 
-        let is_missing_gt_call =
-            call.gt[0].is_missing() || (!call.is_haploid() && call.gt[1].is_missing());
         // A multi-base `./.` record from an earlier window (`pos < win_start`) can never match
         // a site inside `[win_start, win_end]` and must not poison `0/0` sites after clamping.
         if is_missing_gt_call
@@ -2858,19 +2900,74 @@ pub fn synthesize_existing_sample_window_buffer(
                 }
             }
 
+            let (ref_allele, alt_alleles, gt, ad, vaf, pl) = if is_star_only
+                && let Some(si) = star_idx
+            {
+                // Compact kept `*`-only records to 1-bp `ref_allele` + single `*` ALT so
+                // `end_pos() == pos` and `variant_to_ref_block` can never fabricate `0|0`
+                // calls at downstream sites beyond the upstream deletion's span.
+                let mut compact_gt = call.gt;
+                for g in &mut compact_gt {
+                    if g.index() == Some(si) {
+                        *g = GenotypeAllele::allele(1);
+                    }
+                }
+                let compact_ad = if call.ad.len() > si {
+                    smallvec::smallvec![call.ad[0], call.ad[si]]
+                } else {
+                    smallvec::SmallVec::new()
+                };
+                let compact_vaf = if call.vaf.len() >= si {
+                    smallvec::smallvec![call.vaf[si - 1]]
+                } else {
+                    smallvec::SmallVec::new()
+                };
+                let non_ref = k + 1;
+                let compact_pl = if call.is_haploid() && pl.len() > non_ref {
+                    smallvec::smallvec![pl[0], pl[si], pl[non_ref]]
+                } else if !call.is_haploid() && pl.len() > diploid_pl_index(non_ref, non_ref) {
+                    smallvec::smallvec![
+                        pl[diploid_pl_index(0, 0)],
+                        pl[diploid_pl_index(0, si)],
+                        pl[diploid_pl_index(si, si)],
+                        pl[diploid_pl_index(0, non_ref)],
+                        pl[diploid_pl_index(si, non_ref)],
+                        pl[diploid_pl_index(non_ref, non_ref)],
+                    ]
+                } else {
+                    smallvec::SmallVec::new()
+                };
+                (
+                    AlleleBytes::from_slice(&rec.site.ref_allele[..1]),
+                    smallvec::smallvec![AlleleBytes::from_slice(b"*")],
+                    compact_gt,
+                    compact_ad,
+                    compact_vaf,
+                    compact_pl,
+                )
+            } else {
+                (
+                    rec.site.ref_allele.clone(),
+                    rec.site.alt_alleles.iter().cloned().collect(),
+                    call.gt,
+                    call.ad.clone(),
+                    call.vaf.clone(),
+                    pl,
+                )
+            };
             buf.variants.push(VariantRecord {
                 pos: rec.site.pos,
                 qual: if has_called_alt { rec.site.qual } else { 0.0 },
                 filter: call.ft.unwrap_or(FilterStatus::Pass),
-                ref_allele: rec.site.ref_allele.clone(),
-                alt_alleles: rec.site.alt_alleles.iter().cloned().collect(),
-                gt: call.gt,
+                ref_allele,
+                alt_alleles,
+                gt,
                 phased: call.phased,
                 gq: call.gq.unwrap_or(0),
                 dp: call.dp.unwrap_or(0),
                 min_dp: call.min_dp,
-                ad: call.ad.clone(),
-                vaf: call.vaf.clone(),
+                ad,
+                vaf,
                 pl,
                 ps: call.ps,
             });
@@ -4616,6 +4713,261 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=3010\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
         .expect("downstream 4001 must resolve to 0/0");
         assert!(!agg.is_missing(), "multi-base ./. with AD at 4000 must not poison 0/0 at 4001");
         assert_eq!(agg.gq, 27);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_pvcf_preserves_phased_spanning_deletion_ps_under_unphased_compound_het() -> Result<()> {
+        use crate::{MergeConfig, PloidyConfig, run_merge_pipeline};
+        use noodles::bgzf;
+        use std::io::Read as _;
+
+        // Mirrors real PacBio Revio locus (HG02056 chr20:2077587/2077608/2077610):
+        // - S1 has an unphased deletion at 1000..=1015 (`0/1`) overlapping a phased deletion
+        //   at 1010..=1025 (`1|0`, `PS=900`).
+        // - In the base pVCF, 1010 becomes an unphased compound het (`1/*` without PS), while
+        //   downstream site 1012 inherits `*|0` with `PS=900` from S1's phased deletion at 1010.
+        // - When S3 adds a new ALT at 1012 (making the interval dirty in `--pVCF` Strategy 3),
+        //   S1 at 1012 must preserve `*|0` and `PS=900` (and must not double-inject `*/*`).
+        let dir = tempdir()?;
+        let s1_path = dir.path().join("S1.g.vcf.gz");
+        let s2_path = dir.path().join("S2.g.vcf.gz");
+        let s3_path = dir.path().join("S3.g.vcf.gz");
+
+        let ref16 = "CATATATATATATATA"; // 1000..=1015
+        let ref16_b = "ATATATATATATATAT"; // 1010..=1025
+        let s1_vcf = format!(
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=100000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t900\t.\tN\t<*>\t0\t.\tEND=999\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
+chr1\t1000\t.\t{ref16}\tC,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:40:24:12,12,0:0.5,0:400,0,420,450,470,990
+chr1\t1001\t.\tN\t<*>\t0\t.\tEND=1009\tGT:GQ:DP:MIN_DP:PL\t0/0:45:20:20:0,45,450
+chr1\t1010\t.\t{ref16_b}\tA,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL:PS\t1|0:35:16:8,8,0:0.5,0:350,0,380,400,420,990:900
+chr1\t1011\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:45:20:20:0,45,450
+"
+        );
+        let s2_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=100000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2
+chr1\t900\t.\tN\t<*>\t0\t.\tEND=1011\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
+chr1\t1012\t.\tA\tG,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:28:14,14,0:0.5,0:450,0,480,500,520,990
+chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
+";
+        let s3_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=100000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS3
+chr1\t900\t.\tN\t<*>\t0\t.\tEND=1011\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
+chr1\t1012\t.\tA\tT,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:28:14,14,0:0.5,0:450,0,480,500,520,990
+chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
+";
+        write_indexed_gvcf_from_str(&s1_path, &s1_vcf)?;
+        write_indexed_gvcf_from_str(&s2_path, s2_vcf)?;
+        write_indexed_gvcf_from_str(&s3_path, s3_vcf)?;
+
+        for local_alleles in [false, true] {
+            let tag = if local_alleles { "v45" } else { "v42" };
+            let make_cfg = |gvcfs: Vec<std::path::PathBuf>, out: std::path::PathBuf, base: Option<std::path::PathBuf>| {
+                MergeConfig {
+                    input_gvcfs: gvcfs,
+                    output_vcf: out,
+                    base_pvcf: base,
+                    index_format: OutputIndexFormat::Tbi,
+                    target_regions: None,
+                    ploidy_config: PloidyConfig::new(),
+                    filter_config: FilterConfig {
+                        local_alleles,
+                        ..FilterConfig::default()
+                    },
+                    macro_region_size: 100_000_000,
+                    window_size: 100_000,
+                    memory_budget_bytes: None,
+                    verbose: false,
+                    io_config: crate::IoConfig::default(),
+                    ..MergeConfig::default()
+                }
+            };
+
+            let batch_out = dir.path().join(format!("batch_{tag}.vcf.gz"));
+            let base_out = dir.path().join(format!("base_{tag}.vcf.gz"));
+            let inc_out = dir.path().join(format!("inc_{tag}.vcf.gz"));
+            run_merge_pipeline(&make_cfg(vec![s1_path.clone(), s2_path.clone(), s3_path.clone()], batch_out.clone(), None))?;
+            run_merge_pipeline(&make_cfg(vec![s1_path.clone(), s2_path.clone()], base_out.clone(), None))?;
+            run_merge_pipeline(&make_cfg(vec![s3_path.clone()], inc_out.clone(), Some(base_out)))?;
+
+            type S1SiteSummary = (String, String, Option<String>, Option<String>, Option<String>);
+            let read_s1_site = |path: &Path, target_pos: &str| -> Result<S1SiteSummary> {
+                let mut text = String::new();
+                bgzf::io::Reader::new(File::open(path)?).read_to_string(&mut text)?;
+                for line in text.lines().filter(|l| !l.starts_with('#')) {
+                    let f: Vec<&str> = line.split('\t').collect();
+                    if f[1] == target_pos {
+                        let fmt_keys: Vec<&str> = f[8].split(':').collect();
+                        let vals: Vec<&str> = f[9].split(':').collect();
+                        let get_field = |key: &str| {
+                            fmt_keys
+                                .iter()
+                                .position(|&k| k == key)
+                                .and_then(|i| vals.get(i))
+                                .map(|v| (*v).to_string())
+                        };
+                        return Ok((
+                            f[4].to_string(),
+                            vals[0].to_string(),
+                            get_field("PS"),
+                            get_field("GQ"),
+                            get_field("DP"),
+                        ));
+                    }
+                }
+                anyhow::bail!("site {target_pos} missing in {}", path.display())
+            };
+
+            let batch_1012 = read_s1_site(&batch_out, "1012")?;
+            let inc_1012 = read_s1_site(&inc_out, "1012")?;
+            assert_eq!(inc_1012.0, "G,T,*", "local_alleles={local_alleles}: ALT must be G,T,*");
+            assert_eq!(inc_1012.1, "3|0", "local_alleles={local_alleles}: S1 GT must stay phased *|0");
+            assert_eq!(inc_1012.2.as_deref(), Some("900"), "local_alleles={local_alleles}: S1 PS must stay 900");
+            assert_eq!(inc_1012, batch_1012, "local_alleles={local_alleles}: incremental site 1012 must match batch");
+        }
+
+        // Unit check: a kept multi-base `*`-only record is compacted to 1-bp (`end_pos == pos`)
+        // so it cannot fabricate `0|0` over downstream gaps, and one starting before `win_start`
+        // is skipped.
+        let mut star_cols = SampleColumns::with_capacity(1, 2);
+        star_cols.push_ref(&SampleGenotypeCall {
+            gt: [GenotypeAllele::allele(2), GenotypeAllele::REF],
+            phased: true,
+            ft: Some(FilterStatus::Pass),
+            gq: Some(35),
+            dp: Some(16),
+            min_dp: None,
+            laa: smallvec![],
+            ad: smallvec![8, 0, 8],
+            vaf: smallvec![0.0, 0.5],
+            pl: smallvec![350, 400, 990, 0, 420, 380],
+            ps: Some(900),
+            rnc: [NoCallReason::None; 2],
+        });
+        let mk_star_rec = |pos: u32| MergedSiteRecord {
+            site: UnifiedSite {
+                pos,
+                ref_allele: smallvec![b'A', b'T', b'G', b'C', b'G'],
+                alt_alleles: smallvec![smallvec![b'A'], smallvec![b'*']],
+                uncalled_alts: smallvec![],
+                qual: 50.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 1,
+            info_an: 2,
+            info_ac: smallvec![0, 1],
+            info_af: smallvec![0.0, 0.5],
+            info_aq: smallvec![0, 350],
+            info_dp: 16,
+            rich_info: RichInfoFields::default(),
+            samples: star_cols.clone(),
+        };
+        let buf_in = synthesize_existing_sample_window_buffer(&[mk_star_rec(1012)], &[], 0, 1000, 2000);
+        assert_eq!(buf_in.variants.len(), 1);
+        assert_eq!(buf_in.variants[0].end_pos(), 1012, "kept *-only record must be 1-bp");
+        assert_eq!(buf_in.variants[0].gt, [GenotypeAllele::allele(1), GenotypeAllele::REF]);
+        assert_eq!(buf_in.variants[0].ps, Some(900));
+        assert_eq!(buf_in.variants[0].ad.as_slice(), &[8, 8]);
+        assert_eq!(buf_in.variants[0].vaf.as_slice(), &[0.5]);
+        assert_eq!(buf_in.variants[0].pl.len(), 6);
+        assert_eq!(&buf_in.variants[0].pl[..3], &[350, 0, 380]);
+        assert!(
+            crate::pl::aggregate_ref_blocks_with_variants(&buf_in.ref_blocks, &buf_in.variants, 1014, 1014).is_none(),
+            "compacted *-only record at 1012 must not fabricate 0|0 at downstream gap 1014"
+        );
+        // Haploid `*`-only compaction remaps GT/AD/VAF/PL to single `*` ALT.
+        let mut hap_cols = SampleColumns::with_capacity(1, 2);
+        hap_cols.push_ref(&SampleGenotypeCall {
+            gt: [GenotypeAllele::allele(2), GenotypeAllele::NONE],
+            ft: Some(FilterStatus::Pass),
+            gq: Some(35),
+            dp: Some(16),
+            ad: smallvec![0, 0, 16],
+            vaf: smallvec![0.0, 1.0],
+            pl: smallvec![350, 400, 0],
+            ..SampleGenotypeCall::default()
+        });
+        let hap_rec = MergedSiteRecord { samples: hap_cols, ..mk_star_rec(1012) };
+        let buf_hap = synthesize_existing_sample_window_buffer(&[hap_rec], &[], 0, 1000, 2000);
+        assert_eq!(buf_hap.variants.len(), 1);
+        assert_eq!(buf_hap.variants[0].gt, [GenotypeAllele::allele(1), GenotypeAllele::NONE]);
+        assert_eq!(buf_hap.variants[0].ad.as_slice(), &[0, 16]);
+        assert_eq!(buf_hap.variants[0].vaf.as_slice(), &[1.0]);
+        assert_eq!(buf_hap.variants[0].pl.len(), 3);
+        assert_eq!(&buf_hap.variants[0].pl[..2], &[350, 0]);
+
+        let buf_pre = synthesize_existing_sample_window_buffer(&[], &[mk_star_rec(998)], 0, 1000, 2000);
+        assert!(buf_pre.variants.is_empty(), "*-only record before win_start must be skipped");
+
+        // Partial-missing `*`-only or upstream deletion calls must not be skipped.
+        let mk_del_rec = |gt: [GenotypeAllele; 2], phased: bool, ps: Option<u32>| {
+            let mut cols = SampleColumns::with_capacity(1, 1);
+            cols.push_ref(&SampleGenotypeCall {
+                gt,
+                phased,
+                ps,
+                ft: Some(FilterStatus::Pass),
+                gq: Some(40),
+                dp: Some(20),
+                ..SampleGenotypeCall::default()
+            });
+            MergedSiteRecord {
+                site: UnifiedSite {
+                    pos: 1010,
+                    ref_allele: smallvec![b'A', b'T', b'G', b'C', b'G'],
+                    alt_alleles: smallvec![smallvec![b'A']],
+                    uncalled_alts: smallvec![],
+                    qual: 50.0,
+                },
+                filter: SiteFilter::PASS,
+                info_ns: 1,
+                info_an: 2,
+                info_ac: smallvec![1],
+                info_af: smallvec![0.5],
+                info_aq: smallvec![400],
+                info_dp: 20,
+                rich_info: RichInfoFields::default(),
+                samples: cols,
+            }
+        };
+        let mut pmiss_cols = SampleColumns::with_capacity(1, 2);
+        pmiss_cols.push_ref(&SampleGenotypeCall {
+            gt: [GenotypeAllele::MISSING, GenotypeAllele::allele(2)],
+            phased: true,
+            ps: Some(900),
+            ft: Some(FilterStatus::Pass),
+            gq: Some(35),
+            dp: Some(16),
+            ..SampleGenotypeCall::default()
+        });
+        let pmiss_star = MergedSiteRecord { samples: pmiss_cols, ..mk_star_rec(1012) };
+        let up_phased = mk_del_rec([GenotypeAllele::REF, GenotypeAllele::allele(1)], true, Some(900));
+        let buf_pmiss = synthesize_existing_sample_window_buffer(&[up_phased, pmiss_star], &[], 0, 1000, 2000);
+        assert_eq!(buf_pmiss.variants.len(), 2, "phased .|* under 0|1 upstream del must be kept");
+        assert_eq!(buf_pmiss.variants[1].gt, [GenotypeAllele::MISSING, GenotypeAllele::allele(1)]);
+
+        let mut unphased_cols = SampleColumns::with_capacity(1, 2);
+        unphased_cols.push_ref(&SampleGenotypeCall {
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(2)],
+            phased: false,
+            ft: Some(FilterStatus::Pass),
+            gq: Some(35),
+            dp: Some(16),
+            ..SampleGenotypeCall::default()
+        });
+        let unphased_star = MergedSiteRecord { samples: unphased_cols, ..mk_star_rec(1012) };
+        let up_pmiss = mk_del_rec([GenotypeAllele::MISSING, GenotypeAllele::allele(1)], false, None);
+        let buf_up_pmiss = synthesize_existing_sample_window_buffer(&[up_pmiss, unphased_star], &[], 0, 1000, 2000);
+        assert_eq!(buf_up_pmiss.variants.len(), 2, "0/* under ./1 upstream del must be kept");
 
         Ok(())
     }
