@@ -1073,23 +1073,41 @@ pub(crate) struct PreadFileReader<'a> {
 }
 
 impl<'a> PreadFileReader<'a> {
-    pub(crate) fn from_file(file: File, buf_cap: usize) -> Self {
-        Self {
-            source: PreadSource::Owned(file, PhantomData),
+    pub(crate) fn from_borrowed_file(file: &'a File, buf_cap: usize) -> io::Result<Self> {
+        #[cfg(unix)]
+        let source = PreadSource::Borrowed(file);
+        #[cfg(not(unix))]
+        let source = PreadSource::Owned(file.try_clone()?, PhantomData);
+        Ok(Self {
+            source,
             pos: 0,
             buf: Vec::new(),
             buf_pos: 0,
             buf_len: 0,
             buf_cap: buf_cap.max(4096),
             counters: IoCounters::default(),
-        }
+        })
     }
 
-    pub(crate) fn from_borrowed_file(file: &'a File, buf_cap: usize) -> io::Result<Self> {
+    /// Borrows `file` via positional `pread` on Unix (zero `open()`), or opens a fresh
+    /// handle at `path` on non-Unix to avoid shared seek-offset races across concurrent readers.
+    pub(crate) fn from_borrowed_or_open(
+        file: &'a File,
+        path: &Path,
+        buf_cap: usize,
+    ) -> Result<Self> {
         #[cfg(unix)]
-        let source = PreadSource::Borrowed(file);
+        let source = {
+            let _ = path;
+            PreadSource::Borrowed(file)
+        };
         #[cfg(not(unix))]
-        let source = PreadSource::Owned(file.try_clone()?, PhantomData);
+        let source = {
+            let _ = file;
+            let opened =
+                File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+            PreadSource::Owned(opened, PhantomData)
+        };
         Ok(Self {
             source,
             pos: 0,

@@ -601,6 +601,75 @@ struct IngestTask<'a> {
     region_start_win: u32,
 }
 
+/// Default estimated memtable ceiling (32 GiB) for unbudgeted `--pvcf` sub-regions.
+/// Keeps small/medium cohorts (`N <= ~436` at 100 kb windows) at full 30 Mb with zero
+/// extra `.tbi`/`.csi` seeks on Lustre, while bounding large cohorts (e.g. `N = 2,507` ->
+/// 5.2 Mb) deterministically across Linux and macOS without OOMing.
+const PVCF_DEFAULT_MEMTABLE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
+/// Returns the maximum Micro-Windows per batch that fit within `byte_budget` for `num_samples`,
+/// `window_size`, and `macro_region_size`.
+fn windows_for_byte_budget(
+    num_samples: usize,
+    window_size: u32,
+    macro_region_size: u32,
+    byte_budget: u64,
+) -> usize {
+    let raw_max_windows = (macro_region_size / window_size.max(1)).max(1) as usize;
+    let per_win_bytes = num_samples
+        .max(1)
+        .saturating_mul(est_bytes_per_sample_window(window_size)) as u64;
+    usize::try_from(byte_budget / per_win_bytes)
+        .unwrap_or(raw_max_windows)
+        .clamp(1, raw_max_windows)
+}
+
+/// Computes the maximum number of Micro-Windows per execution batch for `num_samples`
+/// given `window_size`, `macro_region_size`, `num_threads`, and optional `memory_budget_bytes`.
+fn compute_max_batch_windows(
+    num_samples: usize,
+    window_size: u32,
+    macro_region_size: u32,
+    num_threads: usize,
+    memory_budget_bytes: Option<u64>,
+) -> usize {
+    let memtable_mb =
+        auto_memtable_mb_with_budget(num_samples, window_size, num_threads, memory_budget_bytes);
+    let memtable_bytes = (memtable_mb.max(16) as u64) * 1024 * 1024;
+    windows_for_byte_budget(num_samples, window_size, macro_region_size, memtable_bytes)
+}
+
+/// Computes the maximum Micro-Windows per indexed `--pvcf` sub-region for `num_samples` (`N + M`)
+/// given `window_size`, `macro_region_size`, `num_threads`, and optional `memory_budget_bytes`.
+///
+/// Honors `memory_budget_bytes` identically to `run_merge_pipeline`. When unset, applies a
+/// deterministic 32 GiB safety ceiling (`PVCF_DEFAULT_MEMTABLE_BYTES`) rather than probing host
+/// RAM or capping down to `12..=32` windows, keeping small/medium cohorts unsplit on Lustre.
+fn compute_pvcf_max_batch_windows(
+    num_samples: usize,
+    window_size: u32,
+    macro_region_size: u32,
+    num_threads: usize,
+    memory_budget_bytes: Option<u64>,
+) -> usize {
+    if memory_budget_bytes.is_some() {
+        compute_max_batch_windows(
+            num_samples,
+            window_size,
+            macro_region_size,
+            num_threads,
+            memory_budget_bytes,
+        )
+    } else {
+        windows_for_byte_budget(
+            num_samples,
+            window_size,
+            macro_region_size,
+            PVCF_DEFAULT_MEMTABLE_BYTES,
+        )
+    }
+}
+
 fn split_regions_for_batch_budget(
     macro_regions: &[MacroRegion],
     max_batch_windows: usize,
@@ -2019,17 +2088,13 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let mut write_index_secs = 0.0f64;
 
     let num_samples = cohort.samples.len();
-    let memtable_mb = auto_memtable_mb_with_budget(
+    let max_batch_windows = compute_max_batch_windows(
         num_samples,
         config.window_size,
+        config.macro_region_size,
         num_threads,
         config.memory_budget_bytes,
     );
-    let memtable_bytes = memtable_mb.max(16) * 1024 * 1024;
-    let raw_max_windows = (config.macro_region_size / config.window_size.max(1)).max(1) as usize;
-    let est_win_bytes = est_bytes_per_sample_window(config.window_size);
-    let per_win_bytes = num_samples.max(1).saturating_mul(est_win_bytes);
-    let max_batch_windows = (memtable_bytes / per_win_bytes).clamp(1, raw_max_windows);
     let exec_regions = split_regions_for_batch_budget(&macro_regions, max_batch_windows);
     let batches = build_macro_batches(&exec_regions, max_batch_windows);
     let total_batches = batches.len();
@@ -2806,12 +2871,22 @@ fn run_pvcf_update_pipeline(
         .cloned()
         .collect();
 
-    let macro_regions = plan_macro_regions_with_targets(
+    let raw_macro_regions = plan_macro_regions_with_targets(
         &active_contigs,
         config.macro_region_size,
         config.window_size,
         config.target_regions.as_ref(),
     );
+    let num_threads = rayon::current_num_threads().max(1);
+    let total_samples = num_existing + new_samples.len();
+    let max_batch_windows = compute_pvcf_max_batch_windows(
+        total_samples,
+        config.window_size,
+        config.macro_region_size,
+        num_threads,
+        config.memory_budget_bytes,
+    );
+    let macro_regions = split_regions_for_batch_budget(&raw_macro_regions, max_batch_windows);
     let metadata_load_secs = t_meta.elapsed().as_secs_f64();
 
     let existing_sample_names = pvcf.sample_names.clone();
@@ -4603,6 +4678,53 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
             auto_memtable_mb_with_budget(4000, 25_000, 32, Some(2 * GIB)),
             256
         );
+
+        // Shared batch-window budgeting caps large cohorts without changing small-cohort
+        // behavior or overriding smaller --macro-region-size.
+        assert_eq!(
+            compute_max_batch_windows(2_507, 100_000, 30_000_000, 96, None),
+            32
+        );
+        assert_eq!(
+            compute_max_batch_windows(2_005, 100_000, 30_000_000, 96, Some(64 * GIB)),
+            6
+        );
+        assert_eq!(
+            compute_max_batch_windows(2_005, 100_000, 1_000_000, 96, None),
+            10
+        );
+        assert_eq!(
+            compute_max_batch_windows(3, 100_000, 30_000_000, 8, None),
+            300
+        );
+
+        // --pvcf sub-region sizing uses a deterministic 32 GiB ceiling when --memory-budget is
+        // unset (zero extra seeks for small/medium cohorts across Linux and macOS, while capping
+        // large cohorts without OOMing) and honors explicit --memory-budget identically.
+        assert_eq!(
+            compute_pvcf_max_batch_windows(10, 100_000, 30_000_000, 8, None),
+            300
+        );
+        assert_eq!(
+            compute_pvcf_max_batch_windows(400, 100_000, 30_000_000, 96, None),
+            300
+        );
+        assert_eq!(
+            compute_pvcf_max_batch_windows(1_005, 100_000, 30_000_000, 96, None),
+            130
+        );
+        assert_eq!(
+            compute_pvcf_max_batch_windows(2_507, 100_000, 30_000_000, 96, None),
+            52
+        );
+        assert_eq!(
+            compute_pvcf_max_batch_windows(2_005, 100_000, 30_000_000, 96, Some(64 * GIB)),
+            6
+        );
+        assert_eq!(
+            compute_pvcf_max_batch_windows(2_005, 100_000, 1_000_000, 96, None),
+            10
+        );
     }
 
     #[test]
@@ -5752,5 +5874,170 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:28:0,60,60
             &[&p3],
         );
         assert_eq!(out_full, vec![p1, p2.clone(), p2, p3]);
+    }
+
+    #[test]
+    fn test_pvcf_update_memory_budget_splitting_and_parallel_parse_parity() -> Result<()> {
+        use std::fmt::Write as _;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let dir = tempdir()?;
+        let num_base_samples = 260usize;
+
+        // Build a 260-sample base pVCF with 520 sites across 4 windows (400 kb), including a
+        // spanning deletion crossing the 100_000/100_001 sub-region boundary and >512 records
+        // to exercise multi-batch parallel BCF decoding.
+        let mut vcf_buf = String::with_capacity(2 * 1024 * 1024);
+        vcf_buf.push_str("##fileformat=VCFv4.2\n##contig=<ID=chr1,length=400000>\n");
+        vcf_buf.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT");
+        for i in 0..num_base_samples {
+            let _ = write!(vcf_buf, "\tB{i}");
+        }
+        vcf_buf.push('\n');
+
+        let mut hom_ref_tail = String::with_capacity(num_base_samples * 18);
+        for _ in 1..num_base_samples {
+            hom_ref_tail.push_str("\t0/0:40:25:20:0,40,400");
+        }
+        let mut star_ref_tail = String::with_capacity(num_base_samples * 24);
+        for _ in 1..num_base_samples {
+            star_ref_tail.push_str("\t0/0:40:25:20:0,40,400,40,400,400");
+        }
+
+        // 518 regular biallelic SNPs across 1..=350_000 plus a boundary-spanning deletion
+        // at 99_996..=100_005 and overlapping site at 100_001.
+        let mut positions: Vec<u32> = (0..518).map(|i| 1_000 + i * 650).collect();
+        positions.retain(|&p| p != 99_996 && p != 100_001);
+        positions.push(99_996);
+        positions.push(100_001);
+        positions.sort_unstable();
+
+        for pos in positions {
+            if pos == 99_996 {
+                let _ = write!(
+                    vcf_buf,
+                    "chr1\t99996\t.\tACGTACGTAC\tA\t65.0\tPASS\tAC=1;AN=520;AF=0.001923;NS=260;DP=6505;AQ=650\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15:0.5:650,0,620"
+                );
+                vcf_buf.push_str(&hom_ref_tail);
+                vcf_buf.push('\n');
+            } else if pos == 100_001 {
+                let _ = write!(
+                    vcf_buf,
+                    "chr1\t100001\t.\tC\tT,*\t60.0\tPASS\tAC=1,1;AN=520;AF=0.001923,0.001923;NS=260;DP=6505;AQ=600,650\tGT:GQ:DP:AD:VAF:PL\t0/2:50:30:15,0,15:0,0.5:650,620,990,0,620,620"
+                );
+                vcf_buf.push_str(&star_ref_tail);
+                vcf_buf.push('\n');
+            } else {
+                let _ = write!(
+                    vcf_buf,
+                    "chr1\t{pos}\t.\tA\tG\t50.0\tPASS\tAC=1;AN=520;AF=0.001923;NS=260;DP=6505;AQ=500\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15:0.5:500,0,480"
+                );
+                vcf_buf.push_str(&hom_ref_tail);
+                vcf_buf.push('\n');
+            }
+        }
+
+        let base_vcf_path = dir.path().join("base_260.vcf.gz");
+        write_indexed_gvcf_from_str(&base_vcf_path, &vcf_buf)?;
+
+        let new1_path = dir.path().join("NEW1.g.vcf.gz");
+        let new1_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=400000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNEW1
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,50,500
+chr1\t100001\t.\tC\tT,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15,0:0.5,0:600,0,580,640,620,990
+chr1\t100002\t.\tN\t<*>\t0\t.\tEND=249999\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,50,500
+chr1\t250000\t.\tT\tG,<*>\t75.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:55:36:0,36,0:1,0:750,110,0,800,130,990
+chr1\t250001\t.\tN\t<*>\t0\t.\tEND=400000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,50,500
+";
+        write_indexed_gvcf_from_str(&new1_path, new1_vcf)?;
+
+        let new2_path = dir.path().join("NEW2.g.vcf.gz");
+        let new2_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=400000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNEW2
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=400000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:22:0,45,450
+";
+        write_indexed_gvcf_from_str(&new2_path, new2_vcf)?;
+
+        let read_vcf_text = |path: &std::path::Path| -> Result<String> {
+            let mut r = bgzf::io::Reader::new(File::open(path)?);
+            let mut txt = String::new();
+            r.read_to_string(&mut txt)?;
+            Ok(txt)
+        };
+
+        // 1. BGZF base pVCF: unsplit (1 macro-region) vs --memory-budget 1G (4 split sub-regions).
+        let bgzf_unsplit = dir.path().join("bgzf_unsplit.vcf.gz");
+        let bgzf_budget = dir.path().join("bgzf_budget.vcf.gz");
+        let stats_unsplit = run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![new1_path.clone()],
+            output_vcf: bgzf_unsplit.clone(),
+            base_pvcf: Some(base_vcf_path.clone()),
+            index_format: OutputIndexFormat::Tbi,
+            macro_region_size: 400_000,
+            window_size: 100_000,
+            memory_budget_bytes: None,
+            ..MergeConfig::default()
+        })?;
+        let stats_budget = run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![new1_path.clone()],
+            output_vcf: bgzf_budget.clone(),
+            base_pvcf: Some(base_vcf_path.clone()),
+            index_format: OutputIndexFormat::Tbi,
+            macro_region_size: 400_000,
+            window_size: 100_000,
+            memory_budget_bytes: Some(GIB),
+            ..MergeConfig::default()
+        })?;
+        assert_eq!(stats_unsplit.num_macro_regions, 1);
+        assert_eq!(stats_budget.num_macro_regions, 4);
+        assert_eq!(
+            read_vcf_text(&bgzf_budget)?,
+            read_vcf_text(&bgzf_unsplit)?
+        );
+
+        // 2. BCF base pVCF (>512 records -> multi-batch parallel BCF decode) + budget splitting.
+        let base_bcf_path = dir.path().join("base_261.bcf");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![new1_path],
+            output_vcf: base_bcf_path.clone(),
+            base_pvcf: Some(base_vcf_path),
+            index_format: OutputIndexFormat::Csi,
+            macro_region_size: 400_000,
+            window_size: 100_000,
+            memory_budget_bytes: None,
+            ..MergeConfig::default()
+        })?;
+
+        let bcf_unsplit = dir.path().join("bcf_unsplit.vcf.gz");
+        let bcf_budget = dir.path().join("bcf_budget.vcf.gz");
+        let stats_bcf_unsplit = run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![new2_path.clone()],
+            output_vcf: bcf_unsplit.clone(),
+            base_pvcf: Some(base_bcf_path.clone()),
+            index_format: OutputIndexFormat::Tbi,
+            macro_region_size: 400_000,
+            window_size: 100_000,
+            memory_budget_bytes: None,
+            ..MergeConfig::default()
+        })?;
+        let stats_bcf_budget = run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![new2_path],
+            output_vcf: bcf_budget.clone(),
+            base_pvcf: Some(base_bcf_path),
+            index_format: OutputIndexFormat::Tbi,
+            macro_region_size: 400_000,
+            window_size: 100_000,
+            memory_budget_bytes: Some(GIB),
+            ..MergeConfig::default()
+        })?;
+        assert_eq!(stats_bcf_unsplit.num_macro_regions, 1);
+        assert_eq!(stats_bcf_budget.num_macro_regions, 4);
+        assert_eq!(read_vcf_text(&bcf_budget)?, read_vcf_text(&bcf_unsplit)?);
+
+        Ok(())
     }
 }
