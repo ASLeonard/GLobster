@@ -73,3 +73,33 @@ globster \
   - **`INFO`:** `DP`, `NS`, `AN`, `AC`, `AF`, `AQ`, `UNCALLED`; plus opt-in `--info` tags (`MAF`, `F_MISSING`, `AC_Hom`, `AC_Het`, `AC_Hemi`, `HWE`, `ExcHet`, `AB`, `PASS_AC`, `HP`)
   - **`FORMAT`:** `GT`, `GQ`, `DP`, `MIN_DP`, `AD`, `VAF`, `PL` (or `LAA`, `LAD`, `LVAF`, `LPL` under `--local-alleles`), `FT`, `PS` (emitted on sites with phased calls), and opt-in `RNC` (`--rnc`, `Number=1,Type=String`, emitted only on sites with at least one missing-allele reason: `I` = uncalled input with `DP > 0`, `D` = `DP=0` or masked by `--min-sample-dp`, `Q` = masked by `--min-sample-gq`, `M` = missing locus coverage, `P` = partial multi-base `REF` span coverage, `-` = unrepresentable spanning deletion, `L` = lost unrepresented allele, `C` = ploidy/overlapping variant conflict, `Z` = zero effective ploidy, `.` = called)
   - **Provenance Headers:** Always emits `##GLobster_version` and `##GLobster_config`. Input `##DeepVariant_*` and `##reference` headers are emitted at top level when identical across all samples, or deduplicated into compact `##GLobster_input_profile` summary lines when cohorts are heterogeneous (preserved across `--pVCF` updates).
+
+---
+
+## Downstream Tools (`bcftools` & Hail)
+
+- **Lossless defaults:** By default, GLobster does not drop sites or mask sample genotypes (`--min-aq 0`, `--min-sample-gq 0`). Site filters such as `--min-aq` apply soft `FILTER` labels (e.g., `LowQual`) rather than removing records. See [Benchmarks](benchmarks.md) for human 1000 Genomes `chr20` soft-QC observations.
+- **`bcftools` (`1.24+` recommended):** Use `bcftools 1.24+` with `--local-alleles` (`VCFv4.5`) outputs and `+fill-tags` (`bcftools 1.23` fixed `F_MISSING` `Number=.` in `samtools/bcftools#2442`; `bcftools 1.24` fixed local-allele merging in `samtools/bcftools#2520`).
+- **Counting biallelic sites with spanning deletions (`*`):** Standard `N_ALT == 1` filters skip biallelic sites whose `ALT` list is `<allele>,*`. Count non-`*` ALT alleles instead, and exclude `*` when evaluating per-allele HWE.
+- **Hail (`0.2.x`):** Default `VCFv4.2` outputs import directly with strict `hl.import_vcf(..., array_elements_required=True)`. For `--local-alleles` (`VCFv4.5`) outputs, Hail `0.2.133`'s `htsjdk` parser rejects raw `VCFv4.5` headers, so pass a patched header via `header_file=` without rewriting the VCF:
+
+```bash
+# 1. Extract and patch only the VCF header
+gzip -dc cohort.v45.vcf.gz | awk '
+  /^##fileformat=VCFv4\.5/ { print "##fileformat=VCFv4.2"; next }
+  { gsub(/Number=L[ARG],/, "Number=.,"); print }
+  /^#CHROM/ { exit }
+' > v45_hail_header.vcf
+```
+
+```python
+# 2. Import directly with header_file=
+mt = hl.import_vcf(
+    "cohort.v45.vcf.gz",
+    force_bgz=True,
+    reference_genome="GRCh38",
+    header_file="v45_hail_header.vcf",
+)
+```
+
+Note: `LAA`, `LAD`, `LPL`, and `LVAF` import as typed arrays and `variant_qc` and `split_multi_hts` both succeed, but `hl.split_multi_hts` passes `VCFv4.5` `LAA`-indexed fields through unchanged rather than remapping them per split allele.

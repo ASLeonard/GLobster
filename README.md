@@ -37,6 +37,7 @@ globster --pVCF cohort_N.bcf -L all_N_plus_M_gvcfs.txt -t 32 -o cohort_N_plus_M.
 - **[Usage & Output Format](docs/usage.md)**
 - **[CLI Reference](docs/cli-reference.md)**
 - **[Memory, I/O & HPC Tuning](docs/memory-and-io.md)**
+- **[Benchmarks](docs/benchmarks.md)**
 - **[Changelog](CHANGELOG.md)**
 
 ## License
