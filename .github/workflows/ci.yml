@@ -1,25 +1,27 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "assets/**"
+      - "CHANGELOG.md"
+      - "LICENSE"
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "assets/**"
+      - "CHANGELOG.md"
+      - "LICENSE"
   workflow_dispatch:
-    inputs:
-      run_macos:
-        description: "Also run Build & Test on macos-latest (10x Actions minute multiplier)"
-        required: false
-        type: boolean
-        default: false
-      run_docker_smoke:
-        description: "Run Docker image build smoke test"
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.run_macos && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        os: [ubuntu-latest, macos-latest]
 
     steps:
       - name: Checkout repository
@@ -51,7 +53,7 @@ jobs:
 
   docker-smoke:
     name: Docker Build Smoke Test
-    if: ${{ inputs.run_docker_smoke }}
+    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
