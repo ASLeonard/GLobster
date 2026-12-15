@@ -3199,7 +3199,7 @@ fn run_store_merge_pipeline(
         None
     } else {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(num_threads.min(4).max(1))
+            .num_threads(num_threads.min(8).max(1))
             .thread_name(|i| format!("globster-st-io-{i}"))
             .build()
             .ok()
@@ -3254,6 +3254,7 @@ fn run_store_merge_pipeline(
     let mut write_index_secs = 0.0f64;
     let mut total_store_read_bytes = 0u64;
     let mut total_store_read_calls = 0usize;
+    let mut total_store_pread_ns = 0u64;
 
     struct PrefetchedStoreBatch<'a> {
         batch_idx: usize,
@@ -3264,6 +3265,7 @@ fn run_store_merge_pipeline(
         prefetched_regions: Vec<(usize, usize, PrefetchedRegionTiles)>,
         read_bytes: u64,
         read_calls: usize,
+        pread_ns: u64,
         io_secs: f64,
     }
 
@@ -3276,6 +3278,7 @@ fn run_store_merge_pipeline(
         table: Vec<Vec<PackedWindowBuffer>>,
         read_bytes: u64,
         read_calls: usize,
+        pread_ns: u64,
         io_secs: f64,
         io_wait_secs: f64,
         ingest_secs: f64,
@@ -3351,6 +3354,7 @@ fn run_store_merge_pipeline(
                     let mut prefetched_regions = Vec::with_capacity(batch_regions.len());
                     let mut read_bytes = 0u64;
                     let mut read_calls = 0usize;
+                    let mut pread_ns = 0u64;
                     for (r_idx, region) in batch_regions.iter().enumerate() {
                         let slot_base = region_plans[r_idx].region_slot_base;
                         let (sw, ew) = region.window_id_range();
@@ -3363,6 +3367,7 @@ fn run_store_merge_pipeline(
                         let pf = store_reader_ref.read_planned_region_tiles(plan, store_io_pool_ref)?;
                         read_bytes = read_bytes.saturating_add(pf.read_bytes);
                         read_calls += pf.read_calls;
+                        pread_ns = pread_ns.saturating_add(pf.pread_ns);
                         prefetched_regions.push((slot_base, n_win, pf));
                     }
                     let io_secs = t_pf.elapsed().as_secs_f64();
@@ -3376,6 +3381,7 @@ fn run_store_merge_pipeline(
                             prefetched_regions,
                             read_bytes,
                             read_calls,
+                            pread_ns,
                             io_secs,
                         })
                         .is_err()
@@ -3408,6 +3414,7 @@ fn run_store_merge_pipeline(
                         prefetched_regions,
                         read_bytes,
                         read_calls,
+                        pread_ns,
                         io_secs,
                     } = pf_batch;
                     let batch_regions = &batches_ref[batch_idx];
@@ -3559,6 +3566,7 @@ fn run_store_merge_pipeline(
                             table,
                             read_bytes,
                             read_calls,
+                            pread_ns,
                             io_secs,
                             io_wait_secs,
                             ingest_secs,
@@ -3591,6 +3599,7 @@ fn run_store_merge_pipeline(
                 table,
                 read_bytes,
                 read_calls,
+                pread_ns,
                 io_secs,
                 io_wait_secs,
                 ingest_secs,
@@ -3599,6 +3608,7 @@ fn run_store_merge_pipeline(
             ingest_parse_secs += ingest_secs;
             total_store_read_bytes = total_store_read_bytes.saturating_add(read_bytes);
             total_store_read_calls += read_calls;
+            total_store_pread_ns = total_store_pread_ns.saturating_add(pread_ns);
 
             let seq_id_start = next_seq_id;
             let unify_max_us = AtomicU64::new(0);
@@ -3924,7 +3934,7 @@ fn run_store_merge_pipeline(
         total_pread_calls: total_store_read_calls as u64,
         total_pread_bytes: total_store_read_bytes,
         total_seeks: 0,
-        total_pread_secs: 0.0,
+        total_pread_secs: total_store_pread_ns as f64 / 1e9,
     })
 }
 

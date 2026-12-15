@@ -56,10 +56,10 @@ pub fn recommended_store_writer_queue_depth(memory_budget_bytes: Option<u64>) ->
 
 #[inline]
 pub fn recommended_store_prefetch_depth(memory_budget_bytes: Option<u64>) -> usize {
-    if memory_budget_bytes.is_some_and(|b| b < 8 * 1024 * 1024 * 1024) {
-        1
-    } else {
-        2
+    match memory_budget_bytes {
+        Some(b) if b < 8 * 1024 * 1024 * 1024 => 1,
+        Some(b) if b < 16 * 1024 * 1024 * 1024 => 2,
+        _ => 4,
     }
 }
 
@@ -2316,6 +2316,7 @@ pub struct PrefetchedRegionTiles {
     chunk_bufs: Vec<Vec<u8>>,
     pub read_bytes: u64,
     pub read_calls: usize,
+    pub pread_ns: u64,
 }
 
 struct OpenBatch {
@@ -2760,16 +2761,20 @@ impl StoreReader {
                 chunk_bufs: Vec::new(),
                 read_bytes: 0,
                 read_calls: 0,
+                pread_ns: 0,
             });
         }
 
+        let pread_ns = AtomicU64::new(0);
         let read_all = || -> Result<Vec<Vec<u8>>> {
             plan.chunks
                 .par_iter()
                 .with_max_len(1)
                 .map(|chunk| {
                     let mut buf = vec![0u8; chunk.byte_len];
+                    let t_pread = Instant::now();
                     pread_exact(&self.file, chunk.file_offset, &mut buf)?;
+                    pread_ns.fetch_add(t_pread.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     Ok(buf)
                 })
                 .collect()
@@ -2793,6 +2798,7 @@ impl StoreReader {
             chunk_bufs,
             read_bytes,
             read_calls,
+            pread_ns: pread_ns.load(Ordering::Relaxed),
         })
     }
 
@@ -3649,6 +3655,9 @@ mod tests {
             let pf = reader
                 .read_planned_region_tiles(plan, Some(&io_pool))
                 .unwrap();
+            assert!(pf.read_bytes > 0);
+            assert!(pf.read_calls > 0);
+            assert!(pf.pread_ns > 0);
             let (sw, ew) = reg.window_id_range();
             let n_win = (ew - sw + 1) as usize;
             let mut table: Vec<Vec<PackedWindowBuffer>> = (0..n_win)
@@ -3665,5 +3674,14 @@ mod tests {
                 assert_eq!(&table[w_idx][..3], &expected[w_idx][..]);
             }
         }
+    }
+
+    #[test]
+    fn test_recommended_store_prefetch_depth_tiers() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(recommended_store_prefetch_depth(None), 4);
+        assert_eq!(recommended_store_prefetch_depth(Some(4 * GIB)), 1);
+        assert_eq!(recommended_store_prefetch_depth(Some(12 * GIB)), 2);
+        assert_eq!(recommended_store_prefetch_depth(Some(32 * GIB)), 4);
     }
 }
