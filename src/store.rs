@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -2080,10 +2080,36 @@ impl StoreWriter {
     }
 
     pub fn finish(mut self) -> Result<StoreWriteStats> {
-        self.finish_inner()
+        let mut pending_tmp_idx: Option<PathBuf> = None;
+        match self.finish_inner(&mut pending_tmp_idx) {
+            Ok(stats) => Ok(stats),
+            Err(e) => {
+                if let Some(tmp_idx) = pending_tmp_idx {
+                    let _ = fs::remove_file(tmp_idx);
+                }
+                self.abort();
+                Err(e)
+            }
+        }
     }
 
-    fn finish_inner(&mut self) -> Result<StoreWriteStats> {
+    /// Aborts an uncommitted `.glst` write wave without writing a trailer.
+    /// For in-place appends (`prev_trailer_offset > 0`), truncates the file back to the
+    /// prior committed trailer boundary so the existing store remains valid.
+    pub fn abort(self) {
+        let path = self.path;
+        let prev_trailer_offset = self.prev_trailer_offset;
+        drop(self.writer);
+        if prev_trailer_offset > 0 {
+            let old_file_len = prev_trailer_offset + TRAILER_SIZE as u64;
+            if let Ok(file) = OpenOptions::new().write(true).open(&path) {
+                let _ = file.set_len(old_file_len);
+                let _ = file.sync_all();
+            }
+        }
+    }
+
+    fn finish_inner(&mut self, pending_tmp_idx: &mut Option<PathBuf>) -> Result<StoreWriteStats> {
         if self.finished {
             return Ok(StoreWriteStats {
                 batches_written: self.new_batches.len(),
@@ -2128,6 +2154,7 @@ impl StoreWriter {
         let dir_len = u32::try_from(dir_blob.len())
             .map_err(|_| anyhow!("master directory size {} exceeds u32", dir_blob.len()))?;
 
+        let mut external_final_idx: Option<PathBuf> = None;
         let dir_offset = if self.options.external_index {
             let final_idx = external_index_path(&self.path);
             let mut tmp_os = final_idx.as_os_str().to_os_string();
@@ -2139,13 +2166,8 @@ impl StoreWriter {
                 f.write_all(&dir_blob)?;
                 f.sync_all()?;
             }
-            fs::rename(&tmp_idx, &final_idx).with_context(|| {
-                format!(
-                    "failed renaming {} to {}",
-                    tmp_idx.display(),
-                    final_idx.display()
-                )
-            })?;
+            *pending_tmp_idx = Some(tmp_idx);
+            external_final_idx = Some(final_idx);
             self.bytes_written += dir_blob.len() as u64;
             0u64
         } else {
@@ -2167,6 +2189,15 @@ impl StoreWriter {
         self.writer.write_all(&trailer)?;
         self.writer.flush()?;
         self.writer.get_ref().sync_all()?;
+        if let (Some(tmp_idx), Some(final_idx)) = (pending_tmp_idx.take(), external_final_idx) {
+            fs::rename(&tmp_idx, &final_idx).with_context(|| {
+                format!(
+                    "failed renaming {} to {}",
+                    tmp_idx.display(),
+                    final_idx.display()
+                )
+            })?;
+        }
         evict_clean_page_range(self.writer.get_ref(), self.wave_start_offset, 0);
         self.file_offset += TRAILER_SIZE as u64;
         self.bytes_written += TRAILER_SIZE as u64;
@@ -2223,6 +2254,7 @@ pub struct AsyncStoreWriter {
     encoder: StoreTileEncoder,
     tx: Option<std::sync::mpsc::SyncSender<EncodedTileBatch>>,
     handle: Option<JoinHandle<Result<(StoreWriteStats, f64)>>>,
+    committed: Arc<AtomicBool>,
     timings: Arc<StoreWriterTimingAtomics>,
 }
 
@@ -2232,6 +2264,8 @@ impl AsyncStoreWriter {
         let (tx, rx) = std::sync::mpsc::sync_channel::<EncodedTileBatch>(queue_depth.max(1));
         let timings = Arc::new(StoreWriterTimingAtomics::default());
         let timings_worker = Arc::clone(&timings);
+        let committed = Arc::new(AtomicBool::new(false));
+        let committed_worker = Arc::clone(&committed);
         let handle = std::thread::Builder::new()
             .name(String::from("globster-stwr"))
             .spawn(move || -> Result<(StoreWriteStats, f64)> {
@@ -2239,9 +2273,19 @@ impl AsyncStoreWriter {
                 while let Ok(batch) = rx.recv() {
                     timings_worker.dec_queued();
                     let t = Instant::now();
-                    let bt = writer.write_encoded_batch(batch)?;
+                    let bt = match writer.write_encoded_batch(batch) {
+                        Ok(bt) => bt,
+                        Err(e) => {
+                            writer.abort();
+                            return Err(e);
+                        }
+                    };
                     timings_worker.store(bt);
                     total_secs += t.elapsed().as_secs_f64();
+                }
+                if !committed_worker.load(Ordering::Acquire) {
+                    writer.abort();
+                    return Ok((StoreWriteStats::default(), total_secs));
                 }
                 let t_fin = Instant::now();
                 let stats = writer.finish()?;
@@ -2253,6 +2297,7 @@ impl AsyncStoreWriter {
             encoder,
             tx: Some(tx),
             handle: Some(handle),
+            committed,
             timings,
         })
     }
@@ -2280,6 +2325,7 @@ impl AsyncStoreWriter {
     }
 
     pub fn finish(mut self) -> Result<(StoreWriteStats, f64)> {
+        self.committed.store(true, Ordering::Release);
         drop(self.tx.take());
         let handle = self
             .handle
@@ -2288,6 +2334,25 @@ impl AsyncStoreWriter {
         handle
             .join()
             .expect("background .glst writer thread panicked")
+    }
+
+    pub fn abort(mut self) -> Result<()> {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle
+                .join()
+                .expect("background .glst writer thread panicked")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AsyncStoreWriter {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -2702,6 +2767,13 @@ impl StoreReader {
                 };
                 (first_tile..=last_tile)
                     .filter_map(|t_id| {
+                        let tile_start = t_id * tile_size + 1;
+                        let tile_end = (t_id + 1) * tile_size;
+                        if let Some(ref targets) = region.target_intervals
+                            && !overlaps_sorted_intervals(targets, tile_start, tile_end)
+                        {
+                            return None;
+                        }
                         batch
                             .find_tile(store_cid, t_id)
                             .map(|entry| (b_idx, t_id, entry))
@@ -2899,20 +2971,9 @@ impl StoreReader {
             }
             let tiles = &per_batch_tiles[b_idx];
             for &(local_s, out_s) in slots {
-                let mut packer = RegionWindowPacker::new(region.start, region.end, window_size);
-                for (t_pos_idx, (tile_id, bufs)) in tiles.iter().enumerate() {
-                    let tile_start = tile_id * tile_size + 1;
-                    let buf = &bufs[local_s];
-                    for &rb in &buf.ref_blocks {
-                        packer.push_ref_block(rb);
-                    }
-                    for v in &buf.variants {
-                        if v.pos >= tile_start || t_pos_idx == 0 {
-                            packer.push_variant(v.clone());
-                        }
-                    }
-                }
-                for (w_id, win_buf) in packer.into_non_empty_windows() {
+                for (w_id, win_buf) in
+                    pack_tile_stream_deduped(tiles, local_s, tile_size, &region, window_size)
+                {
                     if w_id >= start_win && w_id <= end_win {
                         table_slice[(w_id - start_win) as usize][out_s] = win_buf;
                     }
@@ -3076,20 +3137,9 @@ impl StoreReader {
             }
             let tiles = &per_batch_tiles[b_idx];
             for &(local_s, out_s) in slots {
-                let mut packer = RegionWindowPacker::new(region.start, region.end, window_size);
-                for (t_pos_idx, (tile_id, bufs)) in tiles.iter().enumerate() {
-                    let tile_start = tile_id * tile_size + 1;
-                    let buf = &bufs[local_s];
-                    for &rb in &buf.ref_blocks {
-                        packer.push_ref_block(rb);
-                    }
-                    for v in &buf.variants {
-                        if v.pos >= tile_start || t_pos_idx == 0 {
-                            packer.push_variant(v.clone());
-                        }
-                    }
-                }
-                for (w_id, win_buf) in packer.into_non_empty_windows() {
+                for (w_id, win_buf) in
+                    pack_tile_stream_deduped(tiles, local_s, tile_size, region, window_size)
+                {
                     if w_id >= start_win && w_id <= end_win {
                         let w_idx = (w_id - start_win) as usize;
                         if !dirty_existing[w_idx].is_empty() {
@@ -3112,6 +3162,37 @@ impl StoreReader {
         }
         grouped
     }
+}
+
+/// Re-packs decoded `.glst` tiles into caller windows, deduplicating tile-spanning variants
+/// only when they were already emitted from an earlier tile present in `tiles`.
+fn pack_tile_stream_deduped(
+    tiles: &[(u32, Vec<PackedWindowBuffer>)],
+    local_s: usize,
+    tile_size: u32,
+    region: &MacroRegion,
+    window_size: u32,
+) -> Vec<(u32, PackedWindowBuffer)> {
+    let mut packer = RegionWindowPacker::new(region.start, region.end, window_size);
+    let mut pushed_spanning: HashSet<(u32, u32)> = HashSet::new();
+    for &(tile_id, ref bufs) in tiles {
+        let tile_start = tile_id * tile_size + 1;
+        let tile_end = (tile_id + 1) * tile_size;
+        let buf = &bufs[local_s];
+        for &rb in &buf.ref_blocks {
+            packer.push_ref_block(rb);
+        }
+        for v in &buf.variants {
+            if v.pos < tile_start && pushed_spanning.contains(&(v.pos, v.end_pos())) {
+                continue;
+            }
+            if v.end_pos() > tile_end {
+                pushed_spanning.insert((v.pos, v.end_pos()));
+            }
+            packer.push_variant(v.clone());
+        }
+    }
+    packer.into_non_empty_windows()
 }
 
 #[cfg(test)]
@@ -3683,5 +3764,173 @@ mod tests {
         assert_eq!(recommended_store_prefetch_depth(Some(4 * GIB)), 1);
         assert_eq!(recommended_store_prefetch_depth(Some(12 * GIB)), 2);
         assert_eq!(recommended_store_prefetch_depth(Some(32 * GIB)), 4);
+    }
+
+    #[test]
+    fn test_async_store_writer_drop_aborts_and_truncates_inplace_append() {
+        let tmp = tempfile::tempdir().unwrap();
+        let contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr1".to_string(),
+            length: Some(200_000),
+        }];
+        let s0 = vec![make_sample_input("S0", "1.10.0", false)];
+        let s1 = vec![make_sample_input("S1", "1.10.0", false)];
+        let base_row = vec![sample_window_fixture(1)];
+
+        for external_index in [false, true] {
+            let store_path = tmp.path().join(format!("abort_{external_index}.glst"));
+            let opts = StoreOptions {
+                batch_size: 1,
+                compression_level: 2,
+                include_raw_headers: false,
+                external_index,
+            };
+            let mut w =
+                StoreWriter::create(&store_path, &contigs, &s0, 100_000, opts).unwrap();
+            w.write_window_tiles(&[(0, 0, 1)], std::slice::from_ref(&base_row))
+                .unwrap();
+            w.finish().unwrap();
+
+            let base_len = fs::metadata(&store_path).unwrap().len();
+            let base_idx_bytes = if external_index {
+                Some(fs::read(external_index_path(&store_path)).unwrap())
+            } else {
+                None
+            };
+
+            let appender =
+                StoreWriter::open_for_append(&store_path, &contigs, &s1, 100_000, opts).unwrap();
+            let async_wr = AsyncStoreWriter::spawn(appender, 2).unwrap();
+            let batch = async_wr
+                .encoder()
+                .encode_window_tiles(&[(0, 0, 1)], std::slice::from_ref(&base_row))
+                .unwrap();
+            let (ok, _, _, _) = async_wr.send(batch).unwrap();
+            assert!(ok);
+            // Drop without finish(): must abort and truncate back to base_len without committing S1.
+            drop(async_wr);
+
+            assert_eq!(fs::metadata(&store_path).unwrap().len(), base_len);
+            if let Some(orig_idx) = base_idx_bytes {
+                assert_eq!(fs::read(external_index_path(&store_path)).unwrap(), orig_idx);
+            }
+            let r = StoreReader::open(&store_path).unwrap();
+            assert_eq!(r.num_samples(), 1);
+            assert_eq!(r.sample_names(), &["S0".to_string()]);
+        }
+    }
+
+    #[test]
+    fn test_tile_spanning_variant_preserved_when_prior_tile_skipped_and_rewindowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join("spanning.glst");
+        let contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr20".to_string(),
+            length: Some(300_000),
+        }];
+        let samples = vec![make_sample_input("HG002", "1.10.0", false)];
+
+        // Large RefCall deletion starting at 98_000 in tile 0 and spanning through tile 1 into 202_000 (tile 2).
+        let spanning_var = VariantRecord {
+            pos: 98_000,
+            qual: 0.0,
+            filter: FilterStatus::RefCall,
+            ref_allele: AlleleBytes::from_slice(&vec![b'A'; 105_000]), // end_pos = 202_999
+            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(0)],
+            phased: false,
+            gq: 30,
+            dp: 25,
+            min_dp: Some(25),
+            ad: smallvec::smallvec![25, 0],
+            vaf: smallvec::smallvec![0.0],
+            pl: smallvec::smallvec![0, 30, 300, 30, 300, 300],
+            ps: None,
+        };
+
+        let mut packer = RegionWindowPacker::new(1, 300_000, 100_000);
+        packer.push_variant(spanning_var.clone());
+        let packed = packer.into_non_empty_windows();
+        assert_eq!(packed.len(), 3, "variant should span tiles 0, 1, and 2");
+
+        let mut w =
+            StoreWriter::create(&store_path, &contigs, &samples, 100_000, StoreOptions::default())
+                .unwrap();
+        let slots: Vec<(u16, u32, u32)> = packed
+            .iter()
+            .map(|(w_id, _)| (0u16, *w_id, *w_id * 100_000 + 1))
+            .collect();
+        let rows: Vec<Vec<PackedWindowBuffer>> = packed.into_iter().map(|(_, b)| vec![b]).collect();
+        w.write_window_tiles(&slots, &rows).unwrap();
+        w.finish().unwrap();
+
+        let reader = StoreReader::open(&store_path).unwrap();
+        let smap = vec![(0usize, 0usize)];
+
+        // 1. Full region re-windowed to 50 kb: spanning variant appears in window 1 (50_001..100_000) and stays deduped across windows 2..4 (via packer) without duplicating across tiles.
+        let full_reg = MacroRegion {
+            contig_id: 0,
+            contig_name: "chr20".to_string(),
+            start: 1,
+            end: 300_000,
+            window_size: 50_000,
+            target_intervals: None,
+        };
+        let full_wins = reader
+            .read_macro_region_windows(&full_reg, 50_000, &smap, 1)
+            .unwrap();
+        // Window idx 1 (50_001..100_000) through idx 4 (200_001..250_000) each carry 1 copy (from tile boundary split into 50kb windows)
+        for w_idx in 1..=4 {
+            assert_eq!(
+                full_wins[w_idx][0].variants.len(),
+                1,
+                "expected 1 spanning variant in 50kb window {w_idx}"
+            );
+            assert_eq!(full_wins[w_idx][0].variants[0].pos, 98_000);
+        }
+
+        // 2. read_dirty_intervals with window_size=50_000 and dirty only in tile 1 (150_001..200_000, 50kb window 3):
+        // Tile 0 is skipped (clean!), tile 1 is loaded; spanning variant MUST still be present in window 3!
+        let dirty_wins = reader
+            .read_dirty_intervals(
+                &full_reg,
+                50_000,
+                &[Vec::new(), Vec::new(), Vec::new(), vec![TargetInterval::new(160_000, 160_000)], Vec::new(), Vec::new()],
+                &smap,
+                1,
+            )
+            .unwrap();
+        assert_eq!(dirty_wins[3][0].variants.len(), 1);
+        assert_eq!(dirty_wins[3][0].variants[0].pos, 98_000);
+
+        // 3. decode_prefetched_into_table with target_intervals skipping tile 0 (tiles 1 & 2 loaded):
+        // Must preserve spanning variant in windows covering tile 1 & 2 and NOT drop or duplicate it!
+        let targeted_reg = MacroRegion {
+            contig_id: 0,
+            contig_name: "chr20".to_string(),
+            start: 1,
+            end: 300_000,
+            window_size: 50_000,
+            target_intervals: Some(vec![TargetInterval::new(160_000, 202_500)]),
+        };
+        let plan = reader.plan_region_tiles(&targeted_reg, 50_000, &smap);
+        assert_eq!(plan.jobs.iter().filter(|j| j.1 == 0).count(), 0, "tile 0 should be skipped by -r");
+        let pf = reader.read_planned_region_tiles(plan, None).unwrap();
+        let mut table: Vec<Vec<PackedWindowBuffer>> = (0..6)
+            .map(|_| vec![PackedWindowBuffer::new()])
+            .collect();
+        reader
+            .decode_prefetched_into_table(pf, &smap, &mut table)
+            .unwrap();
+        for w_idx in 2..=4 {
+            assert_eq!(
+                table[w_idx][0].variants.len(),
+                1,
+                "targeted decode_prefetched_into_table window {w_idx} must contain exactly 1 spanning variant"
+            );
+            assert_eq!(table[w_idx][0].variants[0].pos, 98_000);
+        }
     }
 }

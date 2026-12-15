@@ -1969,6 +1969,7 @@ struct PipelineAccumulators {
     genotype_encode_secs: f64,
     total_counters: IoCounters,
     completed_windows: usize,
+    store_aborted: bool,
 }
 
 impl Default for PipelineAccumulators {
@@ -1980,12 +1981,53 @@ impl Default for PipelineAccumulators {
             genotype_encode_secs: 0.0,
             total_counters: IoCounters::default(),
             completed_windows: 0,
+            store_aborted: false,
         }
     }
 }
 
+fn finalize_cohort_and_store(
+    vcf_writer: CohortVcfWriter,
+    async_store_writer: Option<AsyncStoreWriter>,
+    store_aborted: bool,
+    verbose: bool,
+) -> Result<(Option<PathBuf>, f64)> {
+    if store_aborted {
+        if let Some(st) = async_store_writer {
+            st.abort()?;
+        }
+        bail!("background .glst store writer terminated unexpectedly");
+    }
+    if verbose {
+        eprintln!("[globster] Finalizing output stream and writing index...");
+    }
+    let t_finish = Instant::now();
+    let output_index_path = vcf_writer.finish_with_index()?;
+    if let Some(st) = async_store_writer {
+        let (store_stats, store_wr_secs) = st.finish()?;
+        if verbose {
+            eprintln!(
+                "[globster] Wrote .glst store ({} batch(es), {} tile(s), {:.2} MiB, async_wr={:.2}s)",
+                store_stats.batches_written,
+                store_stats.tiles_written,
+                store_stats.bytes_written as f64 / (1024.0 * 1024.0),
+                store_wr_secs,
+            );
+        }
+    }
+    Ok((output_index_path, t_finish.elapsed().as_secs_f64()))
+}
+
 /// Executes the end-to-end `GLobster` parallel Macro-Region gVCF merge pipeline.
 pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
+    if let Some(ref write_path) = config.write_store
+        && config.target_regions.is_some()
+    {
+        bail!(
+            "cannot use --write-store ({}) together with --regions/-r/-R; .glst stores do not record region filters and must be built or updated over full inputs",
+            write_path.display()
+        );
+    }
     if let Some(pvcf_path) = &config.base_pvcf {
         return run_pvcf_update_pipeline(config, pvcf_path);
     }
@@ -2602,6 +2644,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 let batch_blob = enc_res?;
                 let (st_ok, st_wait_secs, st_q, st_timing) = st.send(batch_blob)?;
                 if !st_ok {
+                    acc.store_aborted = true;
                     return Ok(false);
                 }
                 Some((store_enc_secs, st_wait_secs, st_q, st_timing))
@@ -2795,24 +2838,13 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     })?;
     write_index_secs += loop_writer_secs;
 
-    if config.verbose {
-        eprintln!("[globster] Finalizing output stream and writing index...");
-    }
-    let t_finish = Instant::now();
-    let output_index_path = vcf_writer.finish_with_index()?;
-    if let Some(st) = async_store_writer {
-        let (store_stats, store_wr_secs) = st.finish()?;
-        if config.verbose {
-            eprintln!(
-                "[globster] Wrote .glst store ({} batch(es), {} tile(s), {:.2} MiB, async_wr={:.2}s)",
-                store_stats.batches_written,
-                store_stats.tiles_written,
-                store_stats.bytes_written as f64 / (1024.0 * 1024.0),
-                store_wr_secs,
-            );
-        }
-    }
-    write_index_secs += t_finish.elapsed().as_secs_f64();
+    let (output_index_path, finalize_secs) = finalize_cohort_and_store(
+        vcf_writer,
+        async_store_writer,
+        acc.store_aborted,
+        config.verbose,
+    )?;
+    write_index_secs += finalize_secs;
 
     Ok(MergeStats {
         num_samples: cohort.samples.len(),
@@ -3076,11 +3108,6 @@ fn run_store_merge_pipeline(
         if same_file_path(store_dir, write_path) {
             if new_samples.is_empty() {
                 None
-            } else if config.target_regions.is_some() {
-                bail!(
-                    "cannot append in-place to {} with --regions/-r active; write to a separate --write-store path instead",
-                    write_path.display()
-                );
             } else {
                 let new_inputs: Vec<StoreSampleInput> = new_samples
                     .iter_mut()
@@ -3287,9 +3314,10 @@ fn run_store_merge_pipeline(
     let last_writer_timing = WriterTimingAtomics::default();
     let last_writer_timing_ref = &last_writer_timing;
 
-    let loop_writer_secs = std::thread::scope(|scope| -> Result<f64> {
-        let mut batch_writer = {
-            let writer_ref = &mut vcf_writer;
+    let (loop_writer_secs, store_aborted) =
+        std::thread::scope(|scope| -> Result<(f64, bool)> {
+            let mut batch_writer = {
+                let writer_ref = &mut vcf_writer;
             let (tx, rx) = std::sync::mpsc::sync_channel::<WriteBatch>(ASYNC_WRITER_QUEUE_DEPTH);
             let handle = std::thread::Builder::new()
                 .name(String::from("globster-wr"))
@@ -3584,6 +3612,7 @@ fn run_store_merge_pipeline(
         let mut mem_log = MemLogCache::new();
         let mut verbose_gate = VerboseLogGate::new();
         let mut loop_res: Result<()> = Ok(());
+        let mut store_aborted = false;
         loop {
             let t_wait = Instant::now();
             let Ok(ingested) = rx_ingest.recv() else {
@@ -3783,7 +3812,10 @@ fn run_store_merge_pipeline(
                         Ok((true, st_wait_secs, st_q, st_timing)) => {
                             Some((store_enc_secs, st_wait_secs, st_q, st_timing))
                         }
-                        Ok((false, _, _, _)) => break,
+                        Ok((false, _, _, _)) => {
+                            store_aborted = true;
+                            break;
+                        }
                         Err(e) => {
                             loop_res = Err(e);
                             break;
@@ -3901,25 +3933,17 @@ fn run_store_merge_pipeline(
         loop_res?;
         ingest_res?;
         prefetch_res?;
-        Ok(writer_secs)
+        Ok((writer_secs, store_aborted))
     })?;
     write_index_secs += loop_writer_secs;
 
-    let t_finish = Instant::now();
-    let output_index_path = vcf_writer.finish_with_index()?;
-    if let Some((st, _)) = async_store_writer {
-        let (store_stats, store_wr_secs) = st.finish()?;
-        if config.verbose {
-            eprintln!(
-                "[globster] Wrote .glst store ({} batch(es), {} tile(s), {:.2} MiB, async_wr={:.2}s)",
-                store_stats.batches_written,
-                store_stats.tiles_written,
-                store_stats.bytes_written as f64 / (1024.0 * 1024.0),
-                store_wr_secs,
-            );
-        }
-    }
-    write_index_secs += t_finish.elapsed().as_secs_f64();
+    let (output_index_path, finalize_secs) = finalize_cohort_and_store(
+        vcf_writer,
+        async_store_writer.map(|(st, _)| st),
+        store_aborted,
+        config.verbose,
+    )?;
+    write_index_secs += finalize_secs;
 
     Ok(MergeStats {
         num_samples: total_samples,
@@ -4126,11 +4150,6 @@ fn run_pvcf_update_pipeline(
             if same_file_path(store_path, write_path) {
                 if new_inputs.is_empty() {
                     None
-                } else if config.target_regions.is_some() {
-                    bail!(
-                        "cannot append in-place to {} with --regions/-r active; write to a separate --write-store path instead",
-                        write_path.display()
-                    );
                 } else {
                     Some(StoreWriter::open_for_append(
                         write_path,
@@ -4269,6 +4288,7 @@ fn run_pvcf_update_pipeline(
         );
     }
 
+    let mut store_aborted = false;
     for (reg_idx, region) in macro_regions.iter().enumerate() {
         let pct_before = if total_bp > 0 {
             (done_bp as f64) * 100.0 / (total_bp as f64)
@@ -4392,6 +4412,7 @@ fn run_pvcf_update_pipeline(
                 .encode_window_tiles(&slot_meta, &new_window_buffers)?;
             let (ok, _, _, _) = st.send(batch_blob)?;
             if !ok {
+                store_aborted = true;
                 break;
             }
         }
@@ -4665,24 +4686,13 @@ fn run_pvcf_update_pipeline(
         }
     }
 
-    if config.verbose {
-        eprintln!("[globster] Finalizing output stream and writing index...");
-    }
-    let t_finish = Instant::now();
-    let output_index_path = vcf_writer.finish_with_index()?;
-    if let Some(st) = async_store_writer {
-        let (store_stats, store_wr_secs) = st.finish()?;
-        if config.verbose {
-            eprintln!(
-                "[globster] Wrote .glst store ({} batch(es), {} tile(s), {:.2} MiB, async_wr={:.2}s)",
-                store_stats.batches_written,
-                store_stats.tiles_written,
-                store_stats.bytes_written as f64 / (1024.0 * 1024.0),
-                store_wr_secs,
-            );
-        }
-    }
-    write_index_secs += t_finish.elapsed().as_secs_f64();
+    let (output_index_path, finalize_secs) = finalize_cohort_and_store(
+        vcf_writer,
+        async_store_writer,
+        store_aborted,
+        config.verbose,
+    )?;
+    write_index_secs += finalize_secs;
 
     Ok(MergeStats {
         num_samples: all_sample_names.len(),

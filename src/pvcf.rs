@@ -105,6 +105,15 @@ impl BcfDecodeMaps {
             filter_by_id.push(f);
             s_idx += 1;
         }
+        // Fallback if sparse IDX= entries exist beyond the first gap: check header.filters().
+        for name in header.filters().keys() {
+            if let Some(id) = strings.get_index_of(name) {
+                if id >= filter_by_id.len() {
+                    filter_by_id.resize(id + 1, SiteFilter::PASS);
+                }
+                insert_site_filter_token(&mut filter_by_id[id], name.as_bytes());
+            }
+        }
         let get_str_id = |k: &str| strings.get_index_of(k).map(|i| i as i32);
         Self {
             contig_id_by_name,
@@ -4338,5 +4347,31 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_bcf_decode_maps_sparse_filter_idx_fallback() {
+        let hdr_text = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##contig=<ID=chr1,length=100000,IDX=0>\n",
+            "##FILTER=<ID=PASS,Description=\"All filters passed\",IDX=0>\n",
+            "##FILTER=<ID=LowQual,Description=\"Low quality\",IDX=25>\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        );
+        let mut parser = noodles::vcf::header::Parser::default();
+        let mut string_maps = noodles::vcf::header::StringMaps::default();
+        for line in hdr_text.lines() {
+            let entry = parser.parse_partial(line.as_bytes()).unwrap();
+            string_maps.insert_entry(&entry).unwrap();
+        }
+        let mut header = parser.finish().unwrap();
+        *header.string_maps_mut() = string_maps;
+        let maps = BcfDecodeMaps::from_header(&header);
+        assert_eq!(maps.filter_by_id.first().copied(), Some(SiteFilter::PASS));
+        assert_eq!(
+            maps.filter_by_id.get(25).copied(),
+            Some(SiteFilter::LOW_QUAL),
+            "FILTER beyond IDX gap must not silently decode as PASS"
+        );
     }
 }

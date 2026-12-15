@@ -1834,5 +1834,58 @@ chr1\t120002\t.\tT\t<*>\t0\t.\tEND=150000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:39:22:24:
     assert_eq!(fresh_gts, inc4_gts);
     assert_eq!(fresh_gts, from_upd4_gts);
 
+    // 5. Using --write-store together with --regions/-r must be rejected cleanly across all modes.
+    let s5 = dir.path().join("S5.g.vcf.gz");
+    write_indexed_gvcf_from_str(&s5, s4_txt)?;
+    let bad_region_store = dir.path().join("bad_region.glst");
+    let bad_out = dir.path().join("bad_region.bcf");
+    for bad_args in [
+        vec![
+            s5.to_str().unwrap(),
+            "--write-store",
+            bad_region_store.to_str().unwrap(),
+            "-r",
+            "chr25:1-200",
+            "-o",
+            bad_out.to_str().unwrap(),
+        ],
+        vec![
+            "--store",
+            inc_store.to_str().unwrap(),
+            "--write-store",
+            bad_region_store.to_str().unwrap(),
+            "-r",
+            "chr25:1-200",
+            s5.to_str().unwrap(),
+            "-o",
+            bad_out.to_str().unwrap(),
+        ],
+        vec![
+            "--pvcf",
+            inc4_bcf.to_str().unwrap(),
+            "--write-store",
+            inc_store.to_str().unwrap(),
+            "-r",
+            "chr25:1-200",
+            s5.to_str().unwrap(),
+            "-o",
+            bad_out.to_str().unwrap(),
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_globster"))
+            .args(&bad_args)
+            .output()?;
+        assert!(
+            !output.status.success(),
+            "expected failure for --write-store + -r with {:?}",
+            bad_args
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--write-store") && stderr.contains("--regions"),
+            "unexpected stderr for {bad_args:?}: {stderr}"
+        );
+    }
+
     Ok(())
 }
