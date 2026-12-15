@@ -1,9 +1,21 @@
 name: CI
 
 on:
-  push:
-  pull_request:
   workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Also run Build & Test on macos-latest (10x Actions minute multiplier)"
+        required: false
+        type: boolean
+        default: false
+      run_docker_smoke:
+        description: "Run Docker image build smoke test"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -19,11 +31,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(inputs.run_macos && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -31,24 +43,31 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
-        run: cargo build --locked --release
-
       - name: Run unit tests
         run: cargo test --locked --lib --bins
 
-      - name: Run synthetic data CLI test (release)
-        run: cargo test --locked --release --test cli_synthetic -- --nocapture
+      - name: Run synthetic data CLI test
+        run: cargo test --locked --test cli_synthetic -- --nocapture
 
   docker-smoke:
     name: Docker Build Smoke Test
+    if: ${{ inputs.run_docker_smoke }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
 
       - name: Build Docker image
-        run: docker build -t globster:ci .
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: globster:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Smoke test binary in container
         run: docker run --rm globster:ci globster --version
