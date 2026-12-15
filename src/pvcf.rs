@@ -43,8 +43,9 @@ use crate::parser::{
 use crate::pl::{allele_matches_padded, diploid_pl_index};
 use crate::ploidy::{ContigPloidyContext, EffectivePloidy};
 use crate::schema::{
-    AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
-    REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, VariantRecord,
+    AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_EXACT_SITE_ONLY,
+    REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock,
+    VariantRecord,
 };
 use crate::unifier::{
     UnifiedSite, format_uncalled_alt, has_called_spanning_deletion, is_local_allele_called,
@@ -2676,6 +2677,7 @@ pub fn synthesize_existing_sample_window_buffer(
     win_end: u32,
 ) -> PackedWindowBuffer {
     let mut buf = PackedWindowBuffer::new();
+    buf.is_pvcf_synthesized = true;
 
     for rec in spanning_records.iter().chain(base_records.iter()) {
         if sample_idx >= rec.samples.len() {
@@ -2734,13 +2736,30 @@ pub fn synthesize_existing_sample_window_buffer(
             }
         }
 
+        let is_missing_gt_call =
+            call.gt[0].is_missing() || (!call.is_haploid() && call.gt[1].is_missing());
+        // A multi-base `./.` record from an earlier window (`pos < win_start`) can never match
+        // a site inside `[win_start, win_end]` and must not poison `0/0` sites after clamping.
+        if is_missing_gt_call
+            && !has_called_alt
+            && rec.site.ref_allele.len() > 1
+            && rec.site.pos < win_start
+        {
+            continue;
+        }
+
         let is_ref_block_call =
             call.laa.is_empty() && call.ad.is_empty() && call.vaf.is_empty() && !has_called_alt;
 
         if is_ref_block_call {
             let mut flags = 0u8;
-            if call.gt[0].is_missing() || (!call.is_haploid() && call.gt[1].is_missing()) {
+            if is_missing_gt_call {
                 flags |= REF_FLAG_MISSING_GT;
+                if rec.site.ref_allele.len() > 1 {
+                    // A `./.` call at a multi-base pVCF site only means that site's own span could
+                    // not be called; never let partial overlaps poison neighboring `0/0` sites.
+                    flags |= REF_FLAG_EXACT_SITE_ONLY;
+                }
             }
             if call.is_haploid() {
                 flags |= REF_FLAG_HAPLOID;
@@ -2752,8 +2771,7 @@ pub fn synthesize_existing_sample_window_buffer(
                 flags |= REF_FLAG_HAS_GQ;
             }
 
-            let is_missing_gt = flags & REF_FLAG_MISSING_GT != 0;
-            let (pl_00, pl_01, pl_11) = if call.pl.is_empty() && !is_missing_gt {
+            let (pl_00, pl_01, pl_11) = if call.pl.is_empty() && !is_missing_gt_call {
                 let gq_u16 = u16::from(call.gq.unwrap_or(0));
                 if call.is_haploid() {
                     (0, gq_u16, gq_u16)
@@ -4375,5 +4393,230 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             Some(SiteFilter::LOW_QUAL),
             "FILTER beyond IDX gap must not silently decode as PASS"
         );
+    }
+
+    #[test]
+    fn test_pvcf_multibase_missing_refblock_does_not_poison_neighbor_homref() -> Result<()> {
+        use crate::{MergeConfig, PloidyConfig, run_merge_pipeline};
+        use noodles::bgzf;
+        use std::io::Read as _;
+
+        // Covers three regression cases in Strategy 3 (`--pVCF` without base gVCFs):
+        // 1. Downstream poisoning: `1000` (`REF=CT`, `S1=./.`) overlapping `1001` (`REF=T`, `S1=0/0`).
+        // 2. Upstream poisoning: `2000` (`REF=TCTTCTTC`, `S1=0/0`) overlapped by `2006` (`REF=TCTTCTTCT`, `S1=./.`).
+        // 3. Exact-site preservation: `1000` and `2006` stay `./.` (with DP/FT intact) even when
+        //    `S3` makes the interval dirty or expands `REF` at `1000`, and a spanning `./.` from
+        //    before `win_start` does not poison a site at `win_start`.
+        let dir = tempdir()?;
+        let s1_path = dir.path().join("S1.g.vcf.gz");
+        let s2_path = dir.path().join("S2.g.vcf.gz");
+        let s3_path = dir.path().join("S3.g.vcf.gz");
+
+        // S3 adds a longer deletion at 1000 (expanding REF `CT` -> `CTG`), a new ALT at 1001,
+        // a new ALT at 2000, and a 3-bp deletion at 3000 spanning a 1-bp `./.` site at 3001.
+        let s1_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=100000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t1000\t.\tC\t<*>\t0\tLowQual\tEND=1000\tGT:GQ:DP:MIN_DP:PL\t./.:0:12:12:0,0,0
+chr1\t1001\t.\tT\t<*>\t0\t.\tEND=2009\tGT:GQ:DP:MIN_DP:PL\t0/0:40:25:20:0,40,400
+chr1\t2010\t.\tT\t<*>\t0\tLowQual\tEND=2020\tGT:GQ:DP:MIN_DP:PL\t./.:0:8:8:0,0,0
+chr1\t2021\t.\tN\t<*>\t0\t.\tEND=3000\tGT:GQ:DP:MIN_DP:PL\t0/0:40:25:25:0,40,400
+chr1\t3001\t.\tC\t<*>\t0\tLowQual\tEND=3001\tGT:GQ:DP:MIN_DP:PL\t./.:0:5:5:0,0,0
+chr1\t3002\t.\tT\t<*>\t0\t.\tEND=3010\tGT:GQ:DP:MIN_DP:PL\t0/0:40:25:25:0,40,400
+";
+        let s2_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=100000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2
+chr1\t1000\t.\tCT\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,480,500,520,990
+chr1\t1001\t.\tT\tTTA,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,480,500,520,990
+chr1\t1002\t.\tN\t<*>\t0\t.\tEND=1999\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
+chr1\t2000\t.\tTCTTCTTC\tT,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15,0:0.5,0:480,0,500,520,540,990
+chr1\t2001\t.\tN\t<*>\t0\t.\tEND=2005\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
+chr1\t2006\t.\tTTCTTCTTC\tT,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15,0:0.5,0:480,0,500,520,540,990
+chr1\t2007\t.\tN\t<*>\t0\t.\tEND=2999\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
+chr1\t3000\t.\tT\tA,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,480,500,520,990
+chr1\t3001\t.\tC\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,480,500,520,990
+chr1\t3002\t.\tT\tA,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,480,500,520,990
+chr1\t3003\t.\tN\t<*>\t0\t.\tEND=3010\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
+";
+        let s3_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=100000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS3
+chr1\t1000\t.\tCTG\tC,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,480,500,520,990
+chr1\t1001\t.\tT\tTTT,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,480,500,520,990
+chr1\t1002\t.\tN\t<*>\t0\t.\tEND=1999\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
+chr1\t2000\t.\tTCTTCTTC\tTCTT,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15,0:0.5,0:480,0,500,520,540,990
+chr1\t2001\t.\tN\t<*>\t0\t.\tEND=2999\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
+chr1\t3000\t.\tTCT\tT,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15,0:0.5,0:480,0,500,520,540,990
+chr1\t3001\t.\tN\t<*>\t0\t.\tEND=3010\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
+";
+        write_indexed_gvcf_from_str(&s1_path, s1_vcf)?;
+        write_indexed_gvcf_from_str(&s2_path, s2_vcf)?;
+        write_indexed_gvcf_from_str(&s3_path, s3_vcf)?;
+
+        for local_alleles in [false, true] {
+            let tag = if local_alleles { "v45" } else { "v42" };
+            let make_cfg = |gvcfs: Vec<std::path::PathBuf>, out: std::path::PathBuf, base: Option<std::path::PathBuf>| {
+                MergeConfig {
+                    input_gvcfs: gvcfs,
+                    output_vcf: out,
+                    base_pvcf: base,
+                    index_format: OutputIndexFormat::Tbi,
+                    target_regions: None,
+                    ploidy_config: PloidyConfig::new(),
+                    filter_config: FilterConfig {
+                        local_alleles,
+                        ..FilterConfig::default()
+                    },
+                    macro_region_size: 100_000_000,
+                    window_size: 100_000,
+                    memory_budget_bytes: None,
+                    verbose: false,
+                    io_config: crate::IoConfig::default(),
+                    ..MergeConfig::default()
+                }
+            };
+
+            let batch_out = dir.path().join(format!("batch_{tag}.vcf.gz"));
+            let base_out = dir.path().join(format!("base_{tag}.vcf.gz"));
+            let inc_out = dir.path().join(format!("inc_{tag}.vcf.gz"));
+            run_merge_pipeline(&make_cfg(vec![s1_path.clone(), s2_path.clone(), s3_path.clone()], batch_out.clone(), None))?;
+            run_merge_pipeline(&make_cfg(vec![s1_path.clone(), s2_path.clone()], base_out.clone(), None))?;
+            run_merge_pipeline(&make_cfg(vec![s3_path.clone()], inc_out.clone(), Some(base_out)))?;
+
+            type S1CallSummary = (String, String, Option<String>, Option<String>);
+            let read_s1 = |path: &Path| -> Result<Vec<S1CallSummary>> {
+                let mut text = String::new();
+                bgzf::io::Reader::new(File::open(path)?).read_to_string(&mut text)?;
+                Ok(text
+                    .lines()
+                    .filter(|l| !l.starts_with('#'))
+                    .map(|l| {
+                        let f: Vec<&str> = l.split('\t').collect();
+                        let fmt_keys: Vec<&str> = f[8].split(':').collect();
+                        let vals: Vec<&str> = f[9].split(':').collect();
+                        let get_field = |key: &str| {
+                            fmt_keys
+                                .iter()
+                                .position(|&k| k == key)
+                                .and_then(|i| vals.get(i))
+                                .map(|v| (*v).to_string())
+                        };
+                        (f[1].to_string(), vals[0].to_string(), get_field("DP"), get_field("FT"))
+                    })
+                    .collect())
+            };
+
+            let batch_s1 = read_s1(&batch_out)?;
+            let inc_s1 = read_s1(&inc_out)?;
+            assert_eq!(inc_s1, batch_s1, "local_alleles={local_alleles}: incremental S1 must match batch");
+            assert_eq!(inc_s1[0], ("1000".into(), "./.".into(), Some("12".into()), Some("LowQual".into())));
+            assert_eq!(inc_s1[1].0, "1001");
+            assert_eq!(inc_s1[1].1, "0/0");
+            assert_eq!(inc_s1[2].0, "2000");
+            assert_eq!(inc_s1[2].1, "0/0");
+            assert_eq!(inc_s1[3].0, "2006");
+            assert_eq!(inc_s1[3].1, "./.");
+            // 1-bp `./.` at 3001 retains DP=5 & FT=LowQual when spanned by S3's 3-bp del at 3000.
+            assert_eq!(inc_s1[4], ("3000".into(), "./.".into(), Some("5".into()), Some("LowQual".into())));
+        }
+
+        // Helper for concise single-sample base-pVCF records in unit checks below.
+        let make_site = |pos: u32, ref_b: &[u8], alt_b: &[u8], call: SampleGenotypeCall| {
+            let mut samples = SampleColumns::with_capacity(1, 1);
+            samples.push_ref(&call);
+            MergedSiteRecord {
+                site: UnifiedSite {
+                    pos,
+                    ref_allele: AlleleBytes::from_slice(ref_b),
+                    alt_alleles: smallvec![AlleleBytes::from_slice(alt_b)],
+                    uncalled_alts: smallvec![],
+                    qual: 40.0,
+                },
+                filter: SiteFilter::PASS,
+                info_ns: 0,
+                info_an: 0,
+                info_ac: smallvec![0],
+                info_af: smallvec![0.0],
+                info_aq: smallvec![0],
+                info_dp: u32::from(call.dp.unwrap_or(0)),
+                rich_info: RichInfoFields::default(),
+                samples,
+            }
+        };
+
+        // Unit check: a spanning `./.` record starting before `win_start` must be skipped so
+        // clamping never turns it into a missing block at `win_start`.
+        let span_rec = make_site(
+            995,
+            b"AAAAAAAAAA", // 995..=1004 crosses win_start=1000
+            b"A",
+            SampleGenotypeCall {
+                gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+                ft: Some(FilterStatus::LowQual),
+                gq: Some(0),
+                dp: Some(12),
+                min_dp: Some(12),
+                pl: smallvec![0, 0, 0],
+                ..SampleGenotypeCall::default()
+            },
+        );
+        let buf = synthesize_existing_sample_window_buffer(&[], &[span_rec], 0, 1000, 2000);
+        assert!(buf.ref_blocks.is_empty());
+        assert!(buf.variants.is_empty());
+
+        // Unit check: multi-base `./.` with AD/LAD (`buf.variants`) also must not poison an
+        // overlapping downstream `0/0` site via `variant_to_ref_block`.
+        let ad_miss_rec = make_site(
+            4000,
+            b"CT",
+            b"C",
+            SampleGenotypeCall {
+                gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+                ft: Some(FilterStatus::NoCall),
+                gq: Some(0),
+                dp: Some(9),
+                ad: smallvec![6, 3],
+                vaf: smallvec![0.33],
+                pl: smallvec![0, 0, 0],
+                ..SampleGenotypeCall::default()
+            },
+        );
+        let dn_homref_rec = make_site(
+            4001,
+            b"T",
+            b"G",
+            SampleGenotypeCall {
+                gt: [GenotypeAllele::REF, GenotypeAllele::REF],
+                ft: Some(FilterStatus::Pass),
+                gq: Some(27),
+                dp: Some(9),
+                min_dp: Some(9),
+                pl: smallvec![0, 27, 270],
+                ..SampleGenotypeCall::default()
+            },
+        );
+        let synth = synthesize_existing_sample_window_buffer(
+            &[ad_miss_rec, dn_homref_rec],
+            &[],
+            0,
+            3900,
+            4100,
+        );
+        let agg = crate::pl::aggregate_ref_blocks_with_variants_scoped(
+            &synth.ref_blocks,
+            &synth.variants,
+            4001,
+            4001,
+            synth.is_pvcf_synthesized,
+        )
+        .expect("downstream 4001 must resolve to 0/0");
+        assert!(!agg.is_missing(), "multi-base ./. with AD at 4000 must not poison 0/0 at 4001");
+        assert_eq!(agg.gq, 27);
+
+        Ok(())
     }
 }

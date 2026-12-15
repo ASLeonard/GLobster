@@ -1,6 +1,7 @@
 use crate::schema::{
-    AlleleBytes, FilterStatus, GenotypeAllele, REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ,
-    REF_FLAG_MISSING_GT, REF_FLAG_PARTIAL_GAP, REF_FLAG_PHASED, RefBlock, VariantRecord,
+    AlleleBytes, FilterStatus, GenotypeAllele, REF_FLAG_EXACT_SITE_ONLY, REF_FLAG_HAPLOID,
+    REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PARTIAL_GAP, REF_FLAG_PHASED, RefBlock,
+    VariantRecord,
 };
 use smallvec::SmallVec;
 
@@ -196,6 +197,8 @@ pub fn aggregate_ref_blocks(
     if let Some(first) = blocks.first()
         && first.start <= span_start
         && first.end >= span_end
+        && (!first.is_exact_site_only()
+            || (first.start == span_start && first.end == span_end))
         && blocks.get(1).is_none_or(|next| next.start > span_end)
     {
         let raw_00 = first.pl_00;
@@ -268,6 +271,9 @@ pub fn aggregate_ref_blocks(
         }
         if b.start > span_end {
             break;
+        }
+        if b.is_exact_site_only() && (b.start < span_start || b.end > span_end) {
+            continue;
         }
         any_overlap = true;
 
@@ -453,6 +459,19 @@ pub fn aggregate_ref_blocks_with_variants(
     span_start: u32,
     span_end: u32,
 ) -> Option<RefBlock> {
+    aggregate_ref_blocks_with_variants_scoped(blocks, variants, span_start, span_end, false)
+}
+
+/// Like [`aggregate_ref_blocks_with_variants`], with `scope_multibase_missing` set for
+/// `--pVCF`-synthesized buffers so multi-base `./.` `VariantRecord`s are tagged
+/// [`REF_FLAG_EXACT_SITE_ONLY`] without altering raw batch gVCF merges.
+pub(crate) fn aggregate_ref_blocks_with_variants_scoped(
+    blocks: &[RefBlock],
+    variants: &[VariantRecord],
+    span_start: u32,
+    span_end: u32,
+    scope_multibase_missing: bool,
+) -> Option<RefBlock> {
     if span_start > span_end {
         return None;
     }
@@ -467,6 +486,14 @@ pub fn aggregate_ref_blocks_with_variants(
     if !has_var_overlap {
         return aggregate_ref_blocks(blocks, span_start, span_end);
     }
+
+    let push_var_as_ref = |combined: &mut SmallVec<[RefBlock; 4]>, v: &VariantRecord| {
+        let mut rb = variant_to_ref_block(v);
+        if scope_multibase_missing && rb.is_missing() && v.ref_allele.len() > 1 {
+            rb.flags |= REF_FLAG_EXACT_SITE_ONLY;
+        }
+        combined.push(rb);
+    };
 
     let mut combined: SmallVec<[RefBlock; 4]> = SmallVec::new();
     let mut b_idx = 0usize;
@@ -491,7 +518,7 @@ pub fn aggregate_ref_blocks_with_variants(
                     combined.push(*b);
                     b_idx += 1;
                 } else {
-                    combined.push(variant_to_ref_block(v));
+                    push_var_as_ref(&mut combined, v);
                     v_idx += 1;
                     // Advance past any subsequent variants that ended before `span_start`
                     while v_idx < variants.len()
@@ -507,7 +534,7 @@ pub fn aggregate_ref_blocks_with_variants(
                 b_idx += 1;
             }
             (None, Some(v)) => {
-                combined.push(variant_to_ref_block(v));
+                push_var_as_ref(&mut combined, v);
                 v_idx += 1;
                 while v_idx < variants.len()
                     && variants[v_idx].pos <= span_end
@@ -1505,5 +1532,55 @@ mod tests {
         assert_eq!(out_pl[diploid_pl_index(2, 2)], 0);
         assert_eq!(out_pl[diploid_pl_index(0, 0)], 80);
         assert_eq!(out_pl[diploid_pl_index(0, 2)], 40);
+    }
+
+    #[test]
+    fn test_exact_site_only_missing_refblock_containment() {
+        let mk_missing_var = |pos: u32, ref_b: &[u8]| VariantRecord {
+            pos,
+            qual: 0.0,
+            filter: FilterStatus::LowQual,
+            ref_allele: AlleleBytes::from_slice(ref_b),
+            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+            phased: false,
+            gq: 0,
+            dp: 5,
+            min_dp: Some(5),
+            ad: smallvec![3, 2],
+            vaf: smallvec![0.4],
+            pl: smallvec![0, 0, 0],
+            ps: None,
+        };
+
+        // Raw `variant_to_ref_block` never sets `REF_FLAG_EXACT_SITE_ONLY` (preserving regular
+        // batch gVCF coverage like `DP`/`FT`/`RNC=II` inside raw multi-base `NoCall` records).
+        let mb_var = mk_missing_var(1000, b"CT"); // 1000..=1001
+        assert!(!variant_to_ref_block(&mb_var).is_exact_site_only());
+        let raw_sub = aggregate_ref_blocks_with_variants(&[], std::slice::from_ref(&mb_var), 1001, 1001).unwrap();
+        assert!(raw_sub.is_missing() && raw_sub.dp == 5 && raw_sub.filter == FilterStatus::LowQual as u8);
+
+        // When `scope_multibase_missing` is true (`--pVCF`), partial overlaps do not poison `0/0`,
+        // while exact matches and wholly contained interior spans (`3001..=3002` in `3000..=3002`)
+        // still apply.
+        let exact = aggregate_ref_blocks_with_variants_scoped(&[], std::slice::from_ref(&mb_var), 1000, 1001, true).unwrap();
+        assert!(exact.is_missing() && exact.dp == 5);
+        assert!(aggregate_ref_blocks_with_variants_scoped(&[], std::slice::from_ref(&mb_var), 1001, 1001, true).is_none());
+
+        let homref = RefBlock::new(1001, 1005, 25, 40, 400, 40, 0);
+        let dn = aggregate_ref_blocks_with_variants_scoped(&[homref], &[mb_var], 1001, 1001, true).unwrap();
+        assert!(!dn.is_missing() && dn.gq == 40);
+
+        let up_miss = mk_missing_var(2006, b"TTCTTCTTC"); // 2006..=2014
+        let up_ref = RefBlock::new(2000, 2007, 25, 40, 400, 40, 0);
+        let up = aggregate_ref_blocks_with_variants_scoped(&[up_ref], &[up_miss], 2000, 2007, true).unwrap();
+        assert!(!up.is_missing() && up.gq == 40);
+
+        let interior = mk_missing_var(3001, b"CT"); // 3001..=3002
+        let pre = RefBlock::new(3000, 3000, 25, 40, 400, 40, 0);
+        let spanned = aggregate_ref_blocks_with_variants_scoped(&[pre], &[interior], 3000, 3002, true).unwrap();
+        assert!(spanned.is_missing());
+        assert_eq!(spanned.dp, 5);
+        assert_eq!(spanned.filter, FilterStatus::LowQual as u8);
     }
 }

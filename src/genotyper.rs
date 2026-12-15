@@ -1,6 +1,6 @@
 use crate::index::TargetInterval;
 use crate::pl::{
-    aggregate_ref_blocks, aggregate_ref_blocks_with_variants, allele_deletes_pos,
+    aggregate_ref_blocks, aggregate_ref_blocks_with_variants_scoped, allele_deletes_pos,
     allele_matches_padded, diploid_pl_count, diploid_pl_index, haploid_pl_count,
     project_ref_block_pl_with_ploidy, project_spanning_variant_pl_with_ploidy,
     project_variant_local_pl_with_ploidy, project_variant_record_pl_with_mapping,
@@ -2538,16 +2538,18 @@ pub(crate) fn reconcile_short_uncalled_span(
     variants_tail: &[VariantRecord],
     window_end: u32,
     local_alleles: bool,
+    is_pvcf_synthesized: bool,
 ) {
     if ploidy == EffectivePloidy::Zero {
         return;
     }
 
-    let agg_block = aggregate_ref_blocks_with_variants(
+    let agg_block = aggregate_ref_blocks_with_variants_scoped(
         ref_blocks_tail,
         variants_tail,
         site.pos,
         site.end_pos().min(window_end),
+        is_pvcf_synthesized,
     );
 
     if agg_block.is_none_or(|agg| agg.is_missing()) {
@@ -3249,6 +3251,7 @@ fn genotype_sample_call_into<A: FormatAggregator>(
     window_end: u32,
     contig_ploidy: Option<&ContigPloidyContext>,
     active_span_del: Option<(&VariantRecord, EffectivePloidy)>,
+    is_pvcf_synthesized: bool,
     filter_config: &FilterConfig,
     aggregator: &A,
 ) {
@@ -3294,6 +3297,7 @@ fn genotype_sample_call_into<A: FormatAggregator>(
                     &variants[var_overlap_cursor..],
                     window_end,
                     local_alleles,
+                    is_pvcf_synthesized,
                 );
             }
             if filter_config.spanning_deletions
@@ -3323,11 +3327,12 @@ fn genotype_sample_call_into<A: FormatAggregator>(
             call,
         );
         span_ploidy
-    } else if let Some(agg_block) = aggregate_ref_blocks_with_variants(
+    } else if let Some(agg_block) = aggregate_ref_blocks_with_variants_scoped(
         &ref_blocks[ref_cursor..],
         &variants[var_overlap_cursor..],
         site_pos,
         span_end,
+        is_pvcf_synthesized,
     ) {
         let ploidy = resolve_effective_ploidy(
             contig_ploidy,
@@ -3444,6 +3449,7 @@ fn genotype_single_sample_at_site<A: FormatAggregator>(
     contig_ploidy: Option<&ContigPloidyContext>,
     active_span_del: Option<(&VariantRecord, EffectivePloidy)>,
     allow_fast_ref: bool,
+    is_pvcf_synthesized: bool,
     filter_config: &FilterConfig,
     aggregator: &A,
 ) {
@@ -3498,6 +3504,7 @@ fn genotype_single_sample_at_site<A: FormatAggregator>(
         window_end,
         contig_ploidy,
         active_span_del,
+        is_pvcf_synthesized,
         filter_config,
         aggregator,
     );
@@ -3825,6 +3832,7 @@ where
                             contig_ploidy,
                             active_span_del,
                             allow_fast_ref,
+                            sample_buf.is_pvcf_synthesized,
                             filter_config,
                             aggregator,
                         );
@@ -4023,6 +4031,7 @@ pub(crate) fn genotype_sample_with_cursors<A: FormatAggregator>(
         window_end,
         ploidy_context,
         active_span_del,
+        sample_buf.is_pvcf_synthesized,
         filter_config,
         aggregator,
     );
