@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -7,6 +7,9 @@ use clap::{Parser, ValueEnum};
 use globster::genotyper::{ExtraInfoFlags, FilterConfig, VariantIdMode};
 use globster::index::TargetRegions;
 use globster::ploidy::PloidyConfig;
+use globster::store::{
+    DEFAULT_STORE_BATCH_SIZE, DEFAULT_STORE_COMPRESSION_LEVEL, StoreOptions, StoreReader,
+};
 use globster::writer::{DEFAULT_BGZF_COMPRESSION_LEVEL, OutputIndexFormat};
 use globster::{IoConfig, IoMode, MergeConfig, run_merge_pipeline};
 
@@ -245,6 +248,35 @@ struct Cli {
         value_parser = clap::value_parser!(u8).range(0..=9)
     )]
     compression_level: u8,
+
+    /// Existing `.glst` binary gVCF store file (`--store`) to read existing samples from.
+    #[arg(long = "store", value_name = "FILE")]
+    store: Option<PathBuf>,
+
+    /// Output `.glst` binary gVCF store file (`--write-store`) to create or append during merge/update.
+    #[arg(long = "write-store", value_name = "FILE")]
+    write_store: Option<PathBuf>,
+
+    /// Number of samples grouped per `.glst` sample batch (default: 256).
+    #[arg(long = "store-batch-size", default_value_t = DEFAULT_STORE_BATCH_SIZE, value_name = "N")]
+    store_batch_size: usize,
+
+    /// Compression level for `.glst` store payloads (0 = uncompressed raw, 1..=9 = DEFLATE, default: 2).
+    #[arg(
+        long = "store-compression-level",
+        default_value_t = DEFAULT_STORE_COMPRESSION_LEVEL,
+        value_name = "LEVEL",
+        value_parser = clap::value_parser!(u8).range(0..=9)
+    )]
+    store_compression_level: u8,
+
+    /// Omit verbatim raw VCF header templates from `.glst` store headers (keeps only structured provenance/contigs).
+    #[arg(long = "store-no-raw-headers")]
+    store_no_raw_headers: bool,
+
+    /// Write the `.glst` master tile directory to a separate `.glidx` sidecar file instead of embedding at EOF.
+    #[arg(long = "store-external-index")]
+    store_external_index: bool,
 }
 
 fn collect_input_paths(cli: &Cli) -> Result<Vec<PathBuf>> {
@@ -259,8 +291,10 @@ fn collect_input_paths(cli: &Cli) -> Result<Vec<PathBuf>> {
             }
         }
     }
-    if paths.is_empty() {
-        bail!("no input .g.vcf.gz files provided (pass positional GVCF paths or --file-list)");
+    if paths.is_empty() && cli.store.is_none() {
+        bail!(
+            "no input .g.vcf.gz files or --store provided (pass positional GVCF paths, --file-list, or --store)"
+        );
     }
     Ok(paths)
 }
@@ -355,24 +389,27 @@ fn main() -> Result<()> {
         Some(CliMemoryBudget::Auto) => globster::detect_memory_limit_bytes(),
         Some(CliMemoryBudget::Bytes(b)) => Some(b),
     };
-    let window_size = match cli.window_size {
-        Some(w) => w,
-        None => {
-            let sizing_samples = if memory_budget_bytes.is_some()
-                && let Some(pvcf_path) = cli.pvcf.as_deref()
-            {
-                globster::pvcf::BasePvcfDataset::sample_count(pvcf_path)?
-                    .saturating_add(input_gvcfs.len())
-            } else {
-                input_gvcfs.len()
-            };
-            globster::auto_window_size_with_budget(sizing_samples, memory_budget_bytes)
-        }
+    let window_size = resolve_window_size(
+        cli.window_size,
+        cli.pvcf.as_deref(),
+        cli.store.as_deref(),
+        cli.write_store.as_deref(),
+        input_gvcfs.len(),
+        memory_budget_bytes,
+    )?;
+    let store_options = StoreOptions {
+        batch_size: cli.store_batch_size,
+        compression_level: cli.store_compression_level,
+        include_raw_headers: !cli.store_no_raw_headers,
+        external_index: cli.store_external_index,
     };
     let config = MergeConfig {
         input_gvcfs,
         output_vcf: cli.output.clone(),
         base_pvcf: cli.pvcf.clone(),
+        input_store: cli.store.clone(),
+        write_store: cli.write_store.clone(),
+        store_options,
         index_format,
         target_regions,
         ploidy_config,
@@ -426,6 +463,47 @@ fn main() -> Result<()> {
     );
 
     Ok(())
+}
+
+/// Resolves the processing/store window size, pinning to the existing store's `tile_size()`
+/// whenever `--window-size` is omitted and appending to an existing `.glst` store.
+fn resolve_window_size(
+    cli_window_size: Option<u32>,
+    pvcf: Option<&Path>,
+    store: Option<&Path>,
+    write_store: Option<&Path>,
+    num_input_gvcfs: usize,
+    memory_budget_bytes: Option<u64>,
+) -> Result<u32> {
+    if let Some(w) = cli_window_size {
+        return Ok(w);
+    }
+    let append_store = if write_store.is_some() {
+        store.or_else(|| pvcf.and(write_store).filter(|p| p.is_file()))
+    } else {
+        None
+    };
+    if let Some(store_path) = append_store {
+        return Ok(StoreReader::open(store_path)?.tile_size());
+    }
+    let sizing_samples = if memory_budget_bytes.is_some() {
+        if let Some(pvcf_path) = pvcf {
+            globster::pvcf::BasePvcfDataset::sample_count(pvcf_path)?
+                .saturating_add(num_input_gvcfs)
+        } else if let Some(store_dir) = store {
+            StoreReader::open(store_dir)?
+                .num_samples()
+                .saturating_add(num_input_gvcfs)
+        } else {
+            num_input_gvcfs
+        }
+    } else {
+        num_input_gvcfs
+    };
+    Ok(globster::auto_window_size_with_budget(
+        sizing_samples,
+        memory_budget_bytes,
+    ))
 }
 
 #[cfg(test)]
@@ -856,5 +934,75 @@ mod tests {
             "auto",
         ]);
         assert_eq!(cli_auto.memory_budget, Some(CliMemoryBudget::Auto));
+    }
+
+    #[test]
+    fn test_resolve_window_size_pins_to_existing_store_tile_size() {
+        use globster::index::{ContigInfo, SampleCallerProvenance};
+        use globster::store::{StoreSampleInput, StoreWriter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("cohort.glst");
+        let dummy_pvcf = dir.path().join("base.bcf");
+        fs::write(&dummy_pvcf, b"").unwrap();
+        let contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr1".to_string(),
+            length: Some(1_000_000),
+        }];
+        let samples = vec![StoreSampleInput {
+            sample_name: "S1".to_string(),
+            provenance: SampleCallerProvenance::default(),
+            raw_header_lines: None,
+        }];
+        let w = StoreWriter::create(&store_path, &contigs, &samples, 100_000, StoreOptions::default())
+            .unwrap();
+        w.finish().unwrap();
+
+        let tight_budget = Some(16 * 1024 * 1024 * 1024);
+        // Without write_store, 1 + 900 samples under a 16 GiB budget shrinks to 50_000.
+        assert_eq!(
+            resolve_window_size(None, None, Some(&store_path), None, 900, tight_budget).unwrap(),
+            50_000
+        );
+        // Appending with --store + --write-store pins to the existing store's 100_000 tile_size.
+        assert_eq!(
+            resolve_window_size(
+                None,
+                None,
+                Some(&store_path),
+                Some(&store_path),
+                900,
+                tight_budget
+            )
+            .unwrap(),
+            100_000
+        );
+        // Appending via --pvcf + existing --write-store also pins to 100_000.
+        assert_eq!(
+            resolve_window_size(
+                None,
+                Some(&dummy_pvcf),
+                None,
+                Some(&store_path),
+                900,
+                tight_budget
+            )
+            .unwrap(),
+            100_000
+        );
+        // Explicit --window-size still overrides.
+        assert_eq!(
+            resolve_window_size(
+                Some(50_000),
+                None,
+                Some(&store_path),
+                Some(&store_path),
+                900,
+                tight_budget
+            )
+            .unwrap(),
+            50_000
+        );
     }
 }

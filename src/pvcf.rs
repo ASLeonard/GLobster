@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -9,12 +9,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use noodles::bcf;
 use noodles::bgzf::VirtualPosition;
 use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
+#[cfg(test)]
 use noodles::vcf::variant::RecordBuf;
-use noodles::vcf::variant::record::ReferenceBases as _;
+#[cfg(test)]
 use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
+#[cfg(test)]
 use noodles::vcf::variant::record_buf::info::field::{
     Value as InfoValue, value::Array as InfoArray,
 };
+#[cfg(test)]
 use noodles::vcf::variant::record_buf::samples::sample::value::{
     Array as SampleArray, Value as SampleValue,
 };
@@ -22,11 +25,11 @@ use rayon::prelude::*;
 use smallvec::SmallVec;
 
 use crate::genotyper::{
-    FilterConfig, FormatAggregator, MergedSiteRecord, NoCallReason, RichInfoAccum, RichInfoFields,
-    SampleColumns, SampleGenotypeCall, SiteFilter, advance_sample_cursors, apply_sample_masking,
-    compute_sample_allele_aq, expand_local_call_to_dense, finalize_merged_site,
-    genotype_sample_with_cursors, localize_dense_call, record_site_evidence,
-    resolve_effective_ploidy,
+    BCF_U16_EOV, BCF_U16_MISSING, FilterConfig, FormatAggregator, MergedSiteRecord, NoCallReason,
+    RichInfoAccum, RichInfoFields, SOA_FT_MISSING, SampleColumns, SampleGenotypeCall, SiteFilter,
+    advance_sample_cursors, apply_sample_masking, compute_sample_allele_aq,
+    expand_local_call_to_dense, finalize_merged_site, genotype_sample_with_cursors,
+    localize_dense_call, record_site_evidence, resolve_effective_ploidy,
 };
 use crate::index::{
     ContigInfo, FastBgzfReader, LoadedIndex, MacroRegion, PreadFileReader, SampleCallerProvenance,
@@ -49,6 +52,97 @@ use crate::unifier::{
 };
 use crate::writer::OutputFormat;
 
+#[derive(Debug, Clone)]
+struct BcfDecodeMaps {
+    contig_id_by_name: HashMap<String, i32>,
+    filter_by_id: Vec<SiteFilter>,
+    info_dp: Option<i32>,
+    info_ns: Option<i32>,
+    info_an: Option<i32>,
+    info_ac: Option<i32>,
+    info_af: Option<i32>,
+    info_aq: Option<i32>,
+    info_uncalled: Option<i32>,
+    fmt_gt: Option<i32>,
+    fmt_gq: Option<i32>,
+    fmt_dp: Option<i32>,
+    fmt_min_dp: Option<i32>,
+    fmt_ad: Option<i32>,
+    fmt_vaf: Option<i32>,
+    fmt_pl: Option<i32>,
+    fmt_laa: Option<i32>,
+    fmt_lad: Option<i32>,
+    fmt_lvaf: Option<i32>,
+    fmt_lpl: Option<i32>,
+    fmt_ft: Option<i32>,
+    fmt_ps: Option<i32>,
+    fmt_rnc: Option<i32>,
+}
+
+impl BcfDecodeMaps {
+    fn from_header(header: &noodles::vcf::Header) -> Self {
+        let sm = header.string_maps();
+        let contigs = sm.contigs();
+        let mut contig_id_by_name = HashMap::new();
+        let mut c_idx = 0usize;
+        while let Some(name) = contigs.get_index(c_idx) {
+            contig_id_by_name.insert(name.to_string(), c_idx as i32);
+            c_idx += 1;
+        }
+        // Fallback if sparse entries exist beyond first None: check header.contigs()
+        for name in header.contigs().keys() {
+            if let Some(id) = contigs.get_index_of(name) {
+                contig_id_by_name.insert(name.clone(), id as i32);
+            }
+        }
+
+        let strings = sm.strings();
+        let mut filter_by_id = Vec::new();
+        let mut s_idx = 0usize;
+        while let Some(tok) = strings.get_index(s_idx) {
+            let mut f = SiteFilter::PASS;
+            insert_site_filter_token(&mut f, tok.as_bytes());
+            filter_by_id.push(f);
+            s_idx += 1;
+        }
+        // Fallback if sparse IDX= entries exist beyond the first gap: check header.filters().
+        for name in header.filters().keys() {
+            if let Some(id) = strings.get_index_of(name) {
+                if id >= filter_by_id.len() {
+                    filter_by_id.resize(id + 1, SiteFilter::PASS);
+                }
+                insert_site_filter_token(&mut filter_by_id[id], name.as_bytes());
+            }
+        }
+        let get_str_id = |k: &str| strings.get_index_of(k).map(|i| i as i32);
+        Self {
+            contig_id_by_name,
+            filter_by_id,
+            info_dp: get_str_id("DP"),
+            info_ns: get_str_id("NS"),
+            info_an: get_str_id("AN"),
+            info_ac: get_str_id("AC"),
+            info_af: get_str_id("AF"),
+            info_aq: get_str_id("AQ"),
+            info_uncalled: get_str_id("UNCALLED"),
+            fmt_gt: get_str_id("GT"),
+            fmt_gq: get_str_id("GQ"),
+            fmt_dp: get_str_id("DP"),
+            fmt_min_dp: get_str_id("MIN_DP"),
+            fmt_ad: get_str_id("AD"),
+            fmt_vaf: get_str_id("VAF"),
+            fmt_pl: get_str_id("PL"),
+            fmt_laa: get_str_id("LAA"),
+            fmt_lad: get_str_id("LAD"),
+            fmt_lvaf: get_str_id("LVAF"),
+            fmt_lpl: get_str_id("LPL"),
+            fmt_ft: get_str_id("FT"),
+            fmt_ps: get_str_id("PS"),
+            fmt_rnc: get_str_id("RNC"),
+        }
+    }
+}
+
 /// Loaded metadata, cached file handle, and index for an existing population VCF/BCF (`--pVCF`).
 #[derive(Debug, Clone)]
 pub struct BasePvcfDataset {
@@ -59,6 +153,8 @@ pub struct BasePvcfDataset {
     pub contigs: Vec<ContigInfo>,
     pub sample_provenance: Vec<SampleCallerProvenance>,
     file: Arc<File>,
+    bcf_maps: Option<Arc<BcfDecodeMaps>>,
+    #[cfg(test)]
     bcf_header: Option<Arc<noodles::vcf::Header>>,
 }
 
@@ -108,6 +204,8 @@ impl BasePvcfDataset {
             contigs: meta.contigs,
             sample_provenance: meta.sample_provenance,
             file,
+            bcf_maps: meta.bcf_header.as_ref().map(|h| Arc::new(BcfDecodeMaps::from_header(h))),
+            #[cfg(test)]
             bcf_header: meta.bcf_header.map(Arc::new),
         })
     }
@@ -580,9 +678,8 @@ fn visit_pvcf_chunks<S>(
 const PVCF_BGZF_PARSE_BATCH_BYTES: usize = 16 * 1024 * 1024;
 const PVCF_BGZF_PARSE_BATCH_LINES: usize = 4096;
 /// Maximum raw BCF bytes/records buffered before dispatching a parallel decode batch.
-/// Kept smaller than VCF text because binary BCF expands into heap-allocated `RecordBuf`s.
-const PVCF_BCF_PARSE_BATCH_BYTES: usize = 4 * 1024 * 1024;
-const PVCF_BCF_PARSE_BATCH_RECORDS: usize = 512;
+const PVCF_BCF_PARSE_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const PVCF_BCF_PARSE_BATCH_RECORDS: usize = 4096;
 
 /// Parses buffered BGZF VCF lines in `raw_bytes` (indexed by `line_spans`) in parallel for
 /// `expected_samples`, appends records overlapping `region` up to `effective_end` into `out`
@@ -715,27 +812,807 @@ fn read_pvcf_bgzf_chunks(
     )
 }
 
-/// Decodes buffered BCF `batch` records in parallel using `header` for `expected_samples`,
-/// appends records overlapping `region` into `out` in input order, and clears `batch`.
+const BCF_FLOAT_MISSING_BITS: u32 = 0x7F80_0001;
+const BCF_FLOAT_EOV_BITS: u32 = 0x7F80_0002;
+
+#[inline(always)]
+fn bcf_u8(buf: &[u8], pos: &mut usize) -> Result<u8> {
+    if *pos >= buf.len() {
+        bail!("unexpected EOF reading BCF byte");
+    }
+    let v = buf[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+#[inline(always)]
+fn bcf_i16(buf: &[u8], pos: &mut usize) -> Result<i16> {
+    if *pos + 2 > buf.len() {
+        bail!("unexpected EOF reading BCF i16");
+    }
+    let v = i16::from_le_bytes(buf[*pos..*pos + 2].try_into().unwrap());
+    *pos += 2;
+    Ok(v)
+}
+
+#[inline(always)]
+fn bcf_i32(buf: &[u8], pos: &mut usize) -> Result<i32> {
+    if *pos + 4 > buf.len() {
+        bail!("unexpected EOF reading BCF i32");
+    }
+    let v = i32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    Ok(v)
+}
+
+#[inline(always)]
+fn bcf_u32(buf: &[u8], pos: &mut usize) -> Result<u32> {
+    if *pos + 4 > buf.len() {
+        bail!("unexpected EOF reading BCF u32");
+    }
+    let v = u32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    Ok(v)
+}
+
+#[inline(always)]
+fn bcf_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]> {
+    if *pos + len > buf.len() {
+        bail!("unexpected EOF reading {len} BCF bytes");
+    }
+    let s = &buf[*pos..*pos + len];
+    *pos += len;
+    Ok(s)
+}
+
+#[inline(always)]
+fn bcf_elem_size(ty: u8) -> Result<usize> {
+    match ty {
+        0 => Ok(0),
+        1 | 7 => Ok(1),
+        2 => Ok(2),
+        3 | 5 => Ok(4),
+        other => bail!("unsupported BCF typed value type {other}"),
+    }
+}
+
+#[inline(always)]
+fn read_bcf_scalar_int(buf: &[u8], pos: &mut usize) -> Result<Option<i32>> {
+    let b = bcf_u8(buf, pos)?;
+    let ty = b & 0x0f;
+    let count = b >> 4;
+    if ty == 0 || count == 0 {
+        return Ok(None);
+    }
+    if count != 1 {
+        bail!("expected scalar BCF integer, got count={count} ty={ty}");
+    }
+    match ty {
+        1 => {
+            let v = bcf_u8(buf, pos)? as i8;
+            Ok(if v == i8::MIN || v == i8::MIN + 1 {
+                None
+            } else {
+                Some(i32::from(v))
+            })
+        }
+        2 => {
+            let v = bcf_i16(buf, pos)?;
+            Ok(if v == i16::MIN || v == i16::MIN + 1 {
+                None
+            } else {
+                Some(i32::from(v))
+            })
+        }
+        3 => {
+            let v = bcf_i32(buf, pos)?;
+            Ok(if v == i32::MIN || v == i32::MIN + 1 {
+                None
+            } else {
+                Some(v)
+            })
+        }
+        other => bail!("expected BCF integer type (1..=3), got {other}"),
+    }
+}
+
+#[inline(always)]
+fn read_bcf_typed_header(buf: &[u8], pos: &mut usize) -> Result<(u8, usize)> {
+    let b = bcf_u8(buf, pos)?;
+    let ty = b & 0x0f;
+    let raw_len = (b >> 4) as usize;
+    let len = if raw_len == 15 {
+        read_bcf_scalar_int(buf, pos)?
+            .filter(|&v| v >= 0)
+            .ok_or_else(|| anyhow!("invalid BCF extended length"))? as usize
+    } else {
+        raw_len
+    };
+    Ok((ty, len))
+}
+
+#[inline(always)]
+fn bcf_int_at(bytes: &[u8], ty: u8, idx: usize) -> Option<i32> {
+    match ty {
+        1 => {
+            let v = bytes[idx] as i8;
+            if v == i8::MIN || v == i8::MIN + 1 {
+                None
+            } else {
+                Some(i32::from(v))
+            }
+        }
+        2 => {
+            let off = idx * 2;
+            let v = i16::from_le_bytes(bytes[off..off + 2].try_into().unwrap());
+            if v == i16::MIN || v == i16::MIN + 1 {
+                None
+            } else {
+                Some(i32::from(v))
+            }
+        }
+        3 => {
+            let off = idx * 4;
+            let v = i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            if v == i32::MIN || v == i32::MIN + 1 {
+                None
+            } else {
+                Some(v)
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn bcf_gt_is_eov(bytes: &[u8], ty: u8, idx: usize) -> bool {
+    match ty {
+        1 => bytes[idx] == 0x81,
+        2 => {
+            let off = idx * 2;
+            i16::from_le_bytes(bytes[off..off + 2].try_into().unwrap()) == i16::MIN + 1
+        }
+        3 => {
+            let off = idx * 4;
+            i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) == i32::MIN + 1
+        }
+        _ => true,
+    }
+}
+
+#[inline(always)]
+fn decode_bcf_gt_code(raw: Option<i32>) -> (GenotypeAllele, bool) {
+    let Some(v) = raw else {
+        return (GenotypeAllele::MISSING, false);
+    };
+    let u = v as u32;
+    let phased = (u & 1) != 0;
+    let shifted = u >> 1;
+    if shifted == 0 {
+        (GenotypeAllele::MISSING, phased)
+    } else {
+        let idx = shifted - 1;
+        if idx < u32::from(GenotypeAllele::NONE.0) {
+            (GenotypeAllele::allele(idx as u16), phased)
+        } else {
+            (GenotypeAllele::MISSING, phased)
+        }
+    }
+}
+
+#[inline(always)]
+fn trim_nul(slice: &[u8]) -> &[u8] {
+    match memchr::memchr(0, slice) {
+        Some(idx) => &slice[..idx],
+        None => slice,
+    }
+}
+
+fn decode_raw_bcf_record(
+    shared: &[u8],
+    indiv: &[u8],
+    maps: &BcfDecodeMaps,
+    expected_num_samples: usize,
+) -> Result<MergedSiteRecord> {
+    if shared.len() < 24 {
+        bail!("corrupt BCF record: shared section < 24 bytes");
+    }
+    let mut pos_cur = 4usize; // skip chrom_id (already checked)
+    let pos_0based = bcf_i32(shared, &mut pos_cur)?;
+    let pos = u32::try_from(pos_0based)
+        .map_err(|_| anyhow!("negative BCF POS {pos_0based}"))?
+        .saturating_add(1);
+    let _rlen = bcf_i32(shared, &mut pos_cur)?;
+    let qual_bits = bcf_u32(shared, &mut pos_cur)?;
+    let qual = if qual_bits == BCF_FLOAT_MISSING_BITS || qual_bits == BCF_FLOAT_EOV_BITS {
+        0.0
+    } else {
+        f32::from_bits(qual_bits)
+    };
+    let n_info = u16::from_le_bytes(bcf_slice(shared, &mut pos_cur, 2)?.try_into().unwrap()) as usize;
+    let n_allele = u16::from_le_bytes(bcf_slice(shared, &mut pos_cur, 2)?.try_into().unwrap()) as usize;
+    let n_fmt_sample = bcf_u32(shared, &mut pos_cur)?;
+    let n_fmt = (n_fmt_sample >> 24) as usize;
+    let n_sample = (n_fmt_sample & 0x00ff_ffff) as usize;
+    if n_sample != expected_num_samples {
+        bail!(
+            "--pvcf BCF record at pos {} has {} samples, expected {}",
+            pos,
+            n_sample,
+            expected_num_samples
+        );
+    }
+    if n_allele == 0 {
+        bail!("corrupt BCF record at pos {pos}: n_allele == 0");
+    }
+
+    // ID
+    let (id_ty, id_len) = read_bcf_typed_header(shared, &mut pos_cur)?;
+    let _ = bcf_slice(shared, &mut pos_cur, id_len * bcf_elem_size(id_ty)?)?;
+
+    // REF
+    let (ref_ty, ref_len) = read_bcf_typed_header(shared, &mut pos_cur)?;
+    let ref_bytes = bcf_slice(shared, &mut pos_cur, ref_len * bcf_elem_size(ref_ty)?)?;
+    let ref_allele = AlleleBytes::from_slice(ref_bytes);
+
+    // ALTs
+    let k = n_allele - 1;
+    let mut alt_alleles: SmallVec<[AlleleBytes; 2]> = SmallVec::with_capacity(k);
+    for _ in 0..k {
+        let (a_ty, a_len) = read_bcf_typed_header(shared, &mut pos_cur)?;
+        let a_bytes = bcf_slice(shared, &mut pos_cur, a_len * bcf_elem_size(a_ty)?)?;
+        alt_alleles.push(AlleleBytes::from_slice(a_bytes));
+    }
+
+    // FILTER
+    let (flt_ty, flt_len) = read_bcf_typed_header(shared, &mut pos_cur)?;
+    let flt_bytes = bcf_slice(shared, &mut pos_cur, flt_len * bcf_elem_size(flt_ty)?)?;
+    let mut filter = SiteFilter::PASS;
+    if flt_ty != 0 && flt_len > 0 {
+        for i in 0..flt_len {
+            if let Some(fid) = bcf_int_at(flt_bytes, flt_ty, i)
+                && fid >= 0
+                && let Some(&f) = maps.filter_by_id.get(fid as usize)
+            {
+                filter.insert(f);
+            }
+        }
+    }
+
+    // INFO
+    let mut info_dp_opt: Option<u32> = None;
+    let mut info_ns_opt: Option<u32> = None;
+    let mut info_an_opt: Option<u32> = None;
+    let mut info_ac: SmallVec<[u32; 2]> = SmallVec::new();
+    let mut info_af: SmallVec<[f32; 2]> = SmallVec::new();
+    let mut info_aq: SmallVec<[u32; 2]> = SmallVec::new();
+    let mut uncalled_alts: SmallVec<[AlleleBytes; 1]> = SmallVec::new();
+
+    for _ in 0..n_info {
+        let key_id = read_bcf_scalar_int(shared, &mut pos_cur)?;
+        let (v_ty, v_len) = read_bcf_typed_header(shared, &mut pos_cur)?;
+        let v_bytes = bcf_slice(shared, &mut pos_cur, v_len * bcf_elem_size(v_ty)?)?;
+        let Some(kid) = key_id else {
+            continue;
+        };
+        if Some(kid) == maps.info_dp {
+            if v_len >= 1 && let Some(v) = bcf_int_at(v_bytes, v_ty, 0) {
+                info_dp_opt = Some(v.max(0) as u32);
+            }
+        } else if Some(kid) == maps.info_ns {
+            if v_len >= 1 && let Some(v) = bcf_int_at(v_bytes, v_ty, 0) {
+                info_ns_opt = Some(v.max(0) as u32);
+            }
+        } else if Some(kid) == maps.info_an {
+            if v_len >= 1 && let Some(v) = bcf_int_at(v_bytes, v_ty, 0) {
+                info_an_opt = Some(v.max(0) as u32);
+            }
+        } else if Some(kid) == maps.info_ac {
+            info_ac.reserve(v_len);
+            for i in 0..v_len {
+                info_ac.push(bcf_int_at(v_bytes, v_ty, i).unwrap_or(0).max(0) as u32);
+            }
+        } else if Some(kid) == maps.info_aq {
+            info_aq.reserve(v_len);
+            for i in 0..v_len {
+                info_aq.push(bcf_int_at(v_bytes, v_ty, i).unwrap_or(0).max(0) as u32);
+            }
+        } else if Some(kid) == maps.info_af && v_ty == 5 {
+            info_af.reserve(v_len);
+            for i in 0..v_len {
+                let off = i * 4;
+                let bits = u32::from_le_bytes(v_bytes[off..off + 4].try_into().unwrap());
+                if bits == BCF_FLOAT_MISSING_BITS || bits == BCF_FLOAT_EOV_BITS {
+                    info_af.push(0.0);
+                } else {
+                    info_af.push(f32::from_bits(bits));
+                }
+            }
+        } else if Some(kid) == maps.info_uncalled && v_ty == 7 {
+            push_uncalled_tokens(&mut uncalled_alts, trim_nul(v_bytes));
+        }
+    }
+
+    // FORMAT metadata scan (n_fmt hops over indiv)
+    struct FmtCol<'a> {
+        ty: u8,
+        count: usize,
+        data: &'a [u8],
+    }
+    let mut f_gt: Option<FmtCol<'_>> = None;
+    let mut f_gq: Option<FmtCol<'_>> = None;
+    let mut f_dp: Option<FmtCol<'_>> = None;
+    let mut f_min_dp: Option<FmtCol<'_>> = None;
+    let mut f_ad: Option<FmtCol<'_>> = None;
+    let mut f_lad: Option<FmtCol<'_>> = None;
+    let mut f_vaf: Option<FmtCol<'_>> = None;
+    let mut f_lvaf: Option<FmtCol<'_>> = None;
+    let mut f_pl: Option<FmtCol<'_>> = None;
+    let mut f_lpl: Option<FmtCol<'_>> = None;
+    let mut f_laa: Option<FmtCol<'_>> = None;
+    let mut f_ft: Option<FmtCol<'_>> = None;
+    let mut f_ps: Option<FmtCol<'_>> = None;
+    let mut f_rnc: Option<FmtCol<'_>> = None;
+    let mut local_alleles = false;
+
+    let mut ind_cur = 0usize;
+    for _ in 0..n_fmt {
+        let key_id = read_bcf_scalar_int(indiv, &mut ind_cur)?;
+        let (ty, count) = read_bcf_typed_header(indiv, &mut ind_cur)?;
+        let esz = bcf_elem_size(ty)?;
+        let data_len = n_sample
+            .checked_mul(count)
+            .and_then(|n| n.checked_mul(esz))
+            .ok_or_else(|| anyhow!("BCF FORMAT byte size overflow"))?;
+        let data = bcf_slice(indiv, &mut ind_cur, data_len)?;
+        let Some(kid) = key_id else {
+            continue;
+        };
+        let col = FmtCol { ty, count, data };
+        if Some(kid) == maps.fmt_gt {
+            f_gt = Some(col);
+        } else if Some(kid) == maps.fmt_gq {
+            f_gq = Some(col);
+        } else if Some(kid) == maps.fmt_dp {
+            f_dp = Some(col);
+        } else if Some(kid) == maps.fmt_min_dp {
+            f_min_dp = Some(col);
+        } else if Some(kid) == maps.fmt_ad {
+            f_ad = Some(col);
+        } else if Some(kid) == maps.fmt_lad {
+            local_alleles = true;
+            f_lad = Some(col);
+        } else if Some(kid) == maps.fmt_vaf {
+            f_vaf = Some(col);
+        } else if Some(kid) == maps.fmt_lvaf {
+            local_alleles = true;
+            f_lvaf = Some(col);
+        } else if Some(kid) == maps.fmt_pl {
+            f_pl = Some(col);
+        } else if Some(kid) == maps.fmt_lpl {
+            local_alleles = true;
+            f_lpl = Some(col);
+        } else if Some(kid) == maps.fmt_laa {
+            local_alleles = true;
+            f_laa = Some(col);
+        } else if Some(kid) == maps.fmt_ft {
+            f_ft = Some(col);
+        } else if Some(kid) == maps.fmt_ps {
+            f_ps = Some(col);
+        } else if Some(kid) == maps.fmt_rnc {
+            f_rnc = Some(col);
+        }
+    }
+
+    let eff_ad = if local_alleles { f_lad } else { f_ad };
+    let eff_vaf = if local_alleles { f_lvaf } else { f_vaf };
+    let eff_pl = if local_alleles { f_lpl } else { f_pl };
+    let eff_laa = if local_alleles { f_laa } else { None };
+
+    let mut cols = SampleColumns::with_capacity_with_mode(n_sample, k, local_alleles);
+    cols.num_samples = n_sample;
+    cols.gt0.resize(n_sample, GenotypeAllele::MISSING);
+    cols.gt1.resize(n_sample, GenotypeAllele::MISSING);
+    cols.ft.resize(n_sample, SOA_FT_MISSING);
+    cols.gq.resize(n_sample, i16::MIN);
+    cols.dp.resize(n_sample, i32::MIN);
+    cols.min_dp.resize(n_sample, i32::MIN);
+    cols.ad_len.resize(n_sample, 0);
+    cols.vaf_len.resize(n_sample, 0);
+    cols.pl_len.resize(n_sample, 0);
+    if local_alleles {
+        cols.laa_len.resize(n_sample, 0);
+        cols.laa_stride = cols
+            .laa_stride
+            .max(eff_laa.as_ref().map_or(0, |c| c.count));
+        cols.laa_data
+            .resize(n_sample * cols.laa_stride, BCF_U16_EOV);
+        if eff_laa.is_none() && cols.laa_stride > 0 {
+            for s in 0..n_sample {
+                cols.laa_data[s * cols.laa_stride] = BCF_U16_MISSING;
+            }
+        }
+    }
+    cols.ad_stride = cols.ad_stride.max(eff_ad.as_ref().map_or(0, |c| c.count));
+    cols.ad_data.resize(n_sample * cols.ad_stride, BCF_U16_EOV);
+    if eff_ad.is_none() && cols.ad_stride > 0 {
+        for s in 0..n_sample {
+            cols.ad_data[s * cols.ad_stride] = BCF_U16_MISSING;
+        }
+    }
+    cols.vaf_stride = cols
+        .vaf_stride
+        .max(eff_vaf.as_ref().map_or(0, |c| c.count));
+    cols.vaf_data.resize(n_sample * cols.vaf_stride, 0.0);
+    cols.pl_stride = cols.pl_stride.max(eff_pl.as_ref().map_or(0, |c| c.count));
+    cols.pl_data.resize(n_sample * cols.pl_stride, BCF_U16_EOV);
+    if eff_pl.is_none() && cols.pl_stride > 0 {
+        for s in 0..n_sample {
+            cols.pl_data[s * cols.pl_stride] = BCF_U16_MISSING;
+        }
+    }
+
+    // 1. GT
+    if let Some(gt) = f_gt
+        && gt.ty != 0
+        && gt.count > 0
+    {
+        for i in 0..n_sample {
+            let base = i * gt.count;
+            let (a0, _) = decode_bcf_gt_code(bcf_int_at(gt.data, gt.ty, base));
+            if gt.count == 1 || bcf_gt_is_eov(gt.data, gt.ty, base + 1) {
+                cols.gt0[i] = a0;
+                cols.gt1[i] = GenotypeAllele::NONE;
+                cols.any_haploid = true;
+            } else {
+                let (a1, phased) = decode_bcf_gt_code(bcf_int_at(gt.data, gt.ty, base + 1));
+                cols.gt0[i] = a0;
+                cols.gt1[i] = a1;
+                cols.max_ploidy = 2;
+                if phased {
+                    if !cols.any_phased {
+                        cols.any_phased = true;
+                        cols.phased.resize(n_sample, 0);
+                    }
+                    cols.phased[i] = 1;
+                }
+            }
+        }
+    }
+
+    // 2. GQ
+    if let Some(gq) = f_gq
+        && gq.ty != 0
+        && gq.count > 0
+    {
+        for i in 0..n_sample {
+            if let Some(v) = bcf_int_at(gq.data, gq.ty, i * gq.count)
+                && v >= 0
+            {
+                let gq_i = i16::from(v.min(i32::from(u8::MAX)) as u8);
+                cols.gq[i] = gq_i;
+                cols.max_gq = cols.max_gq.max(gq_i);
+            }
+        }
+    }
+
+    // 3. DP
+    if let Some(dp) = f_dp
+        && dp.ty != 0
+        && dp.count > 0
+    {
+        for i in 0..n_sample {
+            if let Some(v) = bcf_int_at(dp.data, dp.ty, i * dp.count)
+                && v >= 0
+            {
+                let dp_i = v.min(i32::from(u16::MAX));
+                cols.dp[i] = dp_i;
+                cols.max_dp = cols.max_dp.max(dp_i);
+            }
+        }
+    }
+
+    // 4. MIN_DP
+    if let Some(mdp) = f_min_dp
+        && mdp.ty != 0
+        && mdp.count > 0
+    {
+        for i in 0..n_sample {
+            if let Some(v) = bcf_int_at(mdp.data, mdp.ty, i * mdp.count)
+                && v >= 0
+            {
+                let mdp_i = v.min(i32::from(u16::MAX));
+                cols.min_dp[i] = mdp_i;
+                cols.max_min_dp = cols.max_min_dp.max(mdp_i);
+            }
+        }
+    }
+
+    // 5. PS
+    if let Some(ps) = f_ps
+        && ps.ty != 0
+        && ps.count > 0
+    {
+        for i in 0..n_sample {
+            if let Some(v) = bcf_int_at(ps.data, ps.ty, i * ps.count)
+                && v >= 0
+            {
+                if !cols.has_ps {
+                    cols.has_ps = true;
+                    cols.ps.resize(n_sample, i32::MIN);
+                }
+                cols.ps[i] = v;
+                cols.max_ps = cols.max_ps.max(v);
+            }
+        }
+    }
+
+    // 6. FT
+    if let Some(ft) = f_ft
+        && ft.ty == 7
+        && ft.count > 0
+    {
+        for i in 0..n_sample {
+            let s = trim_nul(&ft.data[i * ft.count..(i + 1) * ft.count]);
+            if let Some(status) = parse_sample_ft(s) {
+                cols.ft[i] = status as u8;
+                cols.max_ft_len = cols.max_ft_len.max(status.as_bytes().len());
+            }
+        }
+    }
+
+    // 7. RNC
+    if let Some(rnc) = f_rnc
+        && rnc.ty == 7
+        && rnc.count > 0
+    {
+        for i in 0..n_sample {
+            let s = trim_nul(&rnc.data[i * rnc.count..(i + 1) * rnc.count]);
+            let pair = parse_rnc_bytes(s);
+            let r1 = if cols.gt1[i].is_none() {
+                NoCallReason::None
+            } else {
+                pair[1]
+            };
+            let packed = (pair[0] as u8) | ((r1 as u8) << 4);
+            if packed != 0 {
+                if !cols.has_rnc {
+                    cols.has_rnc = true;
+                    cols.rnc.resize(n_sample, 0);
+                }
+                cols.rnc[i] = packed;
+            }
+        }
+    }
+
+    // 8. LAA (when local_alleles)
+    if local_alleles
+        && let Some(laa) = eff_laa
+        && laa.ty != 0
+        && laa.count > 0
+    {
+        let stride = cols.laa_stride;
+        for i in 0..n_sample {
+            let src_base = i * laa.count;
+            let dst_base = i * stride;
+            let mut len = 0usize;
+            for j in 0..laa.count {
+                let Some(v) = bcf_int_at(laa.data, laa.ty, src_base + j) else {
+                    break;
+                };
+                if v < 0 {
+                    break;
+                }
+                let u = v.min(i32::from(u16::MAX)) as u16;
+                cols.laa_data[dst_base + len] = u;
+                cols.max_laa = cols.max_laa.max(u);
+                len += 1;
+            }
+            cols.laa_len[i] = u16::try_from(len).unwrap_or(u16::MAX);
+            cols.max_laa_len = cols.max_laa_len.max(len);
+            if len == 0 && stride > 0 {
+                cols.laa_data[dst_base] = BCF_U16_MISSING;
+            }
+        }
+    }
+
+    // 9. AD / LAD
+    if let Some(ad) = eff_ad
+        && ad.ty != 0
+        && ad.count > 0
+    {
+        let stride = cols.ad_stride;
+        for i in 0..n_sample {
+            let src_base = i * ad.count;
+            let dst_base = i * stride;
+            let mut len = 0usize;
+            for j in 0..ad.count {
+                let Some(v) = bcf_int_at(ad.data, ad.ty, src_base + j) else {
+                    break;
+                };
+                if v < 0 {
+                    break;
+                }
+                let clamped = v.min(i32::from(i16::MAX)) as u16;
+                cols.ad_data[dst_base + len] = clamped;
+                cols.max_ad = cols.max_ad.max(clamped as i16);
+                len += 1;
+            }
+            cols.ad_len[i] = u16::try_from(len).unwrap_or(u16::MAX);
+            cols.max_ad_len = cols.max_ad_len.max(len);
+            if len == 0 && stride > 0 {
+                cols.ad_data[dst_base] = BCF_U16_MISSING;
+            }
+        }
+    }
+
+    // 10. VAF / LVAF
+    if let Some(vaf) = eff_vaf
+        && vaf.ty == 5
+        && vaf.count > 0
+    {
+        let stride = cols.vaf_stride;
+        for i in 0..n_sample {
+            let src_base = i * vaf.count;
+            let dst_base = i * stride;
+            let mut len = 0usize;
+            for j in 0..vaf.count {
+                let off = (src_base + j) * 4;
+                let bits = u32::from_le_bytes(vaf.data[off..off + 4].try_into().unwrap());
+                if bits == BCF_FLOAT_MISSING_BITS || bits == BCF_FLOAT_EOV_BITS {
+                    break;
+                }
+                cols.vaf_data[dst_base + len] = f32::from_bits(bits);
+                len += 1;
+            }
+            cols.vaf_len[i] = u16::try_from(len).unwrap_or(u16::MAX);
+            cols.max_vaf_len = cols.max_vaf_len.max(len);
+            if len > 0 {
+                cols.any_vaf = true;
+            }
+        }
+    }
+
+    // 11. PL / LPL
+    if let Some(pl) = eff_pl
+        && pl.ty != 0
+        && pl.count > 0
+    {
+        let stride = cols.pl_stride;
+        for i in 0..n_sample {
+            let src_base = i * pl.count;
+            let dst_base = i * stride;
+            let mut len = 0usize;
+            for j in 0..pl.count {
+                let Some(v) = bcf_int_at(pl.data, pl.ty, src_base + j) else {
+                    break;
+                };
+                if v < 0 {
+                    break;
+                }
+                let clamped = v.min(i32::from(i16::MAX)) as u16;
+                cols.pl_data[dst_base + len] = clamped;
+                cols.max_pl = cols.max_pl.max(clamped as i16);
+                len += 1;
+            }
+            cols.pl_len[i] = u32::try_from(len).unwrap_or(u32::MAX);
+            cols.max_pl_len = cols.max_pl_len.max(len);
+            if len == 0 && stride > 0 {
+                cols.pl_data[dst_base] = BCF_U16_MISSING;
+            }
+        }
+    }
+
+    // Populate derived INFO fields only if missing from BCF header/INFO
+    let need_derived_counts = info_dp_opt.is_none()
+        || info_ns_opt.is_none()
+        || info_an_opt.is_none()
+        || info_ac.len() != k;
+    let mut derived_dp = 0u32;
+    let mut derived_ns = 0u32;
+    let mut derived_an = 0u32;
+    let mut derived_ac = smallvec::smallvec![0u32; k];
+    if need_derived_counts {
+        for s_idx in 0..n_sample {
+            if cols.dp[s_idx] != i32::MIN {
+                derived_dp = derived_dp.saturating_add(cols.dp[s_idx].max(0) as u32);
+            }
+            accumulate_gt_counts(
+                [cols.gt0[s_idx], cols.gt1[s_idx]],
+                &mut derived_ns,
+                &mut derived_an,
+                &mut derived_ac,
+            );
+        }
+    }
+    if info_ac.len() != k {
+        info_ac = derived_ac;
+    }
+    if info_af.len() != k {
+        info_af.resize(k, 0.0);
+    }
+    if info_aq.len() != k {
+        info_aq = smallvec::smallvec![0u32; k];
+        for s_idx in 0..n_sample {
+            let call = cols.get(s_idx);
+            let s_aq = compute_sample_allele_aq(&call, k, local_alleles);
+            for (slot, &val) in info_aq.iter_mut().zip(s_aq.iter()) {
+                *slot = (*slot).max(val);
+            }
+        }
+    }
+
+    Ok(MergedSiteRecord {
+        site: UnifiedSite {
+            pos,
+            ref_allele,
+            alt_alleles,
+            uncalled_alts,
+            qual,
+        },
+        filter,
+        info_ns: info_ns_opt.unwrap_or(derived_ns),
+        info_an: info_an_opt.unwrap_or(derived_an),
+        info_ac,
+        info_af,
+        info_aq,
+        info_dp: info_dp_opt.unwrap_or(derived_dp),
+        rich_info: RichInfoFields::default(),
+        samples: cols,
+    })
+}
+
+fn read_exact_or_eof_bcf<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        match reader.read(&mut buf[read..]) {
+            Ok(0) => {
+                if read == 0 {
+                    return Ok(false);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading BCF record header",
+                ));
+            }
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// Decodes buffered raw BCF `(shared, indiv)` slices in parallel using `maps` for `expected_samples`.
 fn flush_pvcf_bcf_batch(
-    batch: &mut Vec<bcf::Record>,
-    header: &noodles::vcf::Header,
+    raw_slab: &mut Vec<u8>,
+    spans: &mut Vec<(usize, usize, usize)>,
+    maps: &BcfDecodeMaps,
     expected_samples: usize,
     region: &MacroRegion,
     out: &mut PvcfMacroRegionData,
 ) -> Result<()> {
-    if batch.is_empty() {
+    if spans.is_empty() {
         return Ok(());
     }
-    let parsed: Vec<MergedSiteRecord> = if batch.len() == 1 {
-        let rec_buf = RecordBuf::try_from_variant_record(header, &batch[0])?;
-        vec![bcf_record_buf_to_merged(&rec_buf, expected_samples)?]
+    let parsed: Vec<MergedSiteRecord> = if spans.len() == 1 {
+        let (off, s_len, i_len) = spans[0];
+        vec![decode_raw_bcf_record(
+            &raw_slab[off..off + s_len],
+            &raw_slab[off + s_len..off + s_len + i_len],
+            maps,
+            expected_samples,
+        )?]
     } else {
-        batch
+        spans
             .par_iter()
-            .map(|raw_rec| {
-                let rec_buf = RecordBuf::try_from_variant_record(header, raw_rec)?;
-                bcf_record_buf_to_merged(&rec_buf, expected_samples)
+            .map(|&(off, s_len, i_len)| {
+                decode_raw_bcf_record(
+                    &raw_slab[off..off + s_len],
+                    &raw_slab[off + s_len..off + s_len + i_len],
+                    maps,
+                    expected_samples,
+                )
             })
             .collect::<Result<Vec<_>>>()?
     };
@@ -745,7 +1622,8 @@ fn flush_pvcf_bcf_batch(
         }
         out.push_record(region, merged);
     }
-    batch.clear();
+    raw_slab.clear();
+    spans.clear();
     Ok(())
 }
 
@@ -756,61 +1634,98 @@ fn read_pvcf_bcf_chunks(
     effective_end: u32,
     out: &mut PvcfMacroRegionData,
 ) -> Result<()> {
-    let header = pvcf.bcf_header.as_deref().ok_or_else(|| {
+    let maps = pvcf.bcf_maps.as_deref().ok_or_else(|| {
         anyhow!(
-            "missing cached BCF header for --pvcf {}",
+            "missing cached BCF decode maps for --pvcf {}",
             pvcf.path.display()
         )
     })?;
+    let Some(&target_chrom_id) = maps.contig_id_by_name.get(&region.contig_name) else {
+        return Ok(());
+    };
     let pread = PreadFileReader::from_borrowed_or_open(&pvcf.file, &pvcf.path, PVCF_READ_BUF_BYTES)?;
-    let mut reader = bcf::io::Reader::new(pread);
+    let mut reader = FastBgzfReader::new(pread);
     let expected_samples = pvcf.sample_names.len();
-    let mut raw_rec = bcf::Record::default();
-    let mut batch: Vec<bcf::Record> = Vec::new();
-    let mut batch_bytes = 0usize;
+    let mut raw_slab: Vec<u8> = Vec::with_capacity(PVCF_BCF_PARSE_BATCH_BYTES.min(2 * 1024 * 1024));
+    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(PVCF_BCF_PARSE_BATCH_RECORDS);
+    let mut scratch_shared: Vec<u8> = Vec::with_capacity(4096);
 
     visit_pvcf_chunks(
         chunks,
         &mut reader,
         |r, pos| {
-            r.get_mut().seek(pos)?;
+            r.seek(pos)?;
             Ok(())
         },
-        |r| r.get_ref().virtual_position(),
+        |r| r.virtual_position(),
         |r, chunk_end| {
-            while r.get_ref().virtual_position() < chunk_end {
-                let bytes_read = r.read_record(&mut raw_rec)?;
-                if bytes_read == 0 {
+            while r.virtual_position() < chunk_end {
+                let mut hdr = [0u8; 8];
+                if !read_exact_or_eof_bcf(r, &mut hdr)? {
                     break;
                 }
-                let chrom = raw_rec.reference_sequence_name(header.string_maps())?;
-                if chrom != region.contig_name {
-                    continue;
+                let l_shared = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                let l_indiv = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                if l_shared < 24 {
+                    bail!("corrupt BCF record header: l_shared={l_shared} < 24");
                 }
-                let Some(start_res) = raw_rec.variant_start() else {
-                    continue;
+                scratch_shared.resize(l_shared, 0);
+                r.read_exact(&mut scratch_shared)?;
+
+                let chrom_id = i32::from_le_bytes(scratch_shared[0..4].try_into().unwrap());
+                let pos_0 = i32::from_le_bytes(scratch_shared[4..8].try_into().unwrap());
+                let rlen = i32::from_le_bytes(scratch_shared[8..12].try_into().unwrap());
+                let pos = (pos_0 as u32).saturating_add(1);
+
+                let skip_record = if chrom_id != target_chrom_id {
+                    true
+                } else if pos > effective_end {
+                    // Past target interval on target contig: stop reading this chunk
+                    if l_indiv > 0 {
+                        std::io::copy(&mut r.take(l_indiv as u64), &mut std::io::sink())?;
+                    }
+                    break;
+                } else {
+                    rlen > 0 && pos.saturating_add((rlen - 1) as u32) < region.start
                 };
-                let pos = usize::from(start_res?) as u32;
-                if pos > effective_end {
-                    break;
-                }
-                let ref_len = raw_rec.reference_bases().len();
-                if ref_len > 0 && pos.saturating_add((ref_len - 1) as u32) < region.start {
+
+                if skip_record {
+                    if l_indiv > 0 {
+                        std::io::copy(&mut r.take(l_indiv as u64), &mut std::io::sink())?;
+                    }
                     continue;
                 }
 
-                batch.push(std::mem::take(&mut raw_rec));
-                batch_bytes += bytes_read;
-                if batch.len() >= PVCF_BCF_PARSE_BATCH_RECORDS
-                    || batch_bytes >= PVCF_BCF_PARSE_BATCH_BYTES
+                let off = raw_slab.len();
+                raw_slab.extend_from_slice(&scratch_shared);
+                let indiv_off = raw_slab.len();
+                raw_slab.resize(indiv_off + l_indiv, 0);
+                if l_indiv > 0 {
+                    r.read_exact(&mut raw_slab[indiv_off..indiv_off + l_indiv])?;
+                }
+                spans.push((off, l_shared, l_indiv));
+
+                if spans.len() >= PVCF_BCF_PARSE_BATCH_RECORDS
+                    || raw_slab.len() >= PVCF_BCF_PARSE_BATCH_BYTES
                 {
-                    flush_pvcf_bcf_batch(&mut batch, header, expected_samples, region, out)?;
-                    batch_bytes = 0;
+                    flush_pvcf_bcf_batch(
+                        &mut raw_slab,
+                        &mut spans,
+                        maps,
+                        expected_samples,
+                        region,
+                        out,
+                    )?;
                 }
             }
-            flush_pvcf_bcf_batch(&mut batch, header, expected_samples, region, out)?;
-            batch_bytes = 0;
-            Ok(())
+            flush_pvcf_bcf_batch(
+                &mut raw_slab,
+                &mut spans,
+                maps,
+                expected_samples,
+                region,
+                out,
+            )
         },
     )
 }
@@ -1048,6 +1963,7 @@ fn push_uncalled_tokens(out: &mut SmallVec<[AlleleBytes; 1]>, raw: &[u8]) {
     }
 }
 
+#[cfg(test)]
 fn bcf_record_buf_to_merged(
     rec_buf: &RecordBuf,
     expected_num_samples: usize,
@@ -2528,6 +3444,7 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             memory_budget_bytes: None,
             verbose: false,
             io_config: crate::IoConfig::default(),
+            ..MergeConfig::default()
         })?;
 
         // 2. Parents 2-sample merge -> Strategy 3 incremental 2+1 merge (only HG002 gVCF passed)
@@ -2545,6 +3462,7 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             memory_budget_bytes: None,
             verbose: false,
             io_config: crate::IoConfig::default(),
+            ..MergeConfig::default()
         })?;
 
         let inc_out = dir.path().join("inc_s3.vcf.gz");
@@ -2561,6 +3479,7 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             memory_budget_bytes: None,
             verbose: false,
             io_config: crate::IoConfig::default(),
+            ..MergeConfig::default()
         })?;
 
         type SiteSummary = (String, String, String, Vec<String>);
@@ -3199,5 +4118,262 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             10_001 + ((in_region_count - 1) as u32) * 10
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_direct_bcf_decoder_parity_with_record_buf() -> Result<()> {
+        use crate::writer::{CohortVcfWriter, HeaderMetadata, OutputIndexFormat};
+
+        let dir = tempdir()?;
+        let contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr1".to_string(),
+            length: Some(200_000),
+        }];
+        let sample_names = vec!["S0".to_string(), "S1".to_string(), "S2".to_string()];
+
+        // Build diverse records: phased/diploid, haploid, spanning deletion, FT, RNC, >62 ALTs
+        let many_alts: SmallVec<[AlleleBytes; 2]> = (0..66)
+            .map(|i| AlleleBytes::from_slice(format!("A{}", "C".repeat((i % 7) + 1) + &"G".repeat(i / 7 + 1)).as_bytes()))
+            .collect();
+        let rec_dense = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 500,
+                ref_allele: AlleleBytes::from_slice(b"ACGT"),
+                alt_alleles: smallvec::smallvec![
+                    AlleleBytes::from_slice(b"A"),
+                    AlleleBytes::from_slice(b"*"),
+                ],
+                uncalled_alts: smallvec::smallvec![AlleleBytes::from_slice(b"T")],
+                qual: 55.3,
+            },
+            filter: SiteFilter::LOW_QUAL,
+            info_ns: 3,
+            info_an: 5,
+            info_ac: smallvec::smallvec![1, 1],
+            info_af: smallvec::smallvec![0.2, 0.2],
+            info_aq: smallvec::smallvec![45, 30],
+            info_dp: 42,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls_with_mode(
+                2,
+                vec![
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
+                        phased: true,
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(45),
+                        dp: Some(20),
+                        min_dp: None,
+                        laa: SmallVec::new(),
+                        ad: smallvec::smallvec![10, 10, 0],
+                        vaf: smallvec::smallvec![0.5, 0.0],
+                        pl: smallvec::smallvec![45, 0, 50, 99, 99, 99],
+                        ps: Some(500),
+                        rnc: [NoCallReason::None; 2],
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::allele(2), GenotypeAllele::NONE],
+                        phased: false,
+                        ft: Some(FilterStatus::LowQual),
+                        gq: Some(30),
+                        dp: Some(12),
+                        min_dp: Some(10),
+                        laa: SmallVec::new(),
+                        ad: smallvec::smallvec![0, 0, 12],
+                        vaf: smallvec::smallvec![0.0, 1.0],
+                        pl: smallvec::smallvec![80, 70, 0],
+                        ps: None,
+                        rnc: [NoCallReason::None; 2],
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+                        phased: false,
+                        ft: Some(FilterStatus::NoCall),
+                        gq: Some(0),
+                        dp: Some(10),
+                        min_dp: Some(8),
+                        laa: SmallVec::new(),
+                        ad: SmallVec::new(),
+                        vaf: SmallVec::new(),
+                        pl: SmallVec::new(),
+                        ps: None,
+                        rnc: [NoCallReason::LowDepth, NoCallReason::LowGq],
+                    },
+                ],
+                false,
+            ),
+        };
+
+        let rec_66_alts = MergedSiteRecord {
+            site: UnifiedSite {
+                pos: 900,
+                ref_allele: AlleleBytes::from_slice(b"A"),
+                alt_alleles: many_alts,
+                uncalled_alts: SmallVec::new(),
+                qual: 90.0,
+            },
+            filter: SiteFilter::PASS,
+            info_ns: 3,
+            info_an: 6,
+            info_ac: {
+                let mut ac = smallvec::smallvec![0; 66];
+                ac[64] = 1;
+                ac
+            },
+            info_af: {
+                let mut af = smallvec::smallvec![0.0; 66];
+                af[64] = 1.0 / 6.0;
+                af
+            },
+            info_aq: smallvec::smallvec![60; 66],
+            info_dp: 60,
+            rich_info: RichInfoFields::default(),
+            samples: SampleColumns::from_calls_with_mode(
+                66,
+                vec![
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(65)],
+                        phased: false,
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(60),
+                        dp: Some(20),
+                        min_dp: None,
+                        laa: smallvec::smallvec![65],
+                        ad: smallvec::smallvec![10, 10],
+                        vaf: smallvec::smallvec![0.5],
+                        pl: smallvec::smallvec![60, 0, 80],
+                        ps: None,
+                        rnc: [NoCallReason::None; 2],
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(0)],
+                        phased: false,
+                        ft: Some(FilterStatus::Pass),
+                        gq: Some(50),
+                        dp: Some(20),
+                        min_dp: Some(18),
+                        laa: SmallVec::new(),
+                        ad: SmallVec::new(),
+                        vaf: SmallVec::new(),
+                        pl: smallvec::smallvec![0, 50, 500],
+                        ps: None,
+                        rnc: [NoCallReason::None; 2],
+                    },
+                    SampleGenotypeCall {
+                        gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
+                        phased: false,
+                        ft: Some(FilterStatus::NoCall),
+                        gq: Some(0),
+                        dp: Some(20),
+                        min_dp: None,
+                        laa: SmallVec::new(),
+                        ad: SmallVec::new(),
+                        vaf: SmallVec::new(),
+                        pl: SmallVec::new(),
+                        ps: None,
+                        rnc: [NoCallReason::MissingData, NoCallReason::MissingData],
+                    },
+                ],
+                true,
+            ),
+        };
+
+        for (tag, rec) in [("dense", rec_dense), ("local_66", rec_66_alts)] {
+            let bcf_path = dir.path().join(format!("{tag}.bcf"));
+            let meta = HeaderMetadata {
+                extra_header_lines: Vec::new(),
+                extra_info: Default::default(),
+                emit_rnc: true,
+                local_alleles: rec.samples.local_alleles,
+            };
+            let mut w = CohortVcfWriter::create_with_metadata(
+                &bcf_path,
+                &contigs,
+                &sample_names,
+                OutputIndexFormat::Csi,
+                4,
+                &meta,
+            )?;
+            let dict = crate::writer::BcfStringMap::new_with_local_alleles(
+                Default::default(),
+                true,
+                rec.samples.local_alleles,
+            );
+            let encoded = crate::writer::encode_indexed_window_records_for_format_with_options(
+                0,
+                "chr1",
+                std::slice::from_ref(&rec),
+                OutputFormat::Bcf,
+                4,
+                dict,
+                crate::genotyper::VariantIdMode::None,
+                0,
+            )?;
+            w.write_encoded_window("chr1", &encoded)?;
+            w.finish_with_index()?;
+
+            let ds = BasePvcfDataset::load(&bcf_path)?;
+            let region = MacroRegion {
+                contig_id: 0,
+                contig_name: "chr1".to_string(),
+                start: 1,
+                end: 100_000,
+                window_size: 100_000,
+                target_intervals: None,
+            };
+            let direct = read_pvcf_macro_region(&ds, &region)?;
+            assert_eq!(direct.window_records[0].len(), 1);
+            let direct_rec = &direct.window_records[0][0];
+
+            // Compare against RecordBuf path
+            let f = File::open(&bcf_path)?;
+            let mut bcf_reader = bcf::io::Reader::new(f);
+            let hdr = ds.bcf_header.as_deref().unwrap();
+            let _ = read_bcf_header_vcf45_compat(&mut bcf_reader)?;
+            let mut raw = bcf::Record::default();
+            assert!(bcf_reader.read_record(&mut raw)? > 0);
+            let rb = RecordBuf::try_from_variant_record(hdr, &raw)?;
+            let via_buf = bcf_record_buf_to_merged(&rb, 3)?;
+
+            assert_eq!(direct_rec.site, via_buf.site, "{tag} site");
+            assert_eq!(direct_rec.filter, via_buf.filter, "{tag} filter");
+            assert_eq!(direct_rec.info_ns, via_buf.info_ns, "{tag} ns");
+            assert_eq!(direct_rec.info_an, via_buf.info_an, "{tag} an");
+            assert_eq!(direct_rec.info_ac, via_buf.info_ac, "{tag} ac");
+            assert_eq!(direct_rec.info_af, via_buf.info_af, "{tag} af");
+            assert_eq!(direct_rec.info_aq, via_buf.info_aq, "{tag} aq");
+            assert_eq!(direct_rec.info_dp, via_buf.info_dp, "{tag} dp");
+            for s in 0..3 {
+                assert_eq!(direct_rec.samples.get(s), via_buf.samples.get(s), "{tag} sample {s}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_bcf_decode_maps_sparse_filter_idx_fallback() {
+        let hdr_text = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##contig=<ID=chr1,length=100000,IDX=0>\n",
+            "##FILTER=<ID=PASS,Description=\"All filters passed\",IDX=0>\n",
+            "##FILTER=<ID=LowQual,Description=\"Low quality\",IDX=25>\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        );
+        let mut parser = noodles::vcf::header::Parser::default();
+        let mut string_maps = noodles::vcf::header::StringMaps::default();
+        for line in hdr_text.lines() {
+            let entry = parser.parse_partial(line.as_bytes()).unwrap();
+            string_maps.insert_entry(&entry).unwrap();
+        }
+        let mut header = parser.finish().unwrap();
+        *header.string_maps_mut() = string_maps;
+        let maps = BcfDecodeMaps::from_header(&header);
+        assert_eq!(maps.filter_by_id.first().copied(), Some(SiteFilter::PASS));
+        assert_eq!(
+            maps.filter_by_id.get(25).copied(),
+            Some(SiteFilter::LOW_QUAL),
+            "FILTER beyond IDX gap must not silently decode as PASS"
+        );
     }
 }

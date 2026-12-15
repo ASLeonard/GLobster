@@ -1601,3 +1601,299 @@ fn test_cli_local_alleles_vcf45_pvcf_and_above_253_alts() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_cli_store_lossless_replacement_and_pvcf_incremental_append() -> Result<()> {
+    let dir = tempdir()?;
+    let s1 = dir.path().join("S1.g.vcf.gz");
+    let s2 = dir.path().join("S2.g.vcf.gz");
+    let s3 = dir.path().join("S3.g.vcf.gz");
+    let s4 = dir.path().join("S4.g.vcf.gz");
+
+    let s1_txt = "\
+##fileformat=VCFv4.2
+##DeepVariant_version=1.10.0
+##contig=<ID=chr1,length=300000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=999\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:25:30:0,40,600
+chr1\t1000\t.\tA\tG,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:32:16,16,0:0.5,0:550,0,520,600,580,990
+chr1\t1001\t.\tC\t<*>\t0\t.\tEND=150000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:38:22:28:0,38,480
+";
+    let s2_txt = "\
+##fileformat=VCFv4.2
+##DeepVariant_version=1.10.0
+##contig=<ID=chr1,length=300000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=999\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:42:28:30:0,42,610
+chr1\t1000\t.\tA\t<*>\t0\t.\tEND=2500\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:35:20:24:0,35,450
+chr1\t2501\t.\tACGT\tA,<*>\t62.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0:0.5,0:620,0,590,650,630,990
+chr1\t2505\t.\tT\t<*>\t0\t.\tEND=150000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:25:27:0,40,500
+";
+    let s3_txt = "\
+##fileformat=VCFv4.2
+##DeepVariant_version=1.10.0
+##contig=<ID=chr1,length=300000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS3
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=2502\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:25:26:0,40,500
+chr1\t2503\t.\tG\tT,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:40:24:12,12,0:0.5,0:450,0,420,500,480,990
+chr1\t2504\t.\tT\t<*>\t0\t.\tEND=150000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:41:24:25:0,41,510
+";
+    let s4_txt = "\
+##fileformat=VCFv4.2
+##DeepVariant_version=1.10.0
+##contig=<ID=chr1,length=300000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS4
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=120000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:39:22:24:0,39,490
+chr1\t120001\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:700,120,0,720,140,990
+chr1\t120002\t.\tT\t<*>\t0\t.\tEND=150000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:39:22:24:0,39,490
+";
+
+    write_indexed_gvcf_from_str(&s1, s1_txt)?;
+    write_indexed_gvcf_from_str(&s2, s2_txt)?;
+    write_indexed_gvcf_from_str(&s3, s3_txt)?;
+    write_indexed_gvcf_from_str(&s4, s4_txt)?;
+
+    // 1. Fresh 4-sample merge + write single-file .glst store
+    let fresh4_bcf = dir.path().join("fresh4.bcf");
+    let store4_file = dir.path().join("store4.glst");
+    run_globster(&[
+        s1.to_str().unwrap(),
+        s2.to_str().unwrap(),
+        s3.to_str().unwrap(),
+        s4.to_str().unwrap(),
+        "--store-batch-size",
+        "2",
+        "--write-store",
+        store4_file.to_str().unwrap(),
+        "-o",
+        fresh4_bcf.to_str().unwrap(),
+    ]);
+    assert!(store4_file.is_file());
+    let store4_bytes = fs::read(&store4_file)?;
+    assert_eq!(&store4_bytes[..16], b"GLST:ornatus\0\0\0\0");
+    assert_eq!(&store4_bytes[store4_bytes.len() - 8..], b"ornatus!");
+
+    // 2. Delete raw gVCFs for S1..S4 and re-merge purely from --store
+    for p in [&s1, &s2, &s3, &s4] {
+        fs::remove_file(p)?;
+        let csi = std::path::PathBuf::from(format!("{}.csi", p.display()));
+        if csi.exists() {
+            fs::remove_file(csi)?;
+        }
+    }
+    let from_store4_bcf = dir.path().join("from_store4.bcf");
+    run_globster(&[
+        "--store",
+        store4_file.to_str().unwrap(),
+        "-o",
+        from_store4_bcf.to_str().unwrap(),
+    ]);
+    let (h_fresh, r_fresh) = read_bcf_records(&fresh4_bcf)?;
+    let (h_store, r_store) = read_bcf_records(&from_store4_bcf)?;
+    assert_eq!(h_fresh.sample_names(), h_store.sample_names());
+    assert_eq!(
+        r_fresh
+            .iter()
+            .map(|r| record_signature(&h_fresh, r))
+            .collect::<Vec<_>>(),
+        r_store
+            .iter()
+            .map(|r| record_signature(&h_store, r))
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Chained incremental 2 -> 2+1 (in-place append) -> 3+1 (in-place append) using --pvcf + --store
+    let s1_b = dir.path().join("S1_b.g.vcf.gz");
+    let s2_b = dir.path().join("S2_b.g.vcf.gz");
+    let s3_b = dir.path().join("S3_b.g.vcf.gz");
+    let s4_b = dir.path().join("S4_b.g.vcf.gz");
+    write_indexed_gvcf_from_str(&s1_b, s1_txt)?;
+    write_indexed_gvcf_from_str(&s2_b, s2_txt)?;
+    write_indexed_gvcf_from_str(&s3_b, s3_txt)?;
+    write_indexed_gvcf_from_str(&s4_b, s4_txt)?;
+
+    let base2_bcf = dir.path().join("base2.bcf");
+    let base2_store = dir.path().join("base2.glst");
+    let inc_store = dir.path().join("inc.glst");
+    run_globster(&[
+        s1_b.to_str().unwrap(),
+        s2_b.to_str().unwrap(),
+        "--store-batch-size",
+        "2",
+        "--write-store",
+        inc_store.to_str().unwrap(),
+        "-o",
+        base2_bcf.to_str().unwrap(),
+    ]);
+    fs::copy(&inc_store, &base2_store)?;
+    // Delete S1_b and S2_b so incremental updates MUST read them via --store!
+    fs::remove_file(&s1_b)?;
+    fs::remove_file(&s2_b)?;
+
+    let inc3_bcf = dir.path().join("inc3.bcf");
+    run_globster(&[
+        "--pvcf",
+        base2_bcf.to_str().unwrap(),
+        "--store",
+        inc_store.to_str().unwrap(),
+        "--write-store",
+        inc_store.to_str().unwrap(),
+        s3_b.to_str().unwrap(),
+        "-o",
+        inc3_bcf.to_str().unwrap(),
+    ]);
+
+    // 4. Separate output DB copy-to-new-file updates (without --pvcf AND with --pvcf)
+    let updated3_bcf = dir.path().join("updated3.bcf");
+    let updated3_store = dir.path().join("updated3.glst");
+    run_globster(&[
+        "--store",
+        base2_store.to_str().unwrap(),
+        "--write-store",
+        updated3_store.to_str().unwrap(),
+        s3_b.to_str().unwrap(),
+        "-o",
+        updated3_bcf.to_str().unwrap(),
+    ]);
+    fs::remove_file(&s3_b)?;
+
+    let updated4_bcf = dir.path().join("updated4.bcf");
+    let updated4_store = dir.path().join("updated4.glst");
+    run_globster(&[
+        "--pvcf",
+        updated3_bcf.to_str().unwrap(),
+        "--store",
+        updated3_store.to_str().unwrap(),
+        "--write-store",
+        updated4_store.to_str().unwrap(),
+        s4_b.to_str().unwrap(),
+        "-o",
+        updated4_bcf.to_str().unwrap(),
+    ]);
+
+    let inc4_bcf = dir.path().join("inc4.bcf");
+    run_globster(&[
+        "--pvcf",
+        inc3_bcf.to_str().unwrap(),
+        "--store",
+        inc_store.to_str().unwrap(),
+        "--write-store",
+        inc_store.to_str().unwrap(),
+        s4_b.to_str().unwrap(),
+        "-o",
+        inc4_bcf.to_str().unwrap(),
+    ]);
+    fs::remove_file(&s4_b)?;
+
+    // base2.glst stayed at 2 samples; updated4.glst is a single file with all 4 samples
+    assert_eq!(
+        globster::store::StoreReader::open(&base2_store)?.num_samples(),
+        2
+    );
+    assert_eq!(
+        globster::store::StoreReader::open(&updated4_store)?.num_samples(),
+        4
+    );
+    let from_updated4_bcf = dir.path().join("from_updated4.bcf");
+    run_globster(&[
+        "--store",
+        updated4_store.to_str().unwrap(),
+        "-o",
+        from_updated4_bcf.to_str().unwrap(),
+    ]);
+
+    let (h_inc4, r_inc4) = read_bcf_records(&inc4_bcf)?;
+    let (h_upd4, r_upd4) = read_bcf_records(&updated4_bcf)?;
+    let (h_from_upd4, r_from_upd4) = read_bcf_records(&from_updated4_bcf)?;
+    assert_eq!(h_fresh.sample_names(), h_inc4.sample_names());
+    assert_eq!(h_fresh.sample_names(), h_upd4.sample_names());
+    assert_eq!(h_fresh.sample_names(), h_from_upd4.sample_names());
+    let fresh_sigs: Vec<_> = r_fresh
+        .iter()
+        .map(|r| record_signature(&h_fresh, r))
+        .collect();
+    assert_eq!(
+        fresh_sigs,
+        r_inc4
+            .iter()
+            .map(|r| record_signature(&h_inc4, r))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        fresh_sigs,
+        r_upd4
+            .iter()
+            .map(|r| record_signature(&h_upd4, r))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        fresh_sigs,
+        r_from_upd4
+            .iter()
+            .map(|r| record_signature(&h_from_upd4, r))
+            .collect::<Vec<_>>()
+    );
+    let fresh_gts: Vec<_> = r_fresh.iter().map(|r| record_gts(&h_fresh, r)).collect();
+    let inc4_gts: Vec<_> = r_inc4.iter().map(|r| record_gts(&h_inc4, r)).collect();
+    let from_upd4_gts: Vec<_> = r_from_upd4
+        .iter()
+        .map(|r| record_gts(&h_from_upd4, r))
+        .collect();
+    assert_eq!(fresh_gts, inc4_gts);
+    assert_eq!(fresh_gts, from_upd4_gts);
+
+    // 5. Using --write-store together with --regions/-r must be rejected cleanly across all modes.
+    let s5 = dir.path().join("S5.g.vcf.gz");
+    write_indexed_gvcf_from_str(&s5, s4_txt)?;
+    let bad_region_store = dir.path().join("bad_region.glst");
+    let bad_out = dir.path().join("bad_region.bcf");
+    for bad_args in [
+        vec![
+            s5.to_str().unwrap(),
+            "--write-store",
+            bad_region_store.to_str().unwrap(),
+            "-r",
+            "chr25:1-200",
+            "-o",
+            bad_out.to_str().unwrap(),
+        ],
+        vec![
+            "--store",
+            inc_store.to_str().unwrap(),
+            "--write-store",
+            bad_region_store.to_str().unwrap(),
+            "-r",
+            "chr25:1-200",
+            s5.to_str().unwrap(),
+            "-o",
+            bad_out.to_str().unwrap(),
+        ],
+        vec![
+            "--pvcf",
+            inc4_bcf.to_str().unwrap(),
+            "--write-store",
+            inc_store.to_str().unwrap(),
+            "-r",
+            "chr25:1-200",
+            s5.to_str().unwrap(),
+            "-o",
+            bad_out.to_str().unwrap(),
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_globster"))
+            .args(&bad_args)
+            .output()?;
+        assert!(
+            !output.status.success(),
+            "expected failure for --write-store + -r with {:?}",
+            bad_args
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--write-store") && stderr.contains("--regions"),
+            "unexpected stderr for {bad_args:?}: {stderr}"
+        );
+    }
+
+    Ok(())
+}

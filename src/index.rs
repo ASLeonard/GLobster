@@ -363,6 +363,8 @@ pub struct SampleDataset {
     pub file: Option<Arc<File>>,
     /// Caller provenance key-value pairs extracted from the sample's input gVCF header.
     pub provenance: SampleCallerProvenance,
+    /// Optional verbatim VCF header lines (when captured for lossless `.glst` store export).
+    pub raw_header_lines: Option<Vec<String>>,
 }
 
 /// Unified metadata across the entire cohort of input gVCFs.
@@ -745,12 +747,23 @@ pub(crate) fn parse_caller_provenance_line(line: &str) -> Option<(&str, &str)> {
 fn inspect_gvcf_header_from_file(
     file: &File,
     vcf_path: &Path,
-) -> Result<(String, Vec<(String, Option<u32>)>, SampleCallerProvenance)> {
+    capture_raw_headers: bool,
+) -> Result<(
+    String,
+    Vec<(String, Option<u32>)>,
+    SampleCallerProvenance,
+    Option<Vec<String>>,
+)> {
     let mut reader = FastBgzfReader::new(PreadFileReader::from_borrowed_file(file, PREAD_BUF_CAP)?);
     let mut line_buf = String::new();
     let mut contigs = Vec::new();
     let mut sample_name = None;
     let mut provenance = SampleCallerProvenance::default();
+    let mut raw_header_lines = if capture_raw_headers {
+        Some(Vec::new())
+    } else {
+        None
+    };
 
     loop {
         line_buf.clear();
@@ -761,6 +774,12 @@ fn inspect_gvcf_header_from_file(
             break;
         }
         let line = line_buf.trim_end_matches(&['\r', '\n'][..]);
+        if !line.starts_with('#') {
+            break;
+        }
+        if let Some(ref mut raw) = raw_header_lines {
+            raw.push(line.to_string());
+        }
         if line.starts_with("##contig=<") {
             if let Some(c) = parse_contig_header_line(line) {
                 contigs.push(c);
@@ -784,8 +803,6 @@ fn inspect_gvcf_header_from_file(
             }
             sample_name = Some(fields[9].to_string());
             break;
-        } else if !line.starts_with('#') {
-            break;
         }
     }
 
@@ -795,13 +812,13 @@ fn inspect_gvcf_header_from_file(
             vcf_path.display()
         )
     })?;
-    Ok((sample_name, contigs, provenance))
+    Ok((sample_name, contigs, provenance, raw_header_lines))
 }
 
 /// Loads all sample `.tbi`/`.csi` indexes into memory and extracts sample names and contigs
 /// in parallel across all input files while preserving deterministic sample and contig order.
 pub fn load_cohort_metadata(vcf_paths: &[PathBuf]) -> Result<CohortMetadata> {
-    load_cohort_metadata_with_options(vcf_paths, true)
+    load_cohort_metadata_full(vcf_paths, true, false)
 }
 
 /// Loads cohort metadata and optionally retains full `.tbi`/`.csi` bin tables (`keep_indexes = true`)
@@ -809,6 +826,15 @@ pub fn load_cohort_metadata(vcf_paths: &[PathBuf]) -> Result<CohortMetadata> {
 pub fn load_cohort_metadata_with_options(
     vcf_paths: &[PathBuf],
     keep_indexes: bool,
+) -> Result<CohortMetadata> {
+    load_cohort_metadata_full(vcf_paths, keep_indexes, false)
+}
+
+/// Loads cohort metadata with optional index retention and optional verbatim raw VCF header capture.
+pub fn load_cohort_metadata_full(
+    vcf_paths: &[PathBuf],
+    keep_indexes: bool,
+    capture_raw_headers: bool,
 ) -> Result<CohortMetadata> {
     if vcf_paths.is_empty() {
         bail!("no input gVCF files provided");
@@ -825,14 +851,21 @@ pub fn load_cohort_metadata_with_options(
             };
             let file = File::open(path)
                 .with_context(|| format!("failed to open gVCF {}", path.display()))?;
-            let (sample_name, header_contigs, provenance) =
-                inspect_gvcf_header_from_file(&file, path)?;
+            let (sample_name, header_contigs, provenance, raw_header_lines) =
+                inspect_gvcf_header_from_file(&file, path, capture_raw_headers)?;
             let cached_file = if cache_fds {
                 Some(Arc::new(file))
             } else {
                 None
             };
-            Ok((sample_name, header_contigs, provenance, index, cached_file))
+            Ok((
+                sample_name,
+                header_contigs,
+                provenance,
+                raw_header_lines,
+                index,
+                cached_file,
+            ))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -843,8 +876,10 @@ pub fn load_cohort_metadata_with_options(
         std::collections::HashSet::new();
     let mut seen_samples: HashMap<String, PathBuf> = HashMap::new();
 
-    for (idx, (path, (sample_name, header_contigs, provenance, index, cached_file))) in
-        vcf_paths.iter().zip(loaded_per_sample).enumerate()
+    for (
+        idx,
+        (path, (sample_name, header_contigs, provenance, raw_header_lines, index, cached_file)),
+    ) in vcf_paths.iter().zip(loaded_per_sample).enumerate()
     {
         if let Some(prev_path) = seen_samples.insert(sample_name.clone(), path.clone()) {
             bail!(
@@ -896,6 +931,7 @@ pub fn load_cohort_metadata_with_options(
             index,
             file: cached_file,
             provenance,
+            raw_header_lines,
         });
     }
 
@@ -1420,22 +1456,31 @@ pub fn read_sample_sub_region_with_options(
             sub_end,
         ),
         Some(intervals) => {
-            let mut all_chunks = Vec::new();
+            const TABIX_MIN_BIN_WIDTH: u32 = 16_384;
+            let mut query_intervals: Vec<TargetInterval> = Vec::new();
             let mut max_end = 0u32;
-            let mut has_overlap = false;
             for iv in intervals {
                 if !iv.overlaps(sub_start, sub_end) {
                     continue;
                 }
-                has_overlap = true;
                 let cs = iv.start.max(sub_start);
                 let ce = iv.end.min(sub_end);
                 max_end = max_end.max(ce);
-                let sub = sample.index.query_chunks(contig_name, cs, ce)?;
-                all_chunks.extend(sub);
+                if let Some(last) = query_intervals.last_mut()
+                    && cs <= last.end.saturating_add(TABIX_MIN_BIN_WIDTH)
+                {
+                    last.end = last.end.max(ce);
+                } else {
+                    query_intervals.push(TargetInterval::new(cs, ce));
+                }
             }
-            if !has_overlap {
+            if query_intervals.is_empty() {
                 return Ok((Vec::new(), IoCounters::default()));
+            }
+            let mut all_chunks = Vec::new();
+            for qiv in query_intervals {
+                let sub = sample.index.query_chunks(contig_name, qiv.start, qiv.end)?;
+                all_chunks.extend(sub);
             }
             (coalesce_chunks(&mut all_chunks), max_end.min(sub_end))
         }
@@ -3610,6 +3655,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                 },
                 file: Some(Arc::new(File::open(path)?)),
                 provenance: SampleCallerProvenance::default(),
+                raw_header_lines: None,
             });
         }
 
@@ -3818,6 +3864,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                 },
                 file: Some(Arc::new(File::open(path)?)),
                 provenance: SampleCallerProvenance::default(),
+                raw_header_lines: None,
             });
         }
 
@@ -3873,6 +3920,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                 },
                 file: Some(Arc::new(File::open(path)?)),
                 provenance: SampleCallerProvenance::default(),
+                raw_header_lines: None,
             });
         }
 
@@ -4043,6 +4091,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                 },
                 file: Some(Arc::new(File::open(&bgzf_path)?)),
                 provenance: SampleCallerProvenance::default(),
+                raw_header_lines: None,
             };
             let mut pread_bgzf = FastBgzfReader::new(PreadFileReader::from_sample_with_options(
                 &sample,

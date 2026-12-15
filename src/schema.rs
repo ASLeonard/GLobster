@@ -8,6 +8,7 @@ pub const REF_FLAG_HAPLOID: u8 = 1 << 3;
 pub const REF_FLAG_HAS_PS: u8 = 1 << 4;
 pub const REF_FLAG_HAS_GQ: u8 = 1 << 5;
 pub const REF_FLAG_PARTIAL_GAP: u8 = 1 << 6;
+pub const REF_FLAG_SPLIT_CONT: u8 = 1 << 7;
 
 /// Compact 28-byte representation of a DeepVariant `<*>` reference-confidence block.
 ///

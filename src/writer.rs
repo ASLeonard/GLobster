@@ -2438,13 +2438,14 @@ pub(crate) fn encode_site_slice_indexed_for_format<A: FormatAggregator>(
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const OUTPUT_CACHE_RECLAIM_INTERVAL: u64 = 32 * 1024 * 1024;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const OUTPUT_CACHE_ALIGN: u64 = 4 * 1024 * 1024;
+pub(crate) const OUTPUT_CACHE_RECLAIM_INTERVAL: u64 = 32 * 1024 * 1024;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const OUTPUT_CACHE_EVICT_LAG: u64 = 256 * 1024 * 1024;
+pub(crate) const OUTPUT_CACHE_ALIGN: u64 = 4 * 1024 * 1024;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const OUTPUT_CACHE_SWEEP_LAG: u64 = 1536 * 1024 * 1024;
+pub(crate) const OUTPUT_CACHE_EVICT_LAG: u64 = 256 * 1024 * 1024;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const OUTPUT_CACHE_SWEEP_LAG: u64 = 1536 * 1024 * 1024;
 
 /// Phase timing breakdown (in microseconds) for a single `CohortVcfWriter` write call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2463,17 +2464,17 @@ impl WriterBatchTiming {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OutputReclaimPlan {
-    evict_range: Option<(u64, u64)>,
-    sweep_range: Option<(u64, u64)>,
-    next_sync_offset: u64,
-    next_evict_offset: u64,
-    next_sweep_offset: u64,
+pub(crate) struct OutputReclaimPlan {
+    pub(crate) evict_range: Option<(u64, u64)>,
+    pub(crate) sweep_range: Option<(u64, u64)>,
+    pub(crate) next_sync_offset: u64,
+    pub(crate) next_evict_offset: u64,
+    pub(crate) next_sweep_offset: u64,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[inline]
-fn plan_output_cache_reclaim(
+pub(crate) fn plan_output_cache_reclaim(
     kernel_written: u64,
     last_sync_offset: u64,
     last_evict_offset: u64,
