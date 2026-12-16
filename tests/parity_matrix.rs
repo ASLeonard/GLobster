@@ -3,9 +3,10 @@
 //! Verifies record-for-record equivalence between fresh single-shot merging and:
 //! 1. `--store` read-only merge against a base `.glst` store
 //! 2. `--store --write-store` in-place append plus store-only re-export (0 new gVCFs)
-//! 3. Hybrid `--pvcf --store` incremental updates (matching and mismatched `window_size`)
-//! 4. Stateless `--pvcf` incremental updates (single-hop and 2-hop chained)
-//! 5. `.vcf.gz` vs `.bcf` output encoding equivalence and `-r` region-slice parity
+//! 3. `--write-gvcfs` per-sample `.g.vcf.gz` export (with and without `--fasta`) + fresh re-merge
+//! 4. Hybrid `--pvcf --store` incremental updates (matching and mismatched `window_size`)
+//! 5. Stateless `--pvcf` incremental updates (single-hop and 2-hop chained)
+//! 6. `.vcf.gz` vs `.bcf` output encoding equivalence and `-r` region-slice parity
 //!
 //! Exercises multi-allelic loci, overlapping spanning deletions (`*`), phased `PS`
 //! blocks, multi-base `./.` no-call records adjacent to `0/0` ref blocks,
@@ -13,13 +14,17 @@
 //! `--no-spanning-deletions`, and window/tile boundary crossings under both VCFv4.2
 //! and VCFv4.5 (`--local-alleles`).
 
+mod common;
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use common::{write_fasta_and_fai, write_indexed_gvcf_from_str as write_indexed_gvcf};
+use globster::export::{ExportGvcfConfig, run_export_gvcf_pipeline};
 use globster::genotyper::{ExtraInfoFlags, FilterConfig};
 use globster::index::TargetRegions;
 use globster::ploidy::PloidyConfig;
@@ -27,9 +32,6 @@ use globster::writer::OutputIndexFormat;
 use globster::{IoConfig, MergeConfig, run_merge_pipeline};
 use noodles::bcf;
 use noodles::bgzf;
-use noodles::core::Position;
-use noodles::csi;
-use noodles::tabix;
 use noodles::vcf;
 use noodles::vcf::variant::RecordBuf;
 use noodles::vcf::variant::io::Write as _;
@@ -80,62 +82,6 @@ fn alt_base(ref_base: u8, step: usize) -> u8 {
     const BASES: [u8; 4] = *b"ACGT";
     let idx = BASES.iter().position(|&b| b == ref_base).unwrap_or(0);
     BASES[(idx + 1 + (step % 3)) % 4]
-}
-
-/// Writes a BGZF-compressed gVCF and its `.tbi` Tabix index from raw VCF text.
-///
-/// - `vcf_gz_path`: destination `.g.vcf.gz` path (index written to `<path>.tbi`).
-/// - `vcf_text`: full VCF header and record lines.
-fn write_indexed_gvcf(vcf_gz_path: &Path, vcf_text: &str) -> Result<()> {
-    use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
-
-    let file = File::create(vcf_gz_path)
-        .with_context(|| format!("failed to create {}", vcf_gz_path.display()))?;
-    let mut writer = bgzf::io::Writer::new(file);
-    let mut indexer = tabix::index::Indexer::default();
-    indexer.set_header(csi::binning_index::index::header::Builder::vcf().build());
-
-    for raw_line in vcf_text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        let start_vpos = writer.virtual_position();
-        writer.write_all(line.as_bytes())?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-        let end_vpos = writer.virtual_position();
-
-        if !line.starts_with('#') {
-            let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() >= 8 {
-                let chrom = fields[0];
-                let pos: usize = fields[1].parse()?;
-                let ref_len = fields[3].len();
-                let mut end_pos = pos + ref_len.saturating_sub(1);
-                for token in fields[7].split(';') {
-                    if let Some(end_str) = token.strip_prefix("END=")
-                        && let Ok(parsed_end) = end_str.parse::<usize>()
-                    {
-                        end_pos = end_pos.max(parsed_end);
-                    }
-                }
-                indexer.add_record(
-                    chrom,
-                    Position::try_from(pos)?,
-                    Position::try_from(end_pos)?,
-                    Chunk::new(start_vpos, end_vpos),
-                )?;
-            }
-        }
-    }
-
-    writer.finish()?;
-    let index = indexer.build();
-    let mut tbi_os = vcf_gz_path.as_os_str().to_os_string();
-    tbi_os.push(".tbi");
-    tabix::fs::write(Path::new(&tbi_os), &index)?;
-    Ok(())
 }
 
 /// Sanitizes VCFv4.5 header lines (`Number=LR/LA/LG`) so `noodles::vcf` (v4.4 parser) can parse them.
@@ -790,19 +736,83 @@ impl ParityOpts {
     }
 }
 
-/// Runs all lossless `.glst` store modes (plus optional stateless `--pvcf` checks) on
-/// `(base_inputs, add_inputs)` and asserts exact record-for-record parity against fresh merging.
+type ContigSeqs<'a> = &'a [(&'a str, &'a [u8])];
+
+/// Parses every exported `.g.vcf.gz` via `noodles::vcf` and verifies that every `<*>` reference
+/// block carries the exact reference base from `expected_contigs` (when `--fasta` was provided)
+/// or `"N"` (when `--fasta` was omitted).
+///
+/// - `label`: assertion context prefix.
+/// - `exported_paths`: `.g.vcf.gz` files emitted by `run_export_gvcf_pipeline`.
+/// - `expected_contigs`: `Some(&[(contig_name, ascii_bases)])` for `--fasta` exports, or `None` for `REF=N`.
+fn assert_exported_gvcf_ref_bases(
+    label: &str,
+    exported_paths: &[PathBuf],
+    expected_contigs: Option<ContigSeqs<'_>>,
+) -> Result<()> {
+    let mut saw_ref_block = false;
+    for exported_path in exported_paths {
+        let (_, gvcf_recs) = read_canonical_records(exported_path)?;
+        for rec in &gvcf_recs {
+            let mut cols = rec.split('\t');
+            let chrom = cols.next().unwrap_or("");
+            let pos: usize = cols.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let _id = cols.next();
+            let ref_col = cols.next().unwrap_or("");
+            let alt_col = cols.next().unwrap_or("");
+            if alt_col == "<*>" {
+                saw_ref_block = true;
+                if let Some(contigs) = expected_contigs {
+                    let seq = contigs
+                        .iter()
+                        .find_map(|&(name, bases)| (name == chrom).then_some(bases))
+                        .unwrap_or_else(|| {
+                            panic!("[{label}] unexpected contig '{chrom}' in exported gVCF: {rec}")
+                        });
+                    assert!(
+                        pos >= 1 && pos <= seq.len(),
+                        "[{label}] exported <*> pos {pos} out of bounds for {chrom} (len {}): {rec}",
+                        seq.len()
+                    );
+                    let expected_base = seq[pos - 1].to_ascii_uppercase() as char;
+                    assert_eq!(
+                        ref_col,
+                        expected_base.to_string(),
+                        "[{label}] --fasta export REF mismatch at {chrom}:{pos}: {rec}"
+                    );
+                } else {
+                    assert_eq!(
+                        ref_col, "N",
+                        "[{label}] no-FASTA export must emit REF=N on <*> block: {rec}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        saw_ref_block,
+        "[{label}] expected at least one <*> ref block in exported gVCFs"
+    );
+    Ok(())
+}
+
+/// Runs all lossless `.glst` store modes (including `--write-gvcfs` export-then-remerge, plus
+/// optional stateless `--pvcf` checks) on `(base_inputs, add_inputs)` and asserts exact
+/// record-for-record parity against fresh merging.
 ///
 /// - `dir`: temporary working directory for intermediate files.
 /// - `tag`: unique filename and assertion prefix.
 /// - `base_inputs`: initial cohort gVCFs used to build the base pVCF and `.glst` store.
 /// - `add_inputs`: newly added cohort gVCFs.
+/// - `export_fasta`: optional `(fasta_path, contigs)` passed to `--write-gvcfs` and used to verify
+///   exact `<*>` `REF` bases (`None` exercises the `REF=N` fallback).
 /// - `opts`: shared merge, format, window-size, and mode flags.
 fn verify_store_and_pvcf_modes(
     dir: &Path,
     tag: &str,
     base_inputs: &[PathBuf],
     add_inputs: &[PathBuf],
+    export_fasta: Option<(&Path, ContigSeqs<'_>)>,
     opts: &ParityOpts,
 ) -> Result<()> {
     let ext = opts.ext();
@@ -898,11 +908,61 @@ fn verify_store_and_pvcf_modes(
         Vec::new(),
         store_reexport_out.clone(),
         None,
-        Some(store_path),
+        Some(store_path.clone()),
         None,
         None,
     ))?;
     assert_records_identical(&format!("{tag}/store_reexport"), &fresh_out, &store_reexport_out)?;
+
+    // 4b. `--write-gvcfs` export from the multi-batch appended `.glst` store, validate exported
+    //     `.g.vcf.gz` files with `noodles::vcf` (checking exact `<*>` REF bases), and assert fresh
+    //     re-merge matches `fresh_out`.
+    let export_dir = dir.join(format!("{tag}_exported_gvcfs"));
+    let export_stats = run_export_gvcf_pipeline(&ExportGvcfConfig {
+        store_path,
+        output_dir: export_dir,
+        fasta_path: export_fasta.map(|(p, _)| p.to_path_buf()),
+        samples: None,
+        target_regions: None,
+        index_format: OutputIndexFormat::Tbi,
+        compression_level: 1,
+        macro_region_size: 100_000,
+        memory_budget_bytes: None,
+        verbose: false,
+    })?;
+    assert_eq!(
+        export_stats.num_samples, total_samples,
+        "[{tag}/export_gvcf] unexpected exported sample count"
+    );
+    assert_eq!(
+        export_stats.output_paths.len(),
+        total_samples,
+        "[{tag}/export_gvcf] missing exported .g.vcf.gz files"
+    );
+    assert_eq!(
+        export_stats.index_paths.len(),
+        total_samples,
+        "[{tag}/export_gvcf] missing exported .tbi index files"
+    );
+    assert_exported_gvcf_ref_bases(
+        &format!("{tag}/export_gvcf"),
+        &export_stats.output_paths,
+        export_fasta.map(|(_, contigs)| contigs),
+    )?;
+    let export_remerge_out = dir.join(format!("{tag}_export_remerge.{ext}"));
+    run_merge_pipeline(&opts.merge_config(
+        export_stats.output_paths,
+        export_remerge_out.clone(),
+        None,
+        None,
+        None,
+        None,
+    ))?;
+    assert_records_identical(
+        &format!("{tag}/export_gvcf_remerge"),
+        &fresh_out,
+        &export_remerge_out,
+    )?;
 
     // 5. Optional stateless `--pvcf` (single-hop and 2-hop chained).
     if opts.check_stateless_pvcf {
@@ -988,6 +1048,7 @@ fn generate_random_gvcf(
 ) -> String {
     let mut out = String::with_capacity(8192);
     out.push_str("##fileformat=VCFv4.2\n");
+    out.push_str("##FORMAT=<ID=MED_DP,Number=1,Type=Integer,Description=\"Median DP\">\n");
     out.push_str(&format!("##contig=<ID=chr1,length={}>\n", chr1_ref.len()));
     out.push_str(&format!("##contig=<ID=chrY,length={}>\n", chry_ref.len()));
     if is_long_read {
@@ -1017,17 +1078,33 @@ fn generate_random_gvcf(
                 let dp = 12 + rng.range(30);
                 let min_dp = (dp - rng.range(6).min(dp - 1)).max(1);
                 let gq = 15 + rng.range(45);
+                // Long-read samples emit `MED_DP` on ref blocks; short-read samples declare
+                // `MED_DP` in the header while emitting `GT:GQ:MIN_DP:PL` (default DeepVariant).
                 if haploid {
-                    out.push_str(&format!(
-                        "{chrom}\t{pos}\t.\t{}\t<*>\t0\t.\tEND={end}\tGT:GQ:DP:MIN_DP:PL\t0:{gq}:{dp}:{min_dp}:0,{gq}\n",
-                        seq[pos - 1] as char
-                    ));
+                    if is_long_read {
+                        out.push_str(&format!(
+                            "{chrom}\t{pos}\t.\t{}\t<*>\t0\t.\tEND={end}\tGT:GQ:MIN_DP:MED_DP:PL\t0:{gq}:{min_dp}:{dp}:0,{gq}\n",
+                            seq[pos - 1] as char
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "{chrom}\t{pos}\t.\t{}\t<*>\t0\t.\tEND={end}\tGT:GQ:MIN_DP:PL\t0:{gq}:{min_dp}:0,{gq}\n",
+                            seq[pos - 1] as char
+                        ));
+                    }
                 } else {
                     let pl2 = gq * 10;
-                    out.push_str(&format!(
-                        "{chrom}\t{pos}\t.\t{}\t<*>\t0\t.\tEND={end}\tGT:GQ:DP:MIN_DP:PL\t0/0:{gq}:{dp}:{min_dp}:0,{gq},{pl2}\n",
-                        seq[pos - 1] as char
-                    ));
+                    if is_long_read {
+                        out.push_str(&format!(
+                            "{chrom}\t{pos}\t.\t{}\t<*>\t0\t.\tEND={end}\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:{gq}:{min_dp}:{dp}:0,{gq},{pl2}\n",
+                            seq[pos - 1] as char
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "{chrom}\t{pos}\t.\t{}\t<*>\t0\t.\tEND={end}\tGT:GQ:MIN_DP:PL\t0/0:{gq}:{min_dp}:0,{gq},{pl2}\n",
+                            seq[pos - 1] as char
+                        ));
+                    }
                 }
                 pos = end + 1;
                 if rng.chance(1, 20) {
@@ -1323,7 +1400,14 @@ chrY\t503\t.\tN\t<*>\t0\t.\tEND=1000\tGT:GQ:DP:MIN_DP:PL\t0:45:20:18:0,45
     })
     .collect::<Result<_>>()?;
 
-    for (local_alleles, use_bcf) in [(false, true), (true, false)] {
+    let tricky_contigs: &[(&str, &[u8])] = &[("chr1", &ref_seq), ("chrY", &ref_seq[..1000])];
+    let tricky_fa = dir.path().join("tricky_ref.fa");
+    write_fasta_and_fai(&tricky_fa, tricky_contigs)?;
+
+    for (local_alleles, use_bcf, export_fasta) in [
+        (false, true, None),
+        (true, false, Some((tricky_fa.as_path(), tricky_contigs))),
+    ] {
         let tag = format!(
             "tricky_{}_{}",
             if local_alleles { "v45" } else { "v42" },
@@ -1338,7 +1422,14 @@ chrY\t503\t.\tN\t<*>\t0\t.\tEND=1000\tGT:GQ:DP:MIN_DP:PL\t0:45:20:18:0,45
             check_stateless_pvcf: true,
             haploid_contigs: "chrY",
         };
-        verify_store_and_pvcf_modes(dir.path(), &tag, &paths[..2], &paths[2..], &opts)?;
+        verify_store_and_pvcf_modes(
+            dir.path(),
+            &tag,
+            &paths[..2],
+            &paths[2..],
+            export_fasta,
+            &opts,
+        )?;
     }
 
     // Verify PR #18/#19/#20 semantic expectations on S1.
@@ -1384,6 +1475,7 @@ chrY\t503\t.\tN\t<*>\t0\t.\tEND=1000\tGT:GQ:DP:MIN_DP:PL\t0:45:20:18:0,45
         "tricky_nospan",
         &paths[..2],
         &paths[2..],
+        None,
         &no_span_opts,
     )?;
     let (_, nospan_recs) =
@@ -1403,18 +1495,24 @@ fn test_parity_matrix_randomized_multiseed_store_fuzz() -> Result<()> {
 
     // 4 deterministic seeds covering all 4 `(VCFv4.2/v4.5 x BCF/VCF.GZ)` combinations
     // (~1,600+ dense multi-allelic, spanning-deletion, phased, and haploid sites across 3x400 bp
-    // windows), verifying exact parsed-record parity across all 4 lossless `.glst` store modes
-    // (`--store` read-only, `--pvcf --store`, in-place append, and store-only re-export).
-    for (seed, local_alleles, use_bcf) in [
-        (1u64, false, true),
-        (2u64, true, true),
-        (3u64, false, false),
-        (4u64, true, false),
+    // windows), verifying exact parsed-record parity across all lossless `.glst` store modes
+    // (`--store` read-only, `--pvcf --store`, in-place append, store-only re-export, and
+    // `--write-gvcfs` export-then-remerge with and without `--fasta`).
+    for (seed, local_alleles, use_bcf, use_fasta) in [
+        (1u64, false, true, true),
+        (2u64, true, true, true),
+        (3u64, false, false, false),
+        (4u64, true, false, true),
     ] {
         let seed_dir = dir.path().join(format!("seed_{seed}"));
         std::fs::create_dir_all(&seed_dir)?;
         let chr1_ref = make_ref_sequence(seed * 1009 + 17, 1200);
         let chry_ref = make_ref_sequence(seed * 2027 + 31, 600);
+        let seed_contigs: &[(&str, &[u8])] = &[("chr1", &chr1_ref), ("chrY", &chry_ref)];
+        let fa_path = seed_dir.join("ref.fa");
+        if use_fasta {
+            write_fasta_and_fai(&fa_path, seed_contigs)?;
+        }
         let mut rng = SplitMix64::new(seed * 7919 + 3);
 
         let n_samples = 8;
@@ -1447,7 +1545,14 @@ fn test_parity_matrix_randomized_multiseed_store_fuzz() -> Result<()> {
             check_stateless_pvcf: false,
             haploid_contigs: "chrY",
         };
-        verify_store_and_pvcf_modes(&seed_dir, &tag, &gvcfs[..5], &gvcfs[5..], &opts)?;
+        verify_store_and_pvcf_modes(
+            &seed_dir,
+            &tag,
+            &gvcfs[..5],
+            &gvcfs[5..],
+            use_fasta.then_some((fa_path.as_path(), seed_contigs)),
+            &opts,
+        )?;
     }
 
     Ok(())
@@ -1473,6 +1578,10 @@ fn test_parity_matrix_vcf_bcf_and_region_slice_equivalence() -> Result<()> {
         write_indexed_gvcf(&p, &text)?;
         gvcfs.push(p);
     }
+
+    let eq_contigs: &[(&str, &[u8])] = &[("chr1", &chr1_ref), ("chrY", &chry_ref)];
+    let eq_fa = dir.path().join("eq_ref.fa");
+    write_fasta_and_fai(&eq_fa, eq_contigs)?;
 
     for local_alleles in [false, true] {
         let tag = if local_alleles { "v45" } else { "v42" };
@@ -1540,13 +1649,51 @@ fn test_parity_matrix_vcf_bcf_and_region_slice_equivalence() -> Result<()> {
                 None,
                 Some(store_path.clone()),
                 None,
-                Some(regions),
+                Some(regions.clone()),
             ))?;
             assert_records_identical(
                 &format!("region_slice/{case_name}/{tag}"),
                 &reg_fresh,
                 &reg_store,
             )?;
+
+            // On window-aligned regions, `--write-gvcfs -r` export + fresh re-merge must also
+            // match `reg_fresh` exactly (and carry exact FASTA bases on `<*>` blocks).
+            if *case_name == "aligned_501_1000" {
+                let reg_export_dir = dir.path().join(format!("reg_export_{case_name}_{tag}"));
+                let reg_export_stats = run_export_gvcf_pipeline(&ExportGvcfConfig {
+                    store_path: store_path.clone(),
+                    output_dir: reg_export_dir,
+                    fasta_path: Some(eq_fa.clone()),
+                    samples: None,
+                    target_regions: Some(regions),
+                    index_format: OutputIndexFormat::Tbi,
+                    compression_level: 1,
+                    macro_region_size: 100_000,
+                    memory_budget_bytes: None,
+                    verbose: false,
+                })?;
+                assert_exported_gvcf_ref_bases(
+                    &format!("region_slice/{case_name}_export/{tag}"),
+                    &reg_export_stats.output_paths,
+                    Some(eq_contigs),
+                )?;
+                let reg_export_remerge =
+                    dir.path().join(format!("reg_export_remerge_{case_name}_{tag}.bcf"));
+                run_merge_pipeline(&opts.merge_config(
+                    reg_export_stats.output_paths,
+                    reg_export_remerge.clone(),
+                    None,
+                    None,
+                    None,
+                    None,
+                ))?;
+                assert_records_identical(
+                    &format!("region_slice/{case_name}_export_remerge/{tag}"),
+                    &reg_fresh,
+                    &reg_export_remerge,
+                )?;
+            }
 
             let (_, reg_recs) = read_canonical_records(&reg_fresh)?;
             assert!(
