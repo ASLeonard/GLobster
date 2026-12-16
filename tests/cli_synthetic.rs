@@ -1833,3 +1833,107 @@ chr1\t120002\t.\tT\t<*>\t0\t.\tEND=150000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:39:22:24:
 
     Ok(())
 }
+
+#[test]
+fn test_cli_window_boundary_warnings_stderr() -> Result<()> {
+    let dir = tempdir()?;
+    let hdr = |sample: &str| {
+        format!(
+            concat!(
+                "##fileformat=VCFv4.2\n",
+                "##contig=<ID=chr1,length=2000>\n",
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}\n",
+            ),
+            sample = sample,
+        )
+    };
+    let s0_path = dir.path().join("S0.g.vcf.gz");
+    let s1_path = dir.path().join("S1.g.vcf.gz");
+    write_indexed_gvcf_from_str(
+        &s0_path,
+        &format!(
+            "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=494\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600\n\
+chr1\t495\t.\tACGTACGTACGTACGT\tA,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1,0:900,90,0,900,90,990\n\
+chr1\t511\t.\tA\t<*>\t0\t.\tEND=599\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600\n\
+chr1\t600\t.\tC\tT,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,450,500,500,990\n\
+chr1\t601\t.\tA\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600\n",
+            hdr = hdr("S0")
+        ),
+    )?;
+    write_indexed_gvcf_from_str(
+        &s1_path,
+        &format!(
+            "{hdr}chr1\t1\t.\tA\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600\n",
+            hdr = hdr("S1")
+        ),
+    )?;
+
+    // 1. Right-clamped deletion on whole-contig merge emits single summary warning on stderr.
+    let out_right = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "--window-size",
+            "500",
+            "-o",
+            dir.path().join("right.bcf").to_str().unwrap(),
+            s0_path.to_str().unwrap(),
+            s1_path.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(out_right.status.success(), "{}", String::from_utf8_lossy(&out_right.stderr));
+    let right_stderr = String::from_utf8_lossy(&out_right.stderr);
+    assert!(
+        right_stderr.contains("[globster] Warning: 1 emitted site(s) extended past a window_end boundary")
+            && right_stderr.contains("chr1:495-510 past window_end 500"),
+        "expected right-clamp warning on stderr, got: {right_stderr}"
+    );
+    assert!(
+        !right_stderr.contains("upstream multi-base variant"),
+        "unexpected left-omitted warning on whole-contig merge: {right_stderr}"
+    );
+
+    // 2. Left-omitted deletion on -r chr1:501-1000 emits left-omitted summary warning on stderr.
+    let out_left = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "--window-size",
+            "500",
+            "-r",
+            "chr1:501-1000",
+            "-o",
+            dir.path().join("left.bcf").to_str().unwrap(),
+            s0_path.to_str().unwrap(),
+            s1_path.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(out_left.status.success(), "{}", String::from_utf8_lossy(&out_left.stderr));
+    let left_stderr = String::from_utf8_lossy(&out_left.stderr);
+    assert!(
+        left_stderr.contains("[globster] Warning: 1 upstream multi-base variant(s) overlapped a target region")
+            && left_stderr.contains("chr1:495-510 before window_start 501"),
+        "expected left-omitted warning on stderr, got: {left_stderr}"
+    );
+    assert!(
+        !left_stderr.contains("window_end boundary"),
+        "unexpected right-clamp warning on -r chr1:501-1000: {left_stderr}"
+    );
+
+    // 3. Clean merge without boundary crossings produces no boundary warnings on stderr.
+    let out_clean = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "--window-size",
+            "1000",
+            "-o",
+            dir.path().join("clean.bcf").to_str().unwrap(),
+            s0_path.to_str().unwrap(),
+            s1_path.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(out_clean.status.success(), "{}", String::from_utf8_lossy(&out_clean.stderr));
+    let clean_stderr = String::from_utf8_lossy(&out_clean.stderr);
+    assert!(
+        !clean_stderr.contains("[globster] Warning:"),
+        "expected no warnings on clean merge, got: {clean_stderr}"
+    );
+
+    Ok(())
+}

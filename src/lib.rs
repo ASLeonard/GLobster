@@ -10,7 +10,7 @@ pub mod store;
 pub mod unifier;
 pub mod writer;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -34,7 +34,7 @@ use crate::index::{
     plan_macro_regions_with_targets, read_sample_intervals, read_sample_macro_region,
     read_sample_sub_region_with_options,
 };
-use crate::ploidy::{ContigPloidyContext, PloidyConfig};
+use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, PloidyConfig};
 use crate::pvcf::{
     BasePvcfDataset, classify_window_dirty_intervals, preserve_base_pvcf_uncalled_alts,
     read_pvcf_macro_region, synthesize_existing_sample_window_buffer,
@@ -46,7 +46,7 @@ use crate::store::{
     StoreWriter, recommended_store_prefetch_depth, recommended_store_writer_queue_depth,
     same_file_path,
 };
-use crate::unifier::{UnifiedWindow, unify_window_sites_with_carriers};
+use crate::unifier::{UnifiedSite, UnifiedWindow, is_qualifying_variant, unify_window_sites_with_carriers};
 use crate::writer::{
     CohortVcfWriter, DEFAULT_BGZF_COMPRESSION_LEVEL, EncodedWindowChunk, OutputIndexFormat,
     WriterBatchTiming, adaptive_site_par_chunk_size, bgzf_compression_level,
@@ -159,6 +159,279 @@ impl Default for MergeConfig {
     }
 }
 
+/// Summary of rare Micro-Window boundary edge cases observed during a merge run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowBoundaryWarnings {
+    /// Emitted sites whose `REF` span extended past `window_end` (reference-block coverage
+    /// beyond `window_end` was clamped at `window_end`).
+    pub right_clamped_sites: usize,
+    /// Largest overhang past `window_end` (in bp) among right-clamped sites.
+    pub max_right_overhang_bp: u32,
+    /// Example locus `(contig, pos, end_pos, win_end)` of the largest right-clamped site
+    /// (ties broken deterministically by earliest `(contig_id, pos)`).
+    pub max_right_example: Option<(String, u32, u32, u32)>,
+    /// Under `-r/-R`, distinct upstream qualifying multi-base variant positions starting in an
+    /// unqueried/non-emitting preceding window (`pos < win_start <= end_pos`) that overlapped a
+    /// target interval and were not emitted (downstream `*` spanning alleles were still applied).
+    pub left_omitted_sites: usize,
+    /// Deterministic earliest `(contig, pos, end_pos, win_start)` example of a left-omitted site.
+    pub left_omitted_example: Option<(String, u32, u32, u32)>,
+}
+
+impl WindowBoundaryWarnings {
+    /// Prints a single-line summary warning to `stderr` for each triggered boundary edge case.
+    pub fn emit_stderr(&self) {
+        if self.right_clamped_sites > 0
+            && let Some((ref contig, pos, end_pos, win_end)) = self.max_right_example
+        {
+            eprintln!(
+                "[globster] Warning: {} emitted site(s) extended past a window_end boundary (max overhang {} bp, e.g. {}:{}-{} past window_end {}); reference-block coverage beyond window_end was not evaluated.",
+                self.right_clamped_sites, self.max_right_overhang_bp, contig, pos, end_pos, win_end
+            );
+        }
+        if self.left_omitted_sites > 0
+            && let Some((ref contig, pos, end_pos, win_start)) = self.left_omitted_example
+        {
+            eprintln!(
+                "[globster] Warning: {} upstream multi-base variant(s) overlapped a target region from a preceding window and were not emitted (e.g. {}:{}-{} before window_start {}; downstream spanning '*' alleles were still applied).",
+                self.left_omitted_sites, contig, pos, end_pos, win_start
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct BoundaryWarningState {
+    summary: WindowBoundaryWarnings,
+    max_right_key: Option<(u16, u32)>,
+    left_example_key: Option<(u16, u32)>,
+    seen_left: HashSet<(u16, u32)>,
+}
+
+#[derive(Default)]
+struct BoundaryWarningTracker {
+    state: Mutex<BoundaryWarningState>,
+}
+
+impl BoundaryWarningTracker {
+    fn observe_right_clamped_sites(
+        &self,
+        contig_id: u16,
+        contig_name: &str,
+        win_end: u32,
+        sites: &[UnifiedSite],
+    ) {
+        let mut hits: Vec<(u32, u32)> = Vec::new();
+        for site in sites {
+            let end_pos = site.end_pos();
+            if end_pos > win_end {
+                hits.push((site.pos, end_pos));
+            }
+        }
+        if !hits.is_empty() {
+            self.record_right_clamped_batch(contig_id, contig_name, win_end, &hits);
+        }
+    }
+
+    fn observe_right_clamped_records(
+        &self,
+        contig_id: u16,
+        contig_name: &str,
+        win_end: u32,
+        records: &[MergedSiteRecord],
+    ) {
+        let mut hits: Vec<(u32, u32)> = Vec::new();
+        for rec in records {
+            let end_pos = rec.site.end_pos();
+            if end_pos > win_end {
+                hits.push((rec.site.pos, end_pos));
+            }
+        }
+        if !hits.is_empty() {
+            self.record_right_clamped_batch(contig_id, contig_name, win_end, &hits);
+        }
+    }
+
+    #[cold]
+    fn record_right_clamped_batch(
+        &self,
+        contig_id: u16,
+        contig_name: &str,
+        win_end: u32,
+        hits: &[(u32, u32)],
+    ) {
+        let mut guard = self.state.lock().unwrap();
+        for &(pos, end_pos) in hits {
+            let overhang = end_pos - win_end;
+            guard.summary.right_clamped_sites += 1;
+            let key = (contig_id, pos);
+            let replace = overhang > guard.summary.max_right_overhang_bp
+                || (overhang == guard.summary.max_right_overhang_bp
+                    && guard.max_right_key.is_none_or(|prev| key < prev));
+            if replace {
+                guard.summary.max_right_overhang_bp = overhang;
+                guard.max_right_key = Some(key);
+                guard.summary.max_right_example =
+                    Some((contig_name.to_string(), pos, end_pos, win_end));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_left_omitted_buffers(
+        &self,
+        contig_id: u16,
+        contig_name: &str,
+        win_start: u32,
+        window_size: u32,
+        sample_windows: &[PackedWindowBuffer],
+        win_targets: &[TargetInterval],
+        contig_targets: &[TargetInterval],
+        ploidy_ctx: Option<&ContigPloidyContext>,
+    ) {
+        if win_start <= 1 || win_targets.is_empty() || window_size == 0 {
+            return;
+        }
+        let is_autosomal = ploidy_ctx.is_none_or(|ctx| ctx.kind() == ContigPloidyKind::Autosomal);
+        let mut hits: Vec<(u32, u32)> = Vec::new();
+        for (s_idx, sample_buf) in sample_windows.iter().enumerate() {
+            for var in &sample_buf.variants {
+                if var.pos >= win_start {
+                    break;
+                }
+                let end_pos = var.end_pos();
+                if end_pos < win_start || !is_qualifying_variant(var) {
+                    continue;
+                }
+                if !overlaps_sorted_intervals(win_targets, var.pos, end_pos) {
+                    continue;
+                }
+                if !is_autosomal
+                    && ploidy_ctx.is_some_and(|ctx| {
+                        ctx.effective_ploidy_for_sample(s_idx, var.pos, end_pos, var.is_haploid())
+                            == crate::ploidy::EffectivePloidy::Zero
+                    })
+                {
+                    continue;
+                }
+                let owner_win_end = ((var.pos - 1) / window_size)
+                    .saturating_add(1)
+                    .saturating_mul(window_size);
+                if !overlaps_sorted_intervals(contig_targets, var.pos, owner_win_end) {
+                    hits.push((var.pos, end_pos));
+                }
+            }
+        }
+        if !hits.is_empty() {
+            self.record_left_omitted_batch(contig_id, contig_name, win_start, &hits);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_left_omitted_pvcf_spanning(
+        &self,
+        contig_id: u16,
+        contig_name: &str,
+        win_start: u32,
+        window_size: u32,
+        spanning_records: &[MergedSiteRecord],
+        win_targets: &[TargetInterval],
+        contig_targets: &[TargetInterval],
+    ) {
+        if win_start <= 1 || win_targets.is_empty() || window_size == 0 || spanning_records.is_empty() {
+            return;
+        }
+        let mut hits: Vec<(u32, u32)> = Vec::new();
+        for rec in spanning_records {
+            let pos = rec.site.pos;
+            if pos >= win_start {
+                continue;
+            }
+            let end_pos = rec.site.end_pos();
+            if end_pos < win_start || !overlaps_sorted_intervals(win_targets, pos, end_pos) {
+                continue;
+            }
+            let owner_win_end = ((pos - 1) / window_size)
+                .saturating_add(1)
+                .saturating_mul(window_size);
+            if !overlaps_sorted_intervals(contig_targets, pos, owner_win_end) {
+                hits.push((pos, end_pos));
+            }
+        }
+        if !hits.is_empty() {
+            self.record_left_omitted_batch(contig_id, contig_name, win_start, &hits);
+        }
+    }
+
+    #[cold]
+    fn record_left_omitted_batch(
+        &self,
+        contig_id: u16,
+        contig_name: &str,
+        win_start: u32,
+        hits: &[(u32, u32)],
+    ) {
+        let mut guard = self.state.lock().unwrap();
+        for &(pos, end_pos) in hits {
+            let key = (contig_id, pos);
+            if guard.seen_left.insert(key) {
+                guard.summary.left_omitted_sites += 1;
+            }
+            let replace = match guard.left_example_key {
+                None => true,
+                Some(prev) if key < prev => true,
+                Some(prev) if key == prev => guard
+                    .summary
+                    .left_omitted_example
+                    .as_ref()
+                    .is_some_and(|(_, _, prev_end, _)| end_pos > *prev_end),
+                Some(_) => false,
+            };
+            if replace {
+                guard.left_example_key = Some(key);
+                guard.summary.left_omitted_example =
+                    Some((contig_name.to_string(), pos, end_pos, win_start));
+            }
+        }
+    }
+
+    fn observe_unified_window(
+        &self,
+        slot: &WindowSlot,
+        window_size: u32,
+        sample_windows: &[PackedWindowBuffer],
+        unified: &UnifiedWindow,
+        target_regions: Option<&TargetRegions>,
+        ploidy_ctx: &ContigPloidyContext,
+    ) {
+        self.observe_right_clamped_sites(
+            slot.contig_id,
+            &slot.contig_name,
+            slot.win_end,
+            &unified.sites,
+        );
+        if let Some(win_targets) = slot.win_targets.as_deref()
+            && let Some(contig_targets) =
+                target_regions.and_then(|tr| tr.contig_intervals(&slot.contig_name))
+        {
+            self.observe_left_omitted_buffers(
+                slot.contig_id,
+                &slot.contig_name,
+                slot.win_start,
+                window_size,
+                sample_windows,
+                win_targets,
+                contig_targets,
+                Some(ploidy_ctx),
+            );
+        }
+    }
+
+    fn into_summary(self) -> WindowBoundaryWarnings {
+        self.state.into_inner().unwrap().summary
+    }
+}
+
 /// Summary statistics returned upon completing a cohort merge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeStats {
@@ -175,6 +448,7 @@ pub struct MergeStats {
     pub total_pread_bytes: u64,
     pub total_seeks: u64,
     pub total_pread_secs: f64,
+    pub boundary_warnings: WindowBoundaryWarnings,
 }
 
 const SUB_REGION_WINDOWS: u32 = 32;
@@ -2307,6 +2581,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
 
     let last_writer_timing = WriterTimingAtomics::default();
     let last_writer_timing_ref = &last_writer_timing;
+    let boundary_warnings = BoundaryWarningTracker::default();
+    let boundary_warnings_ref = &boundary_warnings;
 
     let loop_writer_secs = std::thread::scope(|scope| -> Result<f64> {
         let mut batch_writer = {
@@ -2447,6 +2723,14 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                                     );
                                     let u_us = t_unify.elapsed().as_micros() as u64;
                                     unify_max_us.fetch_max(u_us, Ordering::Relaxed);
+                                    boundary_warnings_ref.observe_unified_window(
+                                        slot,
+                                        config.window_size,
+                                        sample_windows,
+                                        &unified,
+                                        config.target_regions.as_ref(),
+                                        &ploidy_contexts[slot.batch_contig_idx],
+                                    );
                                     Some(unified)
                                 })
                                 .collect();
@@ -2563,6 +2847,14 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                                         let u_us = t_unify.elapsed().as_micros() as u64;
                                         unify_max_us.fetch_max(u_us, Ordering::Relaxed);
                                         unify_sum_us.fetch_add(u_us, Ordering::Relaxed);
+                                        boundary_warnings_ref.observe_unified_window(
+                                            slot,
+                                            config.window_size,
+                                            sample_windows,
+                                            &unified,
+                                            config.target_regions.as_ref(),
+                                            &ploidy_contexts[slot.batch_contig_idx],
+                                        );
                                         let total_sites = unified.sites.len();
                                         if total_sites == 0 {
                                             return Ok(Vec::new());
@@ -2846,6 +3138,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         config.verbose,
     )?;
     write_index_secs += finalize_secs;
+    let boundary_warnings = boundary_warnings.into_summary();
+    boundary_warnings.emit_stderr();
 
     Ok(MergeStats {
         num_samples: cohort.samples.len(),
@@ -2861,6 +3155,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         total_pread_bytes: acc.total_counters.pread_bytes,
         total_seeks: acc.total_counters.seeks,
         total_pread_secs: acc.total_counters.pread_ns as f64 / 1e9,
+        boundary_warnings,
     })
 }
 
@@ -3314,6 +3609,8 @@ fn run_store_merge_pipeline(
 
     let last_writer_timing = WriterTimingAtomics::default();
     let last_writer_timing_ref = &last_writer_timing;
+    let boundary_warnings = BoundaryWarningTracker::default();
+    let boundary_warnings_ref = &boundary_warnings;
 
     let (loop_writer_secs, store_aborted) =
         std::thread::scope(|scope| -> Result<(f64, bool)> {
@@ -3689,6 +3986,14 @@ fn run_store_merge_pipeline(
                                     );
                                     unify_max_us
                                         .fetch_max(t_u.elapsed().as_micros() as u64, Ordering::Relaxed);
+                                    boundary_warnings_ref.observe_unified_window(
+                                        slot,
+                                        window_size,
+                                        sample_windows,
+                                        &unified,
+                                        config.target_regions.as_ref(),
+                                        &ploidy_contexts[slot.batch_contig_idx],
+                                    );
                                     Some(unified)
                                 })
                                 .collect();
@@ -3764,6 +4069,14 @@ fn run_store_merge_pipeline(
                                     );
                                     unify_max_us
                                         .fetch_max(t_u.elapsed().as_micros() as u64, Ordering::Relaxed);
+                                    boundary_warnings_ref.observe_unified_window(
+                                        slot,
+                                        window_size,
+                                        sample_windows,
+                                        &unified,
+                                        config.target_regions.as_ref(),
+                                        &ploidy_contexts[slot.batch_contig_idx],
+                                    );
                                     let total_sites = unified.sites.len();
                                     if total_sites == 0 {
                                         return Ok(Vec::new());
@@ -3945,6 +4258,8 @@ fn run_store_merge_pipeline(
         config.verbose,
     )?;
     write_index_secs += finalize_secs;
+    let boundary_warnings = boundary_warnings.into_summary();
+    boundary_warnings.emit_stderr();
 
     Ok(MergeStats {
         num_samples: total_samples,
@@ -3960,6 +4275,7 @@ fn run_store_merge_pipeline(
         total_pread_bytes: total_store_read_bytes,
         total_seeks: 0,
         total_pread_secs: total_store_pread_ns as f64 / 1e9,
+        boundary_warnings,
     })
 }
 
@@ -4290,6 +4606,7 @@ fn run_pvcf_update_pipeline(
     }
 
     let mut store_aborted = false;
+    let boundary_warnings = BoundaryWarningTracker::default();
     for (reg_idx, region) in macro_regions.iter().enumerate() {
         let pct_before = if total_bp > 0 {
             (done_bp as f64) * 100.0 / (total_bp as f64)
@@ -4529,18 +4846,44 @@ fn run_pvcf_update_pipeline(
             config.filter_config.emit_rnc,
             config.filter_config.local_alleles,
         );
+        let contig_targets = config
+            .target_regions
+            .as_ref()
+            .and_then(|tr| tr.contig_intervals(&region.contig_name));
         let build_window_records = |w_idx: usize| -> Result<Vec<MergedSiteRecord>> {
             let win_id = start_win + (w_idx as u32);
             if !region.window_overlaps_targets(win_id) {
                 return Ok(Vec::new());
             }
+            let (win_start, win_end) = region.window_bounds(win_id);
+            let win_targets = region.window_target_intervals(win_id);
+            if let (Some(targets), Some(contig_targets)) =
+                (win_targets.as_deref(), contig_targets)
+            {
+                boundary_warnings.observe_left_omitted_pvcf_spanning(
+                    region.contig_id,
+                    &region.contig_name,
+                    win_start,
+                    region.window_size,
+                    &pvcf_data.spanning_records[w_idx],
+                    targets,
+                    contig_targets,
+                );
+                boundary_warnings.observe_left_omitted_buffers(
+                    region.contig_id,
+                    &region.contig_name,
+                    win_start,
+                    region.window_size,
+                    &new_window_buffers[w_idx],
+                    targets,
+                    contig_targets,
+                    Some(new_contig_ploidy),
+                );
+            }
             let win_dirty = &per_window_dirty[w_idx];
             if pvcf_data.window_records[w_idx].is_empty() && win_dirty.is_empty() {
                 return Ok(Vec::new());
             }
-
-            let (win_start, win_end) = region.window_bounds(win_id);
-            let win_targets = region.window_target_intervals(win_id);
 
             let clean_records = update_clean_sites_with_new_samples(
                 &pvcf_data.window_records[w_idx],
@@ -4593,7 +4936,14 @@ fn run_pvcf_update_pipeline(
                 recs
             };
 
-            Ok(merge_sorted_site_records(clean_records, dirty_records))
+            let merged = merge_sorted_site_records(clean_records, dirty_records);
+            boundary_warnings.observe_right_clamped_records(
+                region.contig_id,
+                &region.contig_name,
+                win_end,
+                &merged,
+            );
+            Ok(merged)
         };
 
         let encoded_windows: Vec<(usize, EncodedWindowChunk)> =
@@ -4694,6 +5044,8 @@ fn run_pvcf_update_pipeline(
         config.verbose,
     )?;
     write_index_secs += finalize_secs;
+    let boundary_warnings = boundary_warnings.into_summary();
+    boundary_warnings.emit_stderr();
 
     Ok(MergeStats {
         num_samples: all_sample_names.len(),
@@ -4709,6 +5061,7 @@ fn run_pvcf_update_pipeline(
         total_pread_bytes: 0,
         total_seeks: 0,
         total_pread_secs: 0.0,
+        boundary_warnings,
     })
 }
 
