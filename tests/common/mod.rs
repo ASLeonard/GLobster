@@ -58,6 +58,43 @@ pub fn write_indexed_gvcf_from_str(vcf_gz_path: &Path, vcf_text: &str) -> Result
     Ok(())
 }
 
+/// Writes a 60-bp-wrapped plain FASTA file and its companion `.fai` index for `contigs`.
+///
+/// - `fasta_path`: output `.fa` file path (the index is written to `<fasta_path>.fai`).
+/// - `contigs`: slice of `(contig_name, ascii_bases)` pairs.
+#[allow(dead_code)]
+pub fn write_fasta_and_fai(fasta_path: &Path, contigs: &[(&str, &[u8])]) -> Result<()> {
+    let mut fa = File::create(fasta_path)
+        .with_context(|| format!("failed to create {}", fasta_path.display()))?;
+    let mut fai_os = fasta_path.as_os_str().to_os_string();
+    fai_os.push(".fai");
+    let mut fai = File::create(Path::new(&fai_os))
+        .with_context(|| format!("failed to create {}", Path::new(&fai_os).display()))?;
+
+    let mut offset: u64 = 0;
+    for &(name, seq) in contigs {
+        let header = format!(">{name}\n");
+        fa.write_all(header.as_bytes())?;
+        offset += header.len() as u64;
+        let seq_offset = offset;
+        let line_bases = 60usize.min(seq.len().max(1));
+        for chunk in seq.chunks(line_bases) {
+            fa.write_all(chunk)?;
+            fa.write_all(b"\n")?;
+            offset += (chunk.len() + 1) as u64;
+        }
+        writeln!(
+            fai,
+            "{name}\t{}\t{seq_offset}\t{line_bases}\t{}",
+            seq.len(),
+            line_bases + 1
+        )?;
+    }
+    fa.flush()?;
+    fai.flush()?;
+    Ok(())
+}
+
 #[allow(dead_code)]
 pub fn run_globster(args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_globster"))
