@@ -1237,13 +1237,7 @@ pub struct RegionWindowPacker {
 /// while ignoring the trailing 3 `reserved` padding bytes (avoiding `libc::memcmp`).
 #[inline(always)]
 fn ref_block_attrs_equal(a: &RefBlock, b: &RefBlock) -> bool {
-    let ab = bytemuck::bytes_of(a);
-    let bb = bytemuck::bytes_of(b);
-    u64::from_ne_bytes(ab[8..16].try_into().unwrap())
-        == u64::from_ne_bytes(bb[8..16].try_into().unwrap())
-        && u64::from_ne_bytes(ab[16..24].try_into().unwrap())
-            == u64::from_ne_bytes(bb[16..24].try_into().unwrap())
-        && a.filter == b.filter
+    a.same_attrs(b)
 }
 
 #[inline(always)]

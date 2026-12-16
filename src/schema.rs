@@ -205,6 +205,19 @@ impl RefBlock {
             None
         }
     }
+
+    /// Compares all non-coordinate `RefBlock` attributes via fixed-width integer loads
+    /// while ignoring `start`, `end`, and the trailing 3 `reserved` padding bytes.
+    #[inline(always)]
+    pub fn same_attrs(&self, other: &Self) -> bool {
+        let ab = bytemuck::bytes_of(self);
+        let bb = bytemuck::bytes_of(other);
+        u64::from_ne_bytes(ab[8..16].try_into().unwrap())
+            == u64::from_ne_bytes(bb[8..16].try_into().unwrap())
+            && u64::from_ne_bytes(ab[16..24].try_into().unwrap())
+                == u64::from_ne_bytes(bb[16..24].try_into().unwrap())
+            && self.filter == other.filter
+    }
 }
 
 /// Filter status on a DeepVariant record.
