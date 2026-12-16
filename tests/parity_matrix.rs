@@ -738,21 +738,43 @@ impl ParityOpts {
 
 type ContigSeqs<'a> = &'a [(&'a str, &'a [u8])];
 
-/// Parses every exported `.g.vcf.gz` via `noodles::vcf` and verifies that every `<*>` reference
-/// block carries the exact reference base from `expected_contigs` (when `--fasta` was provided)
-/// or `"N"` (when `--fasta` was omitted).
+/// Parses every exported `.g.vcf.gz` via `noodles::vcf` and verifies that:
+/// 1. Every `<*>` reference block carries the exact reference base from `expected_contigs`
+///    (when `--fasta` was provided) or `"N"` (when `--fasta` was omitted).
+/// 2. Samples whose original input gVCFs never emitted `MED_DP` on `<*>` blocks (default
+///    DeepVariant / legacy `DP`+`MIN_DP`) do not have `MED_DP` fabricated on export, while
+///    cohorts containing `MED_DP` ref-block samples preserve `MED_DP` on export.
 ///
 /// - `label`: assertion context prefix.
+/// - `input_paths`: original input `.g.vcf.gz` paths used to determine which samples emit `MED_DP`.
 /// - `exported_paths`: `.g.vcf.gz` files emitted by `run_export_gvcf_pipeline`.
 /// - `expected_contigs`: `Some(&[(contig_name, ascii_bases)])` for `--fasta` exports, or `None` for `REF=N`.
-fn assert_exported_gvcf_ref_bases(
+fn assert_exported_gvcf_records(
     label: &str,
+    input_paths: &[PathBuf],
     exported_paths: &[PathBuf],
     expected_contigs: Option<ContigSeqs<'_>>,
 ) -> Result<()> {
+    let mut input_med_dp_samples = HashSet::new();
+    for input_path in input_paths {
+        let (samples, input_recs) = read_canonical_records(input_path)?;
+        let has_med_dp = input_recs.iter().any(|rec| {
+            let mut cols = rec.split('\t');
+            let alt_col = cols.nth(4).unwrap_or("");
+            let format_col = cols.nth(3).unwrap_or("");
+            alt_col == "<*>" && format_col.split(':').any(|k| k == "MED_DP")
+        });
+        if has_med_dp && let Some(sample) = samples.first() {
+            input_med_dp_samples.insert(sample.clone());
+        }
+    }
+
     let mut saw_ref_block = false;
+    let mut saw_med_dp_export = false;
     for exported_path in exported_paths {
-        let (_, gvcf_recs) = read_canonical_records(exported_path)?;
+        let (samples, gvcf_recs) = read_canonical_records(exported_path)?;
+        let sample_name = samples.first().map(String::as_str).unwrap_or("");
+        let allow_med_dp = input_med_dp_samples.contains(sample_name);
         for rec in &gvcf_recs {
             let mut cols = rec.split('\t');
             let chrom = cols.next().unwrap_or("");
@@ -760,6 +782,7 @@ fn assert_exported_gvcf_ref_bases(
             let _id = cols.next();
             let ref_col = cols.next().unwrap_or("");
             let alt_col = cols.next().unwrap_or("");
+            let format_col = cols.nth(3).unwrap_or("");
             if alt_col == "<*>" {
                 saw_ref_block = true;
                 if let Some(contigs) = expected_contigs {
@@ -786,6 +809,14 @@ fn assert_exported_gvcf_ref_bases(
                         "[{label}] no-FASTA export must emit REF=N on <*> block: {rec}"
                     );
                 }
+                let has_med_dp = format_col.split(':').any(|k| k == "MED_DP");
+                if has_med_dp {
+                    assert!(
+                        allow_med_dp,
+                        "[{label}] sample '{sample_name}' fabricated MED_DP on exported <*> block: {rec}"
+                    );
+                    saw_med_dp_export = true;
+                }
             }
         }
     }
@@ -793,6 +824,12 @@ fn assert_exported_gvcf_ref_bases(
         saw_ref_block,
         "[{label}] expected at least one <*> ref block in exported gVCFs"
     );
+    if !input_med_dp_samples.is_empty() {
+        assert!(
+            saw_med_dp_export,
+            "[{label}] expected at least one exported <*> ref block to preserve MED_DP"
+        );
+    }
     Ok(())
 }
 
@@ -874,7 +911,7 @@ fn verify_store_and_pvcf_modes(
             ..opts.clone()
         };
         let fresh_alt_out = dir.join(format!("{tag}_fresh_alt.{ext}"));
-        run_merge_pipeline(&alt_opts.merge_config(all_inputs, fresh_alt_out.clone(), None, None, None, None))?;
+        run_merge_pipeline(&alt_opts.merge_config(all_inputs.clone(), fresh_alt_out.clone(), None, None, None, None))?;
         let pvcf_store_alt = dir.join(format!("{tag}_pvcf_store_alt.{ext}"));
         run_merge_pipeline(&alt_opts.merge_config(
             add_inputs.to_vec(),
@@ -926,7 +963,7 @@ fn verify_store_and_pvcf_modes(
         target_regions: None,
         index_format: OutputIndexFormat::Tbi,
         compression_level: 1,
-        macro_region_size: 100_000,
+        macro_region_size: opts.window_size * 2,
         memory_budget_bytes: None,
         verbose: false,
     })?;
@@ -944,8 +981,9 @@ fn verify_store_and_pvcf_modes(
         total_samples,
         "[{tag}/export_gvcf] missing exported .tbi index files"
     );
-    assert_exported_gvcf_ref_bases(
+    assert_exported_gvcf_records(
         &format!("{tag}/export_gvcf"),
+        &all_inputs,
         &export_stats.output_paths,
         export_fasta.map(|(_, contigs)| contigs),
     )?;
@@ -1038,7 +1076,10 @@ fn verify_store_and_pvcf_modes(
 /// - `sample_name`: sample ID placed in `#CHROM` header.
 /// - `chr1_ref`: synthetic reference bases for `chr1`.
 /// - `chry_ref`: synthetic reference bases for haploid `chrY`.
-/// - `is_long_read`: when `true`, emits phased `PS` blocks more frequently.
+/// - `is_long_read`: when `true`, emits `##DeepVariant_model_type=PACBIO`, phased `PS` blocks
+///   more frequently, and `MED_DP` on ref blocks (`GT:GQ:MIN_DP:MED_DP:PL`); when `false`,
+///   declares `MED_DP` in the header while emitting default DeepVariant `GT:GQ:MIN_DP:PL` ref
+///   blocks (in real DeepVariant, `--include_med_dp` is an orthogonal flag across instruments).
 fn generate_random_gvcf(
     rng: &mut SplitMix64,
     sample_name: &str,
@@ -1619,12 +1660,13 @@ fn test_parity_matrix_vcf_bcf_and_region_slice_equivalence() -> Result<()> {
         assert_vcf_bcf_records_equivalent(&format!("vcf_vs_bcf/{tag}"), &vcf_out, &bcf_out)?;
 
         // 2. Region slice parity (`fresh` vs `--store` vs full-contig subset) across:
-        //    - window-aligned `-r chr1:501-1000`
+        //    - window-aligned `-r chr1:501-1000` and `-r chr1:1001-1500` (with left-edge spanning deletions)
         //    - non-window-aligned `-r chr1:480-1020` (Issue #26 right-edge deletion regression)
         //    - multi-interval `-R` (`chr1:480-1020` + `chr1:1200-1450`)
         let (_, full_bcf_recs) = read_canonical_records(&bcf_out)?;
         let region_cases: &[(&str, &[(u32, u32)])] = &[
             ("aligned_501_1000", &[(501, 1000)]),
+            ("aligned_1001_1500", &[(1001, 1500)]),
             ("unaligned_480_1020", &[(480, 1020)]),
             ("multi_bed", &[(480, 1020), (1200, 1450)]),
         ];
@@ -1657,24 +1699,26 @@ fn test_parity_matrix_vcf_bcf_and_region_slice_equivalence() -> Result<()> {
                 &reg_store,
             )?;
 
-            // On window-aligned regions, `--write-gvcfs -r` export + fresh re-merge must also
-            // match `reg_fresh` exactly (and carry exact FASTA bases on `<*>` blocks).
-            if *case_name == "aligned_501_1000" {
+            // On window-aligned regions, `--write-gvcfs -r` export + `-r` fresh re-merge must
+            // also match `reg_fresh` exactly (including when spanning deletions cross the left
+            // window edge, as in `aligned_1001_1500`).
+            if case_name.starts_with("aligned_") {
                 let reg_export_dir = dir.path().join(format!("reg_export_{case_name}_{tag}"));
                 let reg_export_stats = run_export_gvcf_pipeline(&ExportGvcfConfig {
                     store_path: store_path.clone(),
                     output_dir: reg_export_dir,
                     fasta_path: Some(eq_fa.clone()),
                     samples: None,
-                    target_regions: Some(regions),
+                    target_regions: Some(regions.clone()),
                     index_format: OutputIndexFormat::Tbi,
                     compression_level: 1,
-                    macro_region_size: 100_000,
+                    macro_region_size: opts.window_size * 2,
                     memory_budget_bytes: None,
                     verbose: false,
                 })?;
-                assert_exported_gvcf_ref_bases(
+                assert_exported_gvcf_records(
                     &format!("region_slice/{case_name}_export/{tag}"),
+                    &gvcfs,
                     &reg_export_stats.output_paths,
                     Some(eq_contigs),
                 )?;
@@ -1686,7 +1730,7 @@ fn test_parity_matrix_vcf_bcf_and_region_slice_equivalence() -> Result<()> {
                     None,
                     None,
                     None,
-                    None,
+                    Some(regions),
                 ))?;
                 assert_records_identical(
                     &format!("region_slice/{case_name}_export_remerge/{tag}"),

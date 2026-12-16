@@ -42,21 +42,14 @@ fn build_synthetic_fasta_seqs() -> (String, String, String) {
 fn write_plain_fasta_and_fai(dir: &Path) -> Result<(std::path::PathBuf, String, String, String)> {
     let (chr1, chr2, chrx) = build_synthetic_fasta_seqs();
     let fa_path = dir.join("ref.fa");
-    let fai_path = dir.join("ref.fa.fai");
-
-    let mut fa_bytes = Vec::new();
-    let mut fai_str = String::new();
-    for (name, seq) in [("chr1", &chr1), ("chr2", &chr2), ("chrX", &chrx)] {
-        fa_bytes.extend_from_slice(format!(">{name}\n").as_bytes());
-        let data_offset = fa_bytes.len();
-        for chunk in seq.as_bytes().chunks(60) {
-            fa_bytes.extend_from_slice(chunk);
-            fa_bytes.push(b'\n');
-        }
-        fai_str.push_str(&format!("{name}\t{}\t{data_offset}\t60\t61\n", seq.len()));
-    }
-    fs::write(&fa_path, &fa_bytes)?;
-    fs::write(&fai_path, &fai_str)?;
+    common::write_fasta_and_fai(
+        &fa_path,
+        &[
+            ("chr1", chr1.as_bytes()),
+            ("chr2", chr2.as_bytes()),
+            ("chrX", chrx.as_bytes()),
+        ],
+    )?;
     Ok((fa_path, chr1, chr2, chrx))
 }
 
