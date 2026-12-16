@@ -172,7 +172,7 @@ pub struct WindowBoundaryWarnings {
     pub max_right_example: Option<(String, u32, u32, u32)>,
     /// Under `-r/-R`, distinct upstream qualifying multi-base variant positions starting in an
     /// unqueried/non-emitting preceding window (`pos < win_start <= end_pos`) that overlapped a
-    /// target interval and were not emitted (downstream `*` spanning alleles were still applied).
+    /// target interval and were not emitted (downstream `*` spanning alleles still apply when enabled).
     pub left_omitted_sites: usize,
     /// Deterministic earliest `(contig, pos, end_pos, win_start)` example of a left-omitted site.
     pub left_omitted_example: Option<(String, u32, u32, u32)>,
@@ -180,8 +180,9 @@ pub struct WindowBoundaryWarnings {
 
 impl WindowBoundaryWarnings {
     /// Prints a single-line summary warning to `stderr` for each triggered boundary edge case.
-    pub fn emit_stderr(&self) {
-        if self.right_clamped_sites > 0
+    pub fn emit_stderr(&self, emit_right_clamped: bool, spanning_deletions: bool) {
+        if emit_right_clamped
+            && self.right_clamped_sites > 0
             && let Some((ref contig, pos, end_pos, win_end)) = self.max_right_example
         {
             eprintln!(
@@ -192,11 +193,71 @@ impl WindowBoundaryWarnings {
         if self.left_omitted_sites > 0
             && let Some((ref contig, pos, end_pos, win_start)) = self.left_omitted_example
         {
-            eprintln!(
-                "[globster] Warning: {} upstream multi-base variant(s) overlapped a target region from a preceding window and were not emitted (e.g. {}:{}-{} before window_start {}; downstream spanning '*' alleles were still applied).",
-                self.left_omitted_sites, contig, pos, end_pos, win_start
-            );
+            if spanning_deletions {
+                eprintln!(
+                    "[globster] Warning: {} upstream multi-base variant(s) overlapped a target region from a preceding window and were not emitted (e.g. {}:{}-{} before window_start {}; downstream spanning '*' alleles were still applied).",
+                    self.left_omitted_sites, contig, pos, end_pos, win_start
+                );
+            } else {
+                eprintln!(
+                    "[globster] Warning: {} upstream multi-base variant(s) overlapped a target region from a preceding window and were not emitted (e.g. {}:{}-{} before window_start {}).",
+                    self.left_omitted_sites, contig, pos, end_pos, win_start
+                );
+            }
         }
+    }
+}
+
+fn trimmed_qualifying_ref_len(
+    var: &crate::schema::VariantRecord,
+    eff_ploidy: crate::ploidy::EffectivePloidy,
+) -> usize {
+    let ref_bytes = var.ref_allele.as_slice();
+    if ref_bytes.is_empty() {
+        return 0;
+    }
+    let has_called = var.alt_alleles.iter().enumerate().any(|(idx, alt)| {
+        alt.as_slice() != ref_bytes
+            && crate::unifier::is_local_allele_called(var, idx + 1, eff_ploidy)
+    });
+    if !has_called && var.filter != crate::schema::FilterStatus::Pass {
+        return 0;
+    }
+    let mut trim = ref_bytes.len() - 1;
+    let mut any = false;
+    let mut has_concrete = false;
+    let mut has_symbolic_angle = false;
+    for (idx, alt) in var.alt_alleles.iter().enumerate() {
+        if has_called && !crate::unifier::is_local_allele_called(var, idx + 1, eff_ploidy) {
+            continue;
+        }
+        if alt.as_slice() == ref_bytes {
+            continue;
+        }
+        any = true;
+        if alt.starts_with(b"<") {
+            has_symbolic_angle = true;
+            continue;
+        }
+        if alt.as_slice() == b"*" {
+            continue;
+        }
+        has_concrete = true;
+        let max_common = trim.min(alt.len().saturating_sub(1));
+        let mut common = 0usize;
+        while common < max_common
+            && ref_bytes[ref_bytes.len() - 1 - common] == alt[alt.len() - 1 - common]
+        {
+            common += 1;
+        }
+        trim = common;
+    }
+    if !any {
+        0
+    } else if has_symbolic_angle || !has_concrete {
+        ref_bytes.len()
+    } else {
+        ref_bytes.len() - trim
     }
 }
 
@@ -299,22 +360,34 @@ impl BoundaryWarningTracker {
                 if var.pos >= win_start {
                     break;
                 }
-                let end_pos = var.end_pos();
-                if end_pos < win_start || !is_qualifying_variant(var) {
+                let raw_end = var.end_pos();
+                if raw_end < win_start || !is_qualifying_variant(var) {
                     continue;
                 }
-                if !overlaps_sorted_intervals(win_targets, var.pos, end_pos) {
+                let eff_ploidy = if is_autosomal {
+                    if var.is_haploid() {
+                        crate::ploidy::EffectivePloidy::Haploid
+                    } else {
+                        crate::ploidy::EffectivePloidy::Diploid
+                    }
+                } else {
+                    ploidy_ctx
+                        .unwrap()
+                        .effective_ploidy_for_sample(s_idx, var.pos, raw_end, var.is_haploid())
+                };
+                if eff_ploidy == crate::ploidy::EffectivePloidy::Zero {
                     continue;
                 }
-                if !is_autosomal
-                    && ploidy_ctx.is_some_and(|ctx| {
-                        ctx.effective_ploidy_for_sample(s_idx, var.pos, end_pos, var.is_haploid())
-                            == crate::ploidy::EffectivePloidy::Zero
-                    })
+                let trimmed_len = trimmed_qualifying_ref_len(var, eff_ploidy);
+                if trimmed_len == 0 {
+                    continue;
+                }
+                let end_pos = var.pos + (trimmed_len as u32).saturating_sub(1);
+                if end_pos < win_start || !overlaps_sorted_intervals(win_targets, var.pos, end_pos)
                 {
                     continue;
                 }
-                let owner_win_end = ((var.pos - 1) / window_size)
+                let owner_win_end = (var.pos.saturating_sub(1) / window_size)
                     .saturating_add(1)
                     .saturating_mul(window_size);
                 if !overlaps_sorted_intervals(contig_targets, var.pos, owner_win_end) {
@@ -351,7 +424,7 @@ impl BoundaryWarningTracker {
             if end_pos < win_start || !overlaps_sorted_intervals(win_targets, pos, end_pos) {
                 continue;
             }
-            let owner_win_end = ((pos - 1) / window_size)
+            let owner_win_end = (pos.saturating_sub(1) / window_size)
                 .saturating_add(1)
                 .saturating_mul(window_size);
             if !overlaps_sorted_intervals(contig_targets, pos, owner_win_end) {
@@ -384,7 +457,10 @@ impl BoundaryWarningTracker {
                     .summary
                     .left_omitted_example
                     .as_ref()
-                    .is_some_and(|(_, _, prev_end, _)| end_pos > *prev_end),
+                    .is_some_and(|(_, _, prev_end, prev_win_start)| {
+                        end_pos > *prev_end
+                            || (end_pos == *prev_end && win_start < *prev_win_start)
+                    }),
                 Some(_) => false,
             };
             if replace {
@@ -3139,7 +3215,10 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     )?;
     write_index_secs += finalize_secs;
     let boundary_warnings = boundary_warnings.into_summary();
-    boundary_warnings.emit_stderr();
+    boundary_warnings.emit_stderr(
+        config.target_regions.is_some() || config.verbose,
+        config.filter_config.spanning_deletions,
+    );
 
     Ok(MergeStats {
         num_samples: cohort.samples.len(),
@@ -4259,7 +4338,10 @@ fn run_store_merge_pipeline(
     )?;
     write_index_secs += finalize_secs;
     let boundary_warnings = boundary_warnings.into_summary();
-    boundary_warnings.emit_stderr();
+    boundary_warnings.emit_stderr(
+        config.target_regions.is_some() || config.verbose,
+        config.filter_config.spanning_deletions,
+    );
 
     Ok(MergeStats {
         num_samples: total_samples,
@@ -5045,7 +5127,10 @@ fn run_pvcf_update_pipeline(
     )?;
     write_index_secs += finalize_secs;
     let boundary_warnings = boundary_warnings.into_summary();
-    boundary_warnings.emit_stderr();
+    boundary_warnings.emit_stderr(
+        config.target_regions.is_some() || config.verbose,
+        config.filter_config.spanning_deletions,
+    );
 
     Ok(MergeStats {
         num_samples: all_sample_names.len(),

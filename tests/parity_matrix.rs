@@ -2384,7 +2384,7 @@ chr1\t511\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\
         None,
     ))?;
     let pvcf_empty_win_stats = run_merge_pipeline(&opts.merge_config(
-        vec![s1_path],
+        vec![s1_path.clone()],
         dir.path().join("pvcf_empty_win.bcf"),
         Some(base_only_del),
         None,
@@ -2421,6 +2421,56 @@ chr1\t511\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\
     ))?;
     assert_eq!(both_stats.boundary_warnings.right_clamped_sites, 1);
     assert_eq!(both_stats.boundary_warnings.left_omitted_sites, 0);
+
+    // 5. No false positive for DeepVariant right-padded multiallelic SNPs where only the
+    //    trimmed 1-bp SNP is called and the uncalled candidate deletion is pruned.
+    let s0_padded_snp = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=494\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t495\t.\tACGTACGTACGTACGT\tTCGTACGTACGTACGT,A,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0,0:0.5,0,0:450,0,450,500,500,990,500,500,990,990\n\
+chr1\t511\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n",
+        hdr = hdr("S0")
+    );
+    let s0_padded_snp_path = dir.path().join("S0_padded_snp.g.vcf.gz");
+    write_indexed_gvcf(&s0_padded_snp_path, &s0_padded_snp)?;
+    let mut win1_only = TargetRegions::new();
+    win1_only.add_interval("chr1", 501, 1000)?;
+    let padded_snp_stats = run_merge_pipeline(&opts.merge_config(
+        vec![s0_padded_snp_path, s1_path.clone()],
+        dir.path().join("padded_snp.bcf"),
+        None,
+        None,
+        None,
+        Some(win1_only),
+    ))?;
+    assert_eq!(padded_snp_stats.boundary_warnings.left_omitted_sites, 0);
+
+    // 6. Deterministic earliest `win_start` tie-breaking when one deletion spans 2+ active windows.
+    let long_del_516: String = std::iter::repeat_n('A', 516).collect();
+    let s0_multi_win = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=494\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t495\t.\t{long_del_516}\tA,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1.0,0:900,90,0,900,90,990\n\
+chr1\t1011\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n",
+        hdr = hdr("S0")
+    );
+    let s0_multi_win_path = dir.path().join("S0_multi_win.g.vcf.gz");
+    write_indexed_gvcf(&s0_multi_win_path, &s0_multi_win)?;
+    let mut win1_2_target = TargetRegions::new();
+    win1_2_target.add_interval("chr1", 501, 1500)?;
+    let multi_win_stats = run_merge_pipeline(&opts.merge_config(
+        vec![s0_multi_win_path, s1_path],
+        dir.path().join("multi_win_span.bcf"),
+        None,
+        None,
+        None,
+        Some(win1_2_target),
+    ))?;
+    assert_eq!(multi_win_stats.boundary_warnings.left_omitted_sites, 1);
+    assert_eq!(
+        multi_win_stats.boundary_warnings.left_omitted_example,
+        Some((String::from("chr1"), 495, 1010, 501))
+    );
 
     Ok(())
 }
