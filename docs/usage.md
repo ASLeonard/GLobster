@@ -43,6 +43,22 @@ globster -L gvcfs.txt -r chr1,chr2:1000000-2000000 -o subset.bcf
 globster -L gvcfs.txt -R targets.bed -o cohort.vcf.gz --csi
 ```
 
+### Exporting Per-Sample gVCFs from a `.glst` Store (`--write-gvcfs`)
+
+When a `.glst` store has been created with `--write-store`, individual or cohort-wide `.g.vcf.gz` + `.tbi`/`.csi` files can be reconstructed on demand. Passing an indexed reference FASTA (`--fasta`, `.fai` plus `.gzi` for BGZF-compressed `.fa.gz`) is **strongly recommended** so `<*>` reference blocks receive exact `1`-bp `REF` bases (required for identical round-trips and downstream tools like GATK or `bcftools norm`); when `--fasta` is omitted, GLobster emits a warning and falls back to `REF=N` (which is still valid for GLobster re-merging):
+
+```bash
+# Export selected samples
+globster --store cohort.glst --write-gvcfs exported_gvcfs/ \
+  --fasta ref.fa --samples S1,S2
+
+# Export samples listed in a file for a target region with .csi indexes
+globster --store cohort.glst --write-gvcfs exported_gvcfs/ \
+  --fasta ref.fa.gz --samples-file keep.txt -r chr20 --csi
+```
+
+> **Round-trip scope:** Exact `1`-bp `REF` bases on `<*>` reference blocks are populated from `--fasta` (or `N` if omitted), adjacent `RefBlock`s split across `.glst` tile boundaries are stitched back together, and per-sample raw VCF headers are restored when stored (or synthesized when `--store-no-raw-headers` was used). Input variant records are expected to carry `<*>`/`<NON_REF>` (standard DeepVariant gVCFs) so `AD`/`VAF`/`PL` lengths match the emitted `ALT` list. Extra caller-specific `INFO` tags beyond `END` and non-`.` `ID` fields unused by GLobster genotyping are not stored in `.glst` tiles and are omitted on export, and custom `FILTER` values outside `PASS`/`.`/`RefCall`/`LowQual`/`NoCall` map to `LowQual`.
+
 ### Sex Chromosomes, PARs, Haploid Contigs & Filtering
 
 ```bash

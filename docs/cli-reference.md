@@ -6,12 +6,27 @@
 | :--- | :--- | :--- |
 | `[GVCF]...` | Positional paths to indexed single-sample DeepVariant `.g.vcf.gz` files (must have `.tbi` or `.csi`) | — |
 | `-L`, `--file-list <FILE>` | Text file with one `.g.vcf.gz` path per line (`#` comments allowed; recommended for 1,000+ samples) | — |
-| `-o`, `--output <PATH>` | Output path (`.vcf.gz`/`.bgz` or `.bcf`; `--compression-level 0` writes uncompressed BGZF) | *Required* |
+| `-o`, `--output <PATH>` | Output path (`.vcf.gz`/`.bgz` or `.bcf`; `--compression-level 0` writes uncompressed BGZF) | *Required* (unless `--write-gvcfs`) |
 | `--pvcf`, `--pVCF <PATH>` | Existing indexed population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`) for incremental `N+M` updates | — |
 | `-r`, `--regions <REGIONS>` | Comma-separated target regions (`chr1`, `chr1:1000-2000`, `chr1:1000`, `chr1:1000-`) | All non-empty contigs |
 | `-R`, `--regions-file <FILE>` | 0-based half-open BED file or region list file | — |
 | `--csi` | Write a `.csi` index instead of `.tbi` for `.vcf.gz` output | `.tbi` (auto-promotes `.csi` if any contig `> 512 Mb`) |
 | `--no-index` | Disable on-the-fly `.tbi`/`.csi` index generation | Enabled |
+
+## `.glst` Binary Store & gVCF Export
+
+| Flag | Description | Default |
+| :--- | :--- | :--- |
+| `--store <FILE>` | Existing `.glst` binary gVCF store file to read samples from | — |
+| `--write-store <FILE>` | Output `.glst` binary gVCF store file to create or append during merge/update | — |
+| `--store-batch-size <N>` | Number of samples grouped per `.glst` sample batch | `256` |
+| `--store-compression-level <LEVEL>` | Compression level for `.glst` store payloads (`0` = raw, `1..=9` = DEFLATE) | `2` |
+| `--store-no-raw-headers` | Omit verbatim raw VCF header templates from `.glst` store headers | Off |
+| `--store-external-index` | Write the `.glst` master tile directory to a separate `.glidx` sidecar file | Off |
+| `--write-gvcfs`, `--write-gVCFs <DIR>` | Export per-sample `.g.vcf.gz` (+ `.tbi`/`.csi`) files from `--store` into `<DIR>` | — |
+| `--fasta <FILE>` | Indexed reference FASTA (`.fa`/`.fasta` with `.fai`, or BGZF `.fa.gz` with `.fai` + `.gzi`) for `--write-gvcfs` (strongly recommended; required for identical round-trips and GATK / `bcftools norm`) | Optional (`REF=N` fallback on `<*>` blocks) |
+| `--samples <SAMPLES>` | Comma-separated sample names to export with `--write-gvcfs` | All samples in `--store` |
+| `--samples-file <FILE>` | Text file with one sample name per line (`#` comments allowed) for `--write-gvcfs` | — |
 
 ## Ploidy & Site Filtering
 

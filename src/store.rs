@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
@@ -909,13 +909,95 @@ fn encode_tile_blob(
     }))
 }
 
+struct RefBlockValCursors<'a> {
+    rb_val_raw: &'a [u8],
+    ps_bytes: &'a [u8],
+    pl00_map: &'a [(usize, u16)],
+    gq_start: usize,
+    flags_start: usize,
+    filter_start: usize,
+    p_mindp: usize,
+    p_dpdiff: usize,
+    p_pl01res: usize,
+    p_pl11: usize,
+    ps_cursor: usize,
+    exc_cursor: usize,
+}
+
+impl<'a> RefBlockValCursors<'a> {
+    #[inline(always)]
+    fn decode_at(&mut self, g: usize, start: u32, end: u32) -> Result<RefBlock> {
+        let min_dp = read_uleb128(self.rb_val_raw, &mut self.p_mindp)? as u16;
+        let dp_diff = read_sleb128(self.rb_val_raw, &mut self.p_dpdiff)?;
+        let dp = (i64::from(min_dp) + dp_diff) as u16;
+        let gq = self.rb_val_raw[self.gq_start + g];
+        let pl01_res = read_sleb128(self.rb_val_raw, &mut self.p_pl01res)?;
+        let pl_01 = (i64::from(gq) + pl01_res) as u16;
+        let pl_11 = read_uleb128(self.rb_val_raw, &mut self.p_pl11)? as u16;
+        let flags = self.rb_val_raw[self.flags_start + g];
+        let filter = self.rb_val_raw[self.filter_start + g];
+        while self.exc_cursor < self.pl00_map.len() && self.pl00_map[self.exc_cursor].0 < g {
+            self.exc_cursor += 1;
+        }
+        let pl_00 =
+            if self.exc_cursor < self.pl00_map.len() && self.pl00_map[self.exc_cursor].0 == g {
+                let val = self.pl00_map[self.exc_cursor].1;
+                self.exc_cursor += 1;
+                val
+            } else {
+                0
+            };
+        let ps = if (flags & REF_FLAG_HAS_PS) != 0 {
+            read_u32_le(self.ps_bytes, &mut self.ps_cursor)?
+        } else {
+            0
+        };
+        Ok(RefBlock {
+            start,
+            end,
+            ps,
+            dp,
+            min_dp,
+            pl_00,
+            pl_01,
+            pl_11,
+            gq,
+            flags,
+            filter,
+            reserved: [0; 3],
+        })
+    }
+
+    #[inline(always)]
+    fn skip_at(&mut self, g: usize) -> Result<()> {
+        let flags = self.rb_val_raw[self.flags_start + g];
+        skip_uleb128(self.rb_val_raw, &mut self.p_mindp)?;
+        skip_uleb128(self.rb_val_raw, &mut self.p_dpdiff)?;
+        skip_uleb128(self.rb_val_raw, &mut self.p_pl01res)?;
+        skip_uleb128(self.rb_val_raw, &mut self.p_pl11)?;
+        if (flags & REF_FLAG_HAS_PS) != 0 {
+            self.ps_cursor += 4;
+        }
+        Ok(())
+    }
+}
+
 fn decode_tile_blob(
     blob: &[u8],
     num_samples: usize,
     tile_start: u32,
     codec: StoreCodec,
     filter_intervals: Option<&[TargetInterval]>,
+    selected_samples: Option<&[bool]>,
 ) -> Result<Vec<PackedWindowBuffer>> {
+    if let Some(mask) = selected_samples
+        && mask.len() != num_samples
+    {
+        bail!(
+            "decode_tile_blob sample mask length {} != batch num_samples {num_samples}",
+            mask.len()
+        );
+    }
     if blob.len() < TILE_PREFIX_SIZE {
         bail!("corrupt .glst tile: truncated prefix ({} bytes)", blob.len());
     }
@@ -958,19 +1040,29 @@ fn decode_tile_blob(
     let mut var_counts = Vec::with_capacity(num_samples);
     let mut total_rb = 0usize;
     let mut total_var = 0usize;
-    for _ in 0..num_samples {
+    let mut selected_rb_total = 0usize;
+    let mut selected_var_total = 0usize;
+    for s_idx in 0..num_samples {
         let rc = read_uleb128(&meta_raw, &mut m_pos)? as usize;
         let vc = read_uleb128(&meta_raw, &mut m_pos)? as usize;
         total_rb += rc;
         total_var += vc;
+        if selected_samples.is_none_or(|m| m[s_idx]) {
+            selected_rb_total += rc;
+            selected_var_total += vc;
+        }
         rb_counts.push(rc);
         var_counts.push(vc);
     }
+    let last_selected_sample = match selected_samples {
+        Some(mask) => mask.iter().rposition(|&keep| keep),
+        None => num_samples.checked_sub(1),
+    };
 
     let mut out = vec![PackedWindowBuffer::new(); num_samples];
 
     // Decode RefBlocks
-    if total_rb > 0 {
+    if total_rb > 0 && selected_rb_total > 0 {
         let rb_coord_raw = decompress_payload(rb_coord_comp, rb_coord_raw_len, codec)?;
         let rb_val_raw = decompress_payload(rb_val_comp, rb_val_raw_len, codec)?;
 
@@ -982,11 +1074,21 @@ fn decode_tile_blob(
         let mut g_pos = 0usize;
         let mut l_pos = 0usize;
 
-        let mut coords: Vec<(u32, u32)> = Vec::with_capacity(total_rb);
-        let mut wanted_indices: Option<Vec<usize>> = filter_intervals.map(|_| Vec::new());
+        let use_sparse = filter_intervals.is_some() || selected_samples.is_some();
+        let mut coords: Vec<(u32, u32)> = if use_sparse {
+            Vec::new()
+        } else {
+            Vec::with_capacity(total_rb)
+        };
+        let mut wanted_indices: Vec<usize> = Vec::new();
+        let mut wanted_coords: Vec<(u32, u32)> = Vec::new();
         let mut g_idx = 0usize;
 
-        for &rc in &rb_counts {
+        for (s_idx, &rc) in rb_counts.iter().enumerate() {
+            if last_selected_sample.is_none_or(|last| s_idx > last) {
+                break;
+            }
+            let sample_selected = selected_samples.is_none_or(|m| m[s_idx]);
             let mut prev_end = i64::from(tile_start) - 1;
             for _ in 0..rc {
                 let gap = read_sleb128(gaps_slice, &mut g_pos)?;
@@ -994,18 +1096,23 @@ fn decode_tile_blob(
                 let start = (prev_end + 1 + gap) as u32;
                 let end = start.saturating_add(span_m1);
                 prev_end = i64::from(end);
-                if let Some(ivs) = filter_intervals {
-                    if overlaps_sorted_intervals(ivs, start, end) {
-                        wanted_indices.as_mut().unwrap().push(g_idx);
+                if use_sparse {
+                    if sample_selected
+                        && filter_intervals
+                            .is_none_or(|ivs| overlaps_sorted_intervals(ivs, start, end))
+                    {
+                        wanted_indices.push(g_idx);
+                        wanted_coords.push((start, end));
                     }
+                } else {
+                    coords.push((start, end));
                 }
-                coords.push((start, end));
                 g_idx += 1;
             }
         }
 
-        let decode_all_rb = wanted_indices.is_none();
-        let wanted = wanted_indices.unwrap_or_default();
+        let decode_all_rb = !use_sparse;
+        let wanted = wanted_indices;
         if decode_all_rb || !wanted.is_empty() {
             // Locate all sub-column starts inside rb_val_raw in one pass
             let mut v_pos = 0usize;
@@ -1047,14 +1154,20 @@ fn decode_tile_blob(
                 pl00_map.push((idx, val));
                 prev_exc = idx;
             }
-            let ps_bytes = &rb_val_raw[v_pos..];
-
-            let mut p_mindp = min_dp_start;
-            let mut p_dpdiff = dp_diff_start;
-            let mut p_pl01res = pl01_res_start;
-            let mut p_pl11 = pl11_start;
-            let mut ps_cursor = 0usize;
-            let mut exc_cursor = 0usize;
+            let mut cursors = RefBlockValCursors {
+                rb_val_raw: &rb_val_raw,
+                ps_bytes: &rb_val_raw[v_pos..],
+                pl00_map: &pl00_map,
+                gq_start,
+                flags_start,
+                filter_start,
+                p_mindp: min_dp_start,
+                p_dpdiff: dp_diff_start,
+                p_pl01res: pl01_res_start,
+                p_pl11: pl11_start,
+                ps_cursor: 0,
+                exc_cursor: 0,
+            };
 
             if decode_all_rb {
                 let mut g = 0usize;
@@ -1063,42 +1176,7 @@ fn decode_tile_blob(
                     dst.reserve(rc);
                     for _ in 0..rc {
                         let (start, end) = coords[g];
-                        let min_dp = read_uleb128(&rb_val_raw, &mut p_mindp)? as u16;
-                        let dp_diff = read_sleb128(&rb_val_raw, &mut p_dpdiff)?;
-                        let dp = (i64::from(min_dp) + dp_diff) as u16;
-                        let gq = rb_val_raw[gq_start + g];
-                        let pl01_res = read_sleb128(&rb_val_raw, &mut p_pl01res)?;
-                        let pl_01 = (i64::from(gq) + pl01_res) as u16;
-                        let pl_11 = read_uleb128(&rb_val_raw, &mut p_pl11)? as u16;
-                        let flags = rb_val_raw[flags_start + g];
-                        let filter = rb_val_raw[filter_start + g];
-                        let pl_00 = if exc_cursor < pl00_map.len() && pl00_map[exc_cursor].0 == g {
-                            let val = pl00_map[exc_cursor].1;
-                            exc_cursor += 1;
-                            val
-                        } else {
-                            0
-                        };
-                        let ps = if (flags & REF_FLAG_HAS_PS) != 0 {
-                            let v = read_u32_le(ps_bytes, &mut ps_cursor)?;
-                            v
-                        } else {
-                            0
-                        };
-                        dst.push(RefBlock {
-                            start,
-                            end,
-                            ps,
-                            dp,
-                            min_dp,
-                            pl_00,
-                            pl_01,
-                            pl_11,
-                            gq,
-                            flags,
-                            filter,
-                            reserved: [0; 3],
-                        });
+                        dst.push(cursors.decode_at(g, start, end)?);
                         g += 1;
                     }
                 }
@@ -1112,56 +1190,12 @@ fn decode_tile_blob(
                     }
                     let sample_end = g + rc;
                     while g < sample_end {
-                        let flags = rb_val_raw[flags_start + g];
                         if w_cursor < wanted.len() && wanted[w_cursor] == g {
+                            let (start, end) = wanted_coords[w_cursor];
                             w_cursor += 1;
-                            let (start, end) = coords[g];
-                            let min_dp = read_uleb128(&rb_val_raw, &mut p_mindp)? as u16;
-                            let dp_diff = read_sleb128(&rb_val_raw, &mut p_dpdiff)?;
-                            let dp = (i64::from(min_dp) + dp_diff) as u16;
-                            let gq = rb_val_raw[gq_start + g];
-                            let pl01_res = read_sleb128(&rb_val_raw, &mut p_pl01res)?;
-                            let pl_01 = (i64::from(gq) + pl01_res) as u16;
-                            let pl_11 = read_uleb128(&rb_val_raw, &mut p_pl11)? as u16;
-                            let filter = rb_val_raw[filter_start + g];
-                            while exc_cursor < pl00_map.len() && pl00_map[exc_cursor].0 < g {
-                                exc_cursor += 1;
-                            }
-                            let pl_00 =
-                                if exc_cursor < pl00_map.len() && pl00_map[exc_cursor].0 == g {
-                                    let val = pl00_map[exc_cursor].1;
-                                    exc_cursor += 1;
-                                    val
-                                } else {
-                                    0
-                                };
-                            let ps = if (flags & REF_FLAG_HAS_PS) != 0 {
-                                read_u32_le(ps_bytes, &mut ps_cursor)?
-                            } else {
-                                0
-                            };
-                            out[s_idx].ref_blocks.push(RefBlock {
-                                start,
-                                end,
-                                ps,
-                                dp,
-                                min_dp,
-                                pl_00,
-                                pl_01,
-                                pl_11,
-                                gq,
-                                flags,
-                                filter,
-                                reserved: [0; 3],
-                            });
+                            out[s_idx].ref_blocks.push(cursors.decode_at(g, start, end)?);
                         } else {
-                            skip_uleb128(&rb_val_raw, &mut p_mindp)?;
-                            skip_uleb128(&rb_val_raw, &mut p_dpdiff)?;
-                            skip_uleb128(&rb_val_raw, &mut p_pl01res)?;
-                            skip_uleb128(&rb_val_raw, &mut p_pl11)?;
-                            if (flags & REF_FLAG_HAS_PS) != 0 {
-                                ps_cursor += 4;
-                            }
+                            cursors.skip_at(g)?;
                         }
                         g += 1;
                     }
@@ -1171,7 +1205,7 @@ fn decode_tile_blob(
     }
 
     // Decode VariantRecords
-    if total_var > 0 {
+    if total_var > 0 && selected_var_total > 0 {
         let var_raw = decompress_payload(var_comp, var_raw_len, codec)?;
         let mut vp = 0usize;
         let dict_len = read_uleb128(&var_raw, &mut vp)? as usize;
@@ -1219,40 +1253,45 @@ fn decode_tile_blob(
         }
 
         for (s_idx, &vc) in var_counts.iter().enumerate() {
+            if last_selected_sample.is_some_and(|last| s_idx > last) {
+                break;
+            }
             if vc == 0 {
                 continue;
             }
-            if dict_wanted.is_none() {
+            let sample_selected = selected_samples.is_none_or(|m| m[s_idx]);
+            if sample_selected && dict_wanted.is_none() {
                 out[s_idx].variants.reserve(vc);
             }
             for _ in 0..vc {
                 let dict_id = read_uleb128(&var_raw, &mut vp)? as usize;
-                let keep = dict_wanted
-                    .as_ref()
-                    .is_none_or(|w| w.get(dict_id).copied().unwrap_or(false));
-                let qual = f32::from_bits(read_u32_le(&var_raw, &mut vp)?);
-                let meta = read_bytes(&var_raw, &mut vp, 1)?[0];
-                let gt0 = decode_gt_allele(read_uleb128(&var_raw, &mut vp)?)?;
-                let gt1 = if (meta & (1 << 6)) != 0 {
-                    GenotypeAllele::NONE
-                } else {
-                    decode_gt_allele(read_uleb128(&var_raw, &mut vp)?)?
-                };
-                let gq = read_bytes(&var_raw, &mut vp, 1)?[0];
-                let dp = read_uleb128(&var_raw, &mut vp)? as u16;
-                let min_dp = if (meta & (1 << 4)) != 0 {
-                    Some(read_uleb128(&var_raw, &mut vp)? as u16)
-                } else {
-                    None
-                };
-                let ps = if (meta & (1 << 5)) != 0 {
-                    Some(read_u32_le(&var_raw, &mut vp)?)
-                } else {
-                    None
-                };
-
-                let ad_len = read_uleb128(&var_raw, &mut vp)? as usize;
+                let keep = sample_selected
+                    && dict_wanted
+                        .as_ref()
+                        .is_none_or(|w| w.get(dict_id).copied().unwrap_or(false));
                 if keep {
+                    let qual = f32::from_bits(read_u32_le(&var_raw, &mut vp)?);
+                    let meta = read_bytes(&var_raw, &mut vp, 1)?[0];
+                    let gt0 = decode_gt_allele(read_uleb128(&var_raw, &mut vp)?)?;
+                    let gt1 = if (meta & (1 << 6)) != 0 {
+                        GenotypeAllele::NONE
+                    } else {
+                        decode_gt_allele(read_uleb128(&var_raw, &mut vp)?)?
+                    };
+                    let gq = read_bytes(&var_raw, &mut vp, 1)?[0];
+                    let dp = read_uleb128(&var_raw, &mut vp)? as u16;
+                    let min_dp = if (meta & (1 << 4)) != 0 {
+                        Some(read_uleb128(&var_raw, &mut vp)? as u16)
+                    } else {
+                        None
+                    };
+                    let ps = if (meta & (1 << 5)) != 0 {
+                        Some(read_u32_le(&var_raw, &mut vp)?)
+                    } else {
+                        None
+                    };
+
+                    let ad_len = read_uleb128(&var_raw, &mut vp)? as usize;
                     let mut ad = SmallVec::with_capacity(ad_len);
                     for _ in 0..ad_len {
                         ad.push(read_uleb128(&var_raw, &mut vp)? as u16);
@@ -1287,6 +1326,30 @@ fn decode_tile_blob(
                         ps,
                     });
                 } else {
+                    if vp + 4 > var_raw.len() {
+                        bail!("corrupt var_raw skipping qual");
+                    }
+                    vp += 4;
+                    let meta = read_bytes(&var_raw, &mut vp, 1)?[0];
+                    skip_uleb128(&var_raw, &mut vp)?; // gt0
+                    if (meta & (1 << 6)) == 0 {
+                        skip_uleb128(&var_raw, &mut vp)?; // gt1
+                    }
+                    if vp + 1 > var_raw.len() {
+                        bail!("corrupt var_raw skipping gq");
+                    }
+                    vp += 1;
+                    skip_uleb128(&var_raw, &mut vp)?; // dp
+                    if (meta & (1 << 4)) != 0 {
+                        skip_uleb128(&var_raw, &mut vp)?; // min_dp
+                    }
+                    if (meta & (1 << 5)) != 0 {
+                        if vp + 4 > var_raw.len() {
+                            bail!("corrupt var_raw skipping ps");
+                        }
+                        vp += 4;
+                    }
+                    let ad_len = read_uleb128(&var_raw, &mut vp)? as usize;
                     for _ in 0..ad_len {
                         skip_uleb128(&var_raw, &mut vp)?;
                     }
@@ -2716,6 +2779,14 @@ impl StoreReader {
         self.sample_idx_by_name.get(name).copied()
     }
 
+    pub fn num_batches(&self) -> usize {
+        self.batches.len()
+    }
+
+    pub fn sample_batch_and_local(&self, global_sample_idx: usize) -> Option<(usize, usize)> {
+        self.sample_to_batch.get(global_sample_idx).copied()
+    }
+
     pub fn has_contig_data(&self, contig_name: &str) -> bool {
         self.active_contig_names.contains(contig_name)
     }
@@ -2904,34 +2975,15 @@ impl StoreReader {
         let window_size = plan.window_size;
         let region = plan.region;
         let batch_to_slots = self.group_sample_map_by_batch(sample_map);
+        let batch_masks = self.build_batch_sample_masks(&batch_to_slots);
 
-        let mut job_slices = vec![(0usize, 0usize, 0usize); plan.jobs.len()];
-        for (chunk_idx, chunk) in plan.chunks.iter().enumerate() {
-            for &(job_idx, rel_off, len) in &chunk.slices {
-                job_slices[job_idx] = (chunk_idx, rel_off, len);
-            }
-        }
-
-        let decoded_tiles: Vec<(usize, u32, Vec<PackedWindowBuffer>)> = plan
-            .jobs
-            .into_par_iter()
-            .with_max_len(1)
-            .enumerate()
-            .map(|(job_idx, (b_idx, tile_id, _entry))| -> Result<(usize, u32, Vec<PackedWindowBuffer>)> {
-                let (chunk_idx, rel_off, len) = job_slices[job_idx];
-                let blob = &chunk_bufs[chunk_idx][rel_off..rel_off + len];
-                let batch = &self.batches[b_idx];
-                let tile_start = tile_id * tile_size + 1;
-                let bufs = decode_tile_blob(
-                    blob,
-                    batch.num_samples,
-                    tile_start,
-                    batch.codec,
-                    None,
-                )?;
-                Ok((b_idx, tile_id, bufs))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let decoded_tiles = self.decode_planned_tiles(
+            plan.jobs,
+            &plan.chunks,
+            &chunk_bufs,
+            &batch_masks,
+            None,
+        )?;
 
         if aligned_same_size {
             for (b_idx, tile_id, mut bufs) in decoded_tiles {
@@ -3047,6 +3099,7 @@ impl StoreReader {
         let last_tile = (region.end - 1) / tile_size;
         let aligned_same_size = window_size == tile_size && ((region.start - 1) % tile_size == 0);
         let batch_to_slots = self.group_sample_map_by_batch(sample_map);
+        let batch_masks = self.build_batch_sample_masks(&batch_to_slots);
 
         let mut needed_tiles: Vec<(u32, Vec<TargetInterval>)> = Vec::new();
         for t_id in first_tile..=last_tile {
@@ -3102,6 +3155,7 @@ impl StoreReader {
                         tile_start,
                         batch.codec,
                         Some(&ivs),
+                        batch_masks[b_idx].as_deref(),
                     )?;
                     Ok((b_idx, tile_id, bufs))
                 },
@@ -3151,6 +3205,115 @@ impl StoreReader {
         }
 
         Ok(dirty_existing)
+    }
+
+    /// Reads and decodes native `.glst` tiles overlapping `region` for `sample_map`
+    /// (`(store_sample_idx, out_slot)`), returning `(tile_id, per_out_sample_buffers)` in ascending
+    /// `tile_id` order without re-windowing.
+    pub fn read_region_tiles_selected(
+        &self,
+        region: &MacroRegion,
+        sample_map: &[(usize, usize)],
+        total_out_samples: usize,
+    ) -> Result<Vec<(u32, Vec<PackedWindowBuffer>)>> {
+        if sample_map.is_empty() || total_out_samples == 0 {
+            return Ok(Vec::new());
+        }
+        let tile_size = self.tile_size;
+        let plan = self.plan_region_tiles(region, tile_size, sample_map);
+        if plan.jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prefetched = self.read_planned_region_tiles(plan, None)?;
+        let PrefetchedRegionTiles {
+            plan, chunk_bufs, ..
+        } = prefetched;
+
+        let batch_to_slots = self.group_sample_map_by_batch(sample_map);
+        let batch_masks = self.build_batch_sample_masks(&batch_to_slots);
+        let decoded_tiles = self.decode_planned_tiles(
+            plan.jobs,
+            &plan.chunks,
+            &chunk_bufs,
+            &batch_masks,
+            plan.region.target_intervals.as_deref(),
+        )?;
+        drop(chunk_bufs);
+
+        let mut by_tile: BTreeMap<u32, Vec<PackedWindowBuffer>> = BTreeMap::new();
+        for (b_idx, tile_id, mut bufs) in decoded_tiles {
+            let out_slots = by_tile
+                .entry(tile_id)
+                .or_insert_with(|| vec![PackedWindowBuffer::new(); total_out_samples]);
+            for &(local_s, out_s) in &batch_to_slots[b_idx] {
+                out_slots[out_s] = std::mem::take(&mut bufs[local_s]);
+            }
+        }
+
+        Ok(by_tile.into_iter().collect())
+    }
+
+    fn decode_planned_tiles(
+        &self,
+        jobs: Vec<(usize, u32, TileIndexEntry)>,
+        chunks: &[CoalescedReadChunk],
+        chunk_bufs: &[Vec<u8>],
+        batch_masks: &[Option<Vec<bool>>],
+        filter_intervals: Option<&[TargetInterval]>,
+    ) -> Result<Vec<(usize, u32, Vec<PackedWindowBuffer>)>> {
+        let mut job_slices = vec![(0usize, 0usize, 0usize); jobs.len()];
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            for &(job_idx, rel_off, len) in &chunk.slices {
+                job_slices[job_idx] = (chunk_idx, rel_off, len);
+            }
+        }
+
+        let tile_size = self.tile_size;
+        jobs.into_par_iter()
+            .with_max_len(1)
+            .enumerate()
+            .map(
+                |(job_idx, (b_idx, tile_id, _entry))| -> Result<(usize, u32, Vec<PackedWindowBuffer>)> {
+                    let (chunk_idx, rel_off, len) = job_slices[job_idx];
+                    let blob = &chunk_bufs[chunk_idx][rel_off..rel_off + len];
+                    let batch = &self.batches[b_idx];
+                    let tile_start = tile_id * tile_size + 1;
+                    let bufs = decode_tile_blob(
+                        blob,
+                        batch.num_samples,
+                        tile_start,
+                        batch.codec,
+                        filter_intervals,
+                        batch_masks[b_idx].as_deref(),
+                    )?;
+                    Ok((b_idx, tile_id, bufs))
+                },
+            )
+            .collect()
+    }
+
+    fn build_batch_sample_masks(
+        &self,
+        batch_to_slots: &[Vec<(usize, usize)>],
+    ) -> Vec<Option<Vec<bool>>> {
+        batch_to_slots
+            .iter()
+            .enumerate()
+            .map(|(b_idx, slots)| {
+                let n = self.batches[b_idx].num_samples;
+                if slots.is_empty() || slots.len() >= n {
+                    None
+                } else {
+                    let mut mask = vec![false; n];
+                    for &(local_s, _) in slots {
+                        if local_s < n {
+                            mask[local_s] = true;
+                        }
+                    }
+                    Some(mask)
+                }
+            })
+            .collect()
     }
 
     fn group_sample_map_by_batch(&self, sample_map: &[(usize, usize)]) -> Vec<Vec<(usize, usize)>> {
@@ -3932,5 +4095,118 @@ mod tests {
             );
             assert_eq!(table[w_idx][0].variants[0].pos, 98_000);
         }
+    }
+
+    #[test]
+    fn test_read_region_tiles_selected_partial_batch_and_intervals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.glst");
+        let contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr1".to_string(),
+            length: Some(300_000),
+        }];
+        let samples = vec![
+            make_sample_input("S0", "1.10.0", false),
+            make_sample_input("S1", "1.10.0", false),
+            make_sample_input("S2", "1.10.0", false),
+            make_sample_input("S3", "1.10.0", false),
+        ];
+        let mut w = StoreWriter::create(
+            &path,
+            &contigs,
+            &samples,
+            100_000,
+            StoreOptions {
+                batch_size: 4,
+                compression_level: 2,
+                include_raw_headers: false,
+                external_index: false,
+            },
+        )
+        .unwrap();
+
+        let make_var = |pos: u32| VariantRecord {
+            pos,
+            qual: 45.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"A"),
+            alt_alleles: SmallVec::from_iter([AlleleBytes::from_slice(b"G")]),
+            gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 40,
+            dp: 25,
+            min_dp: Some(20),
+            ad: SmallVec::from_slice(&[12, 13, 0]),
+            vaf: SmallVec::from_slice(&[0.52, 0.0]),
+            pl: SmallVec::from_slice(&[300, 0, 290, 350, 340, 900]),
+            ps: Some(pos),
+        };
+
+        let mut b0 = PackedWindowBuffer::new();
+        b0.ref_blocks
+            .push(RefBlock::new_full(1, 5_000, 30, 25, 60, 600, 50, 0, FilterStatus::Pass, None));
+        b0.variants.push(make_var(5_001));
+
+        let mut b1 = PackedWindowBuffer::new();
+        b1.ref_blocks
+            .push(RefBlock::new_full(1, 10_000, 32, 26, 62, 620, 52, 0, FilterStatus::Pass, Some(1)));
+        b1.variants.push(make_var(10_001));
+
+        let mut b2 = PackedWindowBuffer::new();
+        b2.ref_blocks
+            .push(RefBlock::new_full(1, 20_000, 28, 22, 58, 580, 48, 0, FilterStatus::RefCall, None));
+        b2.variants.push(make_var(20_001));
+
+        let mut b3 = PackedWindowBuffer::new();
+        b3.ref_blocks
+            .push(RefBlock::new_full(1, 30_000, 35, 30, 70, 700, 55, 0, FilterStatus::Pass, None));
+        b3.variants.push(make_var(30_001));
+
+        w.write_window_tiles(
+            &[(0, 0, 1)],
+            &[vec![b0.clone(), b1.clone(), b2.clone(), b3.clone()]],
+        )
+        .unwrap();
+        w.finish().unwrap();
+
+        let reader = StoreReader::open(&path).unwrap();
+        let full_reg = MacroRegion {
+            contig_id: 0,
+            contig_name: "chr1".to_string(),
+            start: 1,
+            end: 100_000,
+            window_size: 100_000,
+            target_intervals: None,
+        };
+
+        // Pick first (S0), middle (S1), and last (S3) in various combinations
+        for subset in [vec![(0, 0)], vec![(1, 0)], vec![(3, 0)], vec![(0, 0), (3, 1)]] {
+            let expected: [&PackedWindowBuffer; 4] = [&b0, &b1, &b2, &b3];
+            let tiles = reader
+                .read_region_tiles_selected(&full_reg, &subset, subset.len())
+                .unwrap();
+            assert_eq!(tiles.len(), 1);
+            assert_eq!(tiles[0].0, 0);
+            for &(store_s, slot) in &subset {
+                assert_eq!(&tiles[0].1[slot], expected[store_s]);
+            }
+        }
+
+        // With target_intervals filtering: S1 ref_block (1..=10_000) excluded, S2 ref_block (1..=20_000) kept
+        let iv_reg = MacroRegion {
+            contig_id: 0,
+            contig_name: "chr1".to_string(),
+            start: 1,
+            end: 100_000,
+            window_size: 100_000,
+            target_intervals: Some(vec![TargetInterval::new(15_000, 25_000)]),
+        };
+        let iv_tiles = reader
+            .read_region_tiles_selected(&iv_reg, &[(1, 0), (2, 1)], 2)
+            .unwrap();
+        assert_eq!(iv_tiles.len(), 1);
+        assert!(iv_tiles[0].1[0].is_empty());
+        assert_eq!(iv_tiles[0].1[1], b2);
     }
 }

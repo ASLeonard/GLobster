@@ -49,7 +49,7 @@ jobs:
         run: cargo test --locked --lib --bins
 
       - name: Run integration tests
-        run: cargo test --locked --test cli_synthetic --test parity_matrix -- --nocapture
+        run: cargo test --locked --test cli_synthetic --test parity_matrix --test export_gvcf -- --nocapture
 
   docker-smoke:
     name: Docker Build Smoke Test

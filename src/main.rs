@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
+use globster::export::{ExportGvcfConfig, run_export_gvcf_pipeline};
 use globster::genotyper::{ExtraInfoFlags, FilterConfig, VariantIdMode};
 use globster::index::TargetRegions;
 use globster::ploidy::PloidyConfig;
@@ -107,8 +109,8 @@ struct Cli {
     file_list: Option<PathBuf>,
 
     /// Output population VCF/BCF file path (`.vcf.gz` / `.bgz` for BGZF-compressed VCF, `.bcf` for BCF2, `.vcf` for uncompressed).
-    #[arg(short = 'o', long = "output", value_name = "PATH")]
-    output: PathBuf,
+    #[arg(short = 'o', long = "output", value_name = "PATH", required_unless_present = "write_gvcfs")]
+    output: Option<PathBuf>,
 
     /// Optional existing indexed population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`) for incremental `N+M` cohort updates.
     #[arg(long = "pvcf", visible_alias = "pVCF", value_name = "PATH")]
@@ -277,18 +279,147 @@ struct Cli {
     /// Write the `.glst` master tile directory to a separate `.glidx` sidecar file instead of embedding at EOF.
     #[arg(long = "store-external-index")]
     store_external_index: bool,
+
+    /// Export per-sample `.g.vcf.gz` (+ `.tbi`/`.csi`) files from a `--store` `.glst` archive into this directory.
+    #[arg(long = "write-gvcfs", visible_alias = "write-gVCFs", value_name = "DIR")]
+    write_gvcfs: Option<PathBuf>,
+
+    /// Optional reference FASTA (`.fa`/`.fasta` or BGZF `.fa.gz` with `.fai` and optional `.gzi`) for `--write-gvcfs`.
+    /// Strongly recommended for exact round-trips and downstream tools (GATK, `bcftools norm`); falls back to `REF=N` on `<*>` blocks when omitted.
+    #[arg(long = "fasta", value_name = "FILE")]
+    fasta: Option<PathBuf>,
+
+    /// Comma-separated list of sample names to export with `--write-gvcfs` (default: all samples in `--store`).
+    #[arg(long = "samples", value_name = "SAMPLES")]
+    samples: Option<String>,
+
+    /// Text file with one sample name per line (`#` comments allowed) to export with `--write-gvcfs`.
+    #[arg(long = "samples-file", value_name = "FILE")]
+    samples_file: Option<PathBuf>,
+}
+
+fn read_nonempty_lines(path: &Path, flag_name: &str) -> Result<Vec<String>> {
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("failed to read {flag_name} {}", path.display()))?;
+    Ok(content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+fn collect_export_samples(cli: &Cli) -> Result<Option<Vec<String>>> {
+    if cli.samples.is_none() && cli.samples_file.is_none() {
+        return Ok(None);
+    }
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(raw) = &cli.samples {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                bail!("empty sample name in --samples");
+            }
+            if !seen.insert(trimmed.to_string()) {
+                bail!("duplicate sample name '{trimmed}' in --samples / --samples-file");
+            }
+            names.push(trimmed.to_string());
+        }
+    }
+    if let Some(path) = &cli.samples_file {
+        for trimmed in read_nonempty_lines(path, "--samples-file")? {
+            if !seen.insert(trimmed.clone()) {
+                bail!("duplicate sample name '{trimmed}' in --samples / --samples-file");
+            }
+            names.push(trimmed);
+        }
+    }
+    if names.is_empty() {
+        bail!("no sample names found in --samples / --samples-file");
+    }
+    Ok(Some(names))
+}
+
+fn validate_cli_mode(cli: &Cli) -> Result<()> {
+    if cli.write_gvcfs.is_some() {
+        if cli.store.is_none() {
+            bail!("--write-gvcfs requires --store <FILE>");
+        }
+        if cli.output.is_some() {
+            bail!("--output / -o cannot be used with --write-gvcfs");
+        }
+        if !cli.inputs.is_empty() || cli.file_list.is_some() {
+            bail!("positional GVCF inputs and --file-list cannot be used with --write-gvcfs");
+        }
+        if cli.pvcf.is_some() {
+            bail!("--pvcf cannot be used with --write-gvcfs");
+        }
+        if cli.write_store.is_some() {
+            bail!("--write-store cannot be used with --write-gvcfs");
+        }
+        if cli.sex_map.is_some() || cli.par_bed.is_some() || cli.haploid_contigs.is_some() {
+            bail!("--sex-map, --par-bed, and --haploid-contigs cannot be used with --write-gvcfs");
+        }
+        if cli.min_qual != 0.0
+            || cli.min_dp != 0
+            || cli.min_call_rate != 0.0
+            || cli.max_homopolymer_alleles != 0
+            || cli.min_aq != 0
+            || cli.no_spanning_deletions
+            || cli.min_sample_dp != 0
+            || cli.min_sample_gq != 0
+            || cli.rnc
+            || !cli.info.eq_ignore_ascii_case("NONE")
+            || cli.local_alleles
+            || cli.id_mode != CliVariantIdMode::Allele
+        {
+            bail!("merge genotyping/filtering flags cannot be used with --write-gvcfs");
+        }
+        if cli.window_size.is_some() {
+            bail!(
+                "--window-size cannot be used with --write-gvcfs (export reads the .glst store's native tile size)"
+            );
+        }
+        if cli.io_mode != CliIoMode::Auto
+            || cli.read_buffer_kb.is_some()
+            || cli.adaptive_io
+            || cli.no_adaptive_io
+            || cli.read_ahead_blocks.is_some()
+        {
+            bail!(
+                "gVCF streaming I/O flags (--io-mode, --read-buffer-kb, --adaptive-io, --no-adaptive-io, --read-ahead-blocks) cannot be used with --write-gvcfs"
+            );
+        }
+        if cli.store_no_raw_headers
+            || cli.store_external_index
+            || cli.store_batch_size != DEFAULT_STORE_BATCH_SIZE
+            || cli.store_compression_level != DEFAULT_STORE_COMPRESSION_LEVEL
+        {
+            bail!(
+                "store creation flags (--store-batch-size, --store-compression-level, --store-no-raw-headers, --store-external-index) only apply when writing a .glst store"
+            );
+        }
+    } else {
+        if cli.fasta.is_some() {
+            bail!("--fasta is only valid with --write-gvcfs");
+        }
+        if cli.samples.is_some() {
+            bail!("--samples is only valid with --write-gvcfs");
+        }
+        if cli.samples_file.is_some() {
+            bail!("--samples-file is only valid with --write-gvcfs");
+        }
+    }
+    Ok(())
 }
 
 fn collect_input_paths(cli: &Cli) -> Result<Vec<PathBuf>> {
     let mut paths = cli.inputs.clone();
     if let Some(list_path) = &cli.file_list {
-        let content = fs::read_to_string(list_path)
-            .with_context(|| format!("failed to read --file-list {}", list_path.display()))?;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                paths.push(PathBuf::from(trimmed));
-            }
+        for line in read_nonempty_lines(list_path, "--file-list")? {
+            paths.push(PathBuf::from(line));
         }
     }
     if paths.is_empty() && cli.store.is_none() {
@@ -362,6 +493,7 @@ fn build_filter_config(cli: &Cli) -> Result<FilterConfig> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    validate_cli_mode(&cli)?;
 
     if let Some(threads) = cli.threads
         && threads > 0
@@ -373,10 +505,7 @@ fn main() -> Result<()> {
             .context("failed to initialize global Rayon thread pool")?;
     }
 
-    let input_gvcfs = collect_input_paths(&cli)?;
     let target_regions = collect_target_regions(&cli)?;
-    let ploidy_config = build_ploidy_config(&cli)?;
-    let filter_config = build_filter_config(&cli)?;
     let index_format = if cli.no_index {
         OutputIndexFormat::None
     } else if cli.csi {
@@ -389,6 +518,40 @@ fn main() -> Result<()> {
         Some(CliMemoryBudget::Auto) => globster::detect_memory_limit_bytes(),
         Some(CliMemoryBudget::Bytes(b)) => Some(b),
     };
+
+    if let Some(output_dir) = &cli.write_gvcfs {
+        let samples = collect_export_samples(&cli)?;
+        let export_cfg = ExportGvcfConfig {
+            store_path: cli.store.clone().context("missing --store")?,
+            output_dir: output_dir.clone(),
+            fasta_path: cli.fasta.clone(),
+            samples,
+            target_regions,
+            index_format,
+            compression_level: cli.compression_level,
+            macro_region_size: cli.macro_region_size,
+            memory_budget_bytes,
+            verbose: cli.verbose,
+        };
+        let start = Instant::now();
+        let stats = run_export_gvcf_pipeline(&export_cfg)?;
+        let elapsed = start.elapsed();
+        eprintln!(
+            "[globster] Exported {} sample gVCFs across {} contigs ({} ref blocks, {} variant records) into {} in {:.2}s",
+            stats.num_samples,
+            stats.num_contigs,
+            stats.total_ref_blocks,
+            stats.total_variants,
+            output_dir.display(),
+            elapsed.as_secs_f64(),
+        );
+        return Ok(());
+    }
+
+    let output_vcf = cli.output.clone().context("missing -o / --output")?;
+    let input_gvcfs = collect_input_paths(&cli)?;
+    let ploidy_config = build_ploidy_config(&cli)?;
+    let filter_config = build_filter_config(&cli)?;
     let window_size = resolve_window_size(
         cli.window_size,
         cli.pvcf.as_deref(),
@@ -405,7 +568,7 @@ fn main() -> Result<()> {
     };
     let config = MergeConfig {
         input_gvcfs,
-        output_vcf: cli.output.clone(),
+        output_vcf: output_vcf.clone(),
         base_pvcf: cli.pvcf.clone(),
         input_store: cli.store.clone(),
         write_store: cli.write_store.clone(),
@@ -452,7 +615,7 @@ fn main() -> Result<()> {
         stats.num_contigs,
         stats.num_macro_regions,
         stats.total_variant_sites,
-        cli.output.display(),
+        output_vcf.display(),
         index_note,
         elapsed.as_secs_f64(),
         stats.metadata_load_secs,
@@ -1004,5 +1167,130 @@ mod tests {
             .unwrap(),
             50_000
         );
+    }
+
+    #[test]
+    fn test_cli_export_gvcfs_parsing_and_validation() -> Result<()> {
+        let dir = tempdir()?;
+        let samples_file = dir.path().join("samples.txt");
+        fs::write(&samples_file, "# list\nS2\n\nS3\n")?;
+
+        let cli_ok = Cli::parse_from([
+            "globster",
+            "--store",
+            "cohort.glst",
+            "--write-gvcfs",
+            "out_gvcfs",
+            "--fasta",
+            "ref.fa",
+            "--samples",
+            "S1",
+            "--samples-file",
+            samples_file.to_str().unwrap(),
+        ]);
+        validate_cli_mode(&cli_ok)?;
+        assert_eq!(
+            collect_export_samples(&cli_ok)?,
+            Some(vec!["S1".into(), "S2".into(), "S3".into()])
+        );
+
+        let cli_alias = Cli::parse_from([
+            "globster",
+            "--store",
+            "cohort.glst",
+            "--write-gVCFs",
+            "out_gvcfs",
+            "--fasta",
+            "ref.fa",
+        ]);
+        validate_cli_mode(&cli_alias)?;
+        assert_eq!(collect_export_samples(&cli_alias)?, None);
+
+        // Omitting --fasta is allowed (warns and falls back to REF=N), while missing --store fails
+        let cli_no_fa = Cli::parse_from([
+            "globster",
+            "--store",
+            "cohort.glst",
+            "--write-gvcfs",
+            "out_gvcfs",
+        ]);
+        assert!(validate_cli_mode(&cli_no_fa).is_ok());
+
+        let cli_no_store = Cli::parse_from([
+            "globster",
+            "--write-gvcfs",
+            "out_gvcfs",
+            "--fasta",
+            "ref.fa",
+        ]);
+        assert!(validate_cli_mode(&cli_no_store).is_err());
+
+        // Merge-only flags rejected with --write-gvcfs
+        let cli_conflict_o = Cli::parse_from([
+            "globster",
+            "--store",
+            "cohort.glst",
+            "--write-gvcfs",
+            "out_gvcfs",
+            "--fasta",
+            "ref.fa",
+            "-o",
+            "out.vcf.gz",
+        ]);
+        assert!(validate_cli_mode(&cli_conflict_o).is_err());
+
+        let cli_conflict_qual = Cli::parse_from([
+            "globster",
+            "--store",
+            "cohort.glst",
+            "--write-gvcfs",
+            "out_gvcfs",
+            "--fasta",
+            "ref.fa",
+            "--min-qual",
+            "10",
+        ]);
+        assert!(validate_cli_mode(&cli_conflict_qual).is_err());
+
+        // Export-only flags rejected in merge mode
+        let cli_merge_with_fasta = Cli::parse_from([
+            "globster",
+            "a.g.vcf.gz",
+            "-o",
+            "out.vcf.gz",
+            "--fasta",
+            "ref.fa",
+        ]);
+        assert!(validate_cli_mode(&cli_merge_with_fasta).is_err());
+
+        let cli_merge_with_samples = Cli::parse_from([
+            "globster",
+            "a.g.vcf.gz",
+            "-o",
+            "out.vcf.gz",
+            "--samples",
+            "S1",
+        ]);
+        assert!(validate_cli_mode(&cli_merge_with_samples).is_err());
+
+        for extra_flags in [
+            vec!["--window-size", "50000"],
+            vec!["--id-mode", "none"],
+            vec!["--io-mode", "stream"],
+            vec!["--read-buffer-kb", "128"],
+            vec!["--adaptive-io"],
+            vec!["--store-batch-size", "64"],
+            vec!["--store-compression-level", "5"],
+        ] {
+            let mut argv = vec!["globster", "--store", "cohort.glst", "--write-gvcfs", "out_gvcfs"];
+            argv.extend_from_slice(&extra_flags);
+            let cli_bad = Cli::parse_from(argv);
+            assert!(
+                validate_cli_mode(&cli_bad).is_err(),
+                "expected {extra_flags:?} to be rejected with --write-gvcfs"
+            );
+        }
+
+        Ok(())
     }
 }

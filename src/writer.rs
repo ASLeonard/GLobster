@@ -2142,15 +2142,16 @@ fn shrink_excess_bgzf_capacity(bytes: &mut Vec<u8>) {
     }
 }
 
-struct RecordBgzfSink<'a> {
+pub struct RecordBgzfSink<'a> {
     enc: &'a mut DirectBgzfEncoder,
     bytes: &'a mut Vec<u8>,
     index_entries: &'a mut Vec<WindowIndexEntry>,
+    track_index: bool,
 }
 
 impl RecordBgzfSink<'_> {
     #[inline(always)]
-    fn emit(
+    pub fn emit(
         &mut self,
         start_pos: u32,
         end_pos: u32,
@@ -2158,12 +2159,14 @@ impl RecordBgzfSink<'_> {
     ) -> Result<()> {
         let (local_start_vpos, local_end_vpos) =
             self.enc.write_record_and_vpos(self.bytes, format_fn)?;
-        self.index_entries.push(WindowIndexEntry {
-            start_pos,
-            end_pos,
-            local_start_vpos,
-            local_end_vpos,
-        });
+        if self.track_index {
+            self.index_entries.push(WindowIndexEntry {
+                start_pos,
+                end_pos,
+                local_start_vpos,
+                local_end_vpos,
+            });
+        }
         Ok(())
     }
 }
@@ -2174,17 +2177,23 @@ fn encode_bgzf_record_stream(
     compression_level: u8,
     site_cap: usize,
     num_samples: usize,
+    track_index: bool,
     drive: impl FnOnce(&mut RecordBgzfSink<'_>) -> Result<usize>,
 ) -> Result<(usize, EncodedWindowChunk)> {
     let is_bcf = output_format == OutputFormat::Bcf;
     let approx_rec_len = 64 + num_samples * if is_bcf { 20 } else { 28 };
-    let mut index_entries = Vec::with_capacity(site_cap);
+    let mut index_entries = if track_index {
+        Vec::with_capacity(site_cap)
+    } else {
+        Vec::new()
+    };
     let mut bytes = Vec::with_capacity(site_cap.max(1) * approx_rec_len / 6 + 1024);
     let site_count = with_direct_bgzf_encoder(compression_level, |enc| {
         let mut sink = RecordBgzfSink {
             enc,
             bytes: &mut bytes,
             index_entries: &mut index_entries,
+            track_index,
         };
         let count = drive(&mut sink)?;
         if count == 0 {
@@ -2204,6 +2213,25 @@ fn encode_bgzf_record_stream(
             index_entries,
         },
     ))
+}
+
+/// Encodes and BGZF-compresses an arbitrary stream of single-sample VCF records into a
+/// self-contained `EncodedWindowChunk`, optionally skipping virtual-offset tracking when `--no-index` is set.
+pub fn encode_vcf_bgzf_stream_with_index(
+    compression_level: u8,
+    record_cap: usize,
+    track_index: bool,
+    drive: impl FnOnce(&mut RecordBgzfSink<'_>) -> Result<usize>,
+) -> Result<(usize, EncodedWindowChunk)> {
+    let _ = bgzf_compression_level(compression_level)?;
+    encode_bgzf_record_stream(
+        OutputFormat::VcfBgzf,
+        compression_level,
+        record_cap,
+        1,
+        track_index,
+        drive,
+    )
 }
 
 /// Encodes and BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a worker thread at
@@ -2228,6 +2256,7 @@ pub fn encode_indexed_window_records_for_format_with_options(
         compression_level,
         records.len(),
         records[0].samples.len(),
+        true,
         |sink| {
             for (i, rec) in records.iter().enumerate() {
                 let seq_id = base_seq_id.saturating_add(i as u64);
@@ -2403,6 +2432,7 @@ pub(crate) fn encode_site_slice_indexed_for_format<A: FormatAggregator>(
         compression_level,
         slice_len,
         sample_windows.len(),
+        true,
         |sink| {
             for_each_genotyped_site_slice_indexed(
                 sample_windows,
@@ -2438,7 +2468,6 @@ pub(crate) fn encode_site_slice_indexed_for_format<A: FormatAggregator>(
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const OUTPUT_CACHE_RECLAIM_INTERVAL: u64 = 32 * 1024 * 1024;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const OUTPUT_CACHE_ALIGN: u64 = 4 * 1024 * 1024;
@@ -2446,6 +2475,33 @@ pub(crate) const OUTPUT_CACHE_ALIGN: u64 = 4 * 1024 * 1024;
 pub(crate) const OUTPUT_CACHE_EVICT_LAG: u64 = 256 * 1024 * 1024;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const OUTPUT_CACHE_SWEEP_LAG: u64 = 1536 * 1024 * 1024;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutputCachePolicy {
+    pub(crate) reclaim_interval: u64,
+    pub(crate) evict_lag: u64,
+    pub(crate) sweep_lag: u64,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl OutputCachePolicy {
+    pub(crate) const fn cohort_default() -> Self {
+        Self {
+            reclaim_interval: OUTPUT_CACHE_RECLAIM_INTERVAL,
+            evict_lag: OUTPUT_CACHE_EVICT_LAG,
+            sweep_lag: OUTPUT_CACHE_SWEEP_LAG,
+        }
+    }
+
+    pub(crate) const fn export_multi_writer() -> Self {
+        Self {
+            reclaim_interval: 4 * 1024 * 1024,
+            evict_lag: 16 * 1024 * 1024,
+            sweep_lag: 64 * 1024 * 1024,
+        }
+    }
+}
 
 /// Phase timing breakdown (in microseconds) for a single `CohortVcfWriter` write call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2480,17 +2536,35 @@ pub(crate) fn plan_output_cache_reclaim(
     last_evict_offset: u64,
     last_sweep_offset: u64,
 ) -> Option<OutputReclaimPlan> {
-    if kernel_written.saturating_sub(last_sync_offset) < OUTPUT_CACHE_RECLAIM_INTERVAL {
+    plan_output_cache_reclaim_with_policy(
+        kernel_written,
+        last_sync_offset,
+        last_evict_offset,
+        last_sweep_offset,
+        OutputCachePolicy::cohort_default(),
+    )
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+pub(crate) fn plan_output_cache_reclaim_with_policy(
+    kernel_written: u64,
+    last_sync_offset: u64,
+    last_evict_offset: u64,
+    last_sweep_offset: u64,
+    policy: OutputCachePolicy,
+) -> Option<OutputReclaimPlan> {
+    if kernel_written.saturating_sub(last_sync_offset) < policy.reclaim_interval {
         return None;
     }
     let sync_end = kernel_written & !(OUTPUT_CACHE_ALIGN - 1);
     if sync_end <= last_sync_offset {
         return None;
     }
-    let evict_end = sync_end.saturating_sub(OUTPUT_CACHE_EVICT_LAG) & !(OUTPUT_CACHE_ALIGN - 1);
+    let evict_end = sync_end.saturating_sub(policy.evict_lag) & !(OUTPUT_CACHE_ALIGN - 1);
     let evict_range =
         (evict_end > last_evict_offset).then_some((last_evict_offset, evict_end - last_evict_offset));
-    let sweep_end = sync_end.saturating_sub(OUTPUT_CACHE_SWEEP_LAG) & !(OUTPUT_CACHE_ALIGN - 1);
+    let sweep_end = sync_end.saturating_sub(policy.sweep_lag) & !(OUTPUT_CACHE_ALIGN - 1);
     let sweep_range =
         (sweep_end > last_sweep_offset).then_some((last_sweep_offset, sweep_end - last_sweep_offset));
     Some(OutputReclaimPlan {
@@ -2511,6 +2585,7 @@ pub struct CohortVcfWriter {
     last_sync_offset: u64,
     last_evict_offset: u64,
     last_sweep_offset: u64,
+    cache_policy: OutputCachePolicy,
     indexer: Option<OnTheFlyIndexer>,
 }
 
@@ -2527,16 +2602,68 @@ impl CohortVcfWriter {
     ) -> Result<Self> {
         let _ = bgzf_compression_level(compression_level)?;
         let output_format = OutputFormat::from_path(output_path)?;
-
-        let file = File::create(output_path)
-            .with_context(|| format!("failed to create output file {}", output_path.display()))?;
-        let mut inner = BufWriter::with_capacity(4 * 1024 * 1024, file);
-
         let header_bytes = match output_format {
             OutputFormat::VcfBgzf => format_vcf_header_with_metadata(contigs, sample_names, metadata),
             OutputFormat::Bcf => format_bcf_header_with_metadata(contigs, sample_names, metadata),
         };
-        let compressed_header = compress_bgzf_chunk_with_level(&header_bytes, compression_level)?;
+        Self::create_from_header_bytes(
+            output_path,
+            output_format,
+            contigs,
+            &header_bytes,
+            index_format,
+            compression_level,
+            4 * 1024 * 1024,
+            OutputCachePolicy::cohort_default(),
+        )
+    }
+
+    /// Creates a new `.vcf.gz`/`.bgz` file using pre-built raw VCF header bytes and a custom
+    /// output `BufWriter` buffer capacity.
+    pub fn create_with_raw_vcf_header(
+        output_path: &Path,
+        contigs: &[ContigInfo],
+        raw_header_bytes: &[u8],
+        index_format: OutputIndexFormat,
+        compression_level: u8,
+        buf_capacity: usize,
+    ) -> Result<Self> {
+        let _ = bgzf_compression_level(compression_level)?;
+        let output_format = OutputFormat::from_path(output_path)?;
+        if output_format != OutputFormat::VcfBgzf {
+            bail!(
+                "raw VCF header writer requires .vcf.gz or .bgz output path (got {})",
+                output_path.display()
+            );
+        }
+        Self::create_from_header_bytes(
+            output_path,
+            output_format,
+            contigs,
+            raw_header_bytes,
+            index_format,
+            compression_level,
+            buf_capacity.max(64 * 1024),
+            OutputCachePolicy::export_multi_writer(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_from_header_bytes(
+        output_path: &Path,
+        output_format: OutputFormat,
+        contigs: &[ContigInfo],
+        header_bytes: &[u8],
+        index_format: OutputIndexFormat,
+        compression_level: u8,
+        buf_capacity: usize,
+        cache_policy: OutputCachePolicy,
+    ) -> Result<Self> {
+        let file = File::create(output_path)
+            .with_context(|| format!("failed to create output file {}", output_path.display()))?;
+        let mut inner = BufWriter::with_capacity(buf_capacity, file);
+
+        let compressed_header = compress_bgzf_chunk_with_level(header_bytes, compression_level)?;
         inner.write_all(&compressed_header)?;
         let compressed_offset = compressed_header.len() as u64;
 
@@ -2555,12 +2682,13 @@ impl CohortVcfWriter {
             last_sync_offset: 0,
             last_evict_offset: 0,
             last_sweep_offset: 0,
+            cache_policy,
             indexer,
         })
     }
 
-    /// Evicts clean output pages at a 256 MiB trailing cursor plus a secondary 1.5 GiB sweep cursor
-    /// on Linux so large cohort runs do not bloat the node/cgroup page cache.
+    /// Evicts clean output pages behind a trailing cursor on Linux so large cohort runs
+    /// and multi-writer exports do not bloat the node/cgroup page cache.
     #[inline]
     fn maybe_reclaim_output_cache(&mut self) {
         #[cfg(target_os = "linux")]
@@ -2568,11 +2696,12 @@ impl CohortVcfWriter {
             let kernel_written = self
                 .compressed_offset
                 .saturating_sub(self.inner.buffer().len() as u64);
-            let Some(plan) = plan_output_cache_reclaim(
+            let Some(plan) = plan_output_cache_reclaim_with_policy(
                 kernel_written,
                 self.last_sync_offset,
                 self.last_evict_offset,
                 self.last_sweep_offset,
+                self.cache_policy,
             ) else {
                 return;
             };
@@ -2608,6 +2737,7 @@ impl CohortVcfWriter {
                 self.last_sync_offset,
                 self.last_evict_offset,
                 self.last_sweep_offset,
+                self.cache_policy,
             );
         }
     }
@@ -2671,24 +2801,35 @@ impl CohortVcfWriter {
         Ok(())
     }
 
-    /// Appends the final 28-byte BGZF EOF marker, flushes the VCF/BCF file,
+    /// Appends the final 28-byte BGZF EOF marker, flushes and closes the VCF/BCF file handle,
     /// and writes the on-the-fly `.tbi` or `.csi` index file if enabled.
-    pub fn finish_with_index(mut self) -> Result<Option<PathBuf>> {
-        self.inner.write_all(&BGZF_EOF_BLOCK)?;
-        self.inner.flush()?;
+    pub fn finish_with_index(self) -> Result<Option<PathBuf>> {
+        let Self {
+            mut inner,
+            indexer,
+            last_sweep_offset,
+            ..
+        } = self;
+        inner.write_all(&BGZF_EOF_BLOCK)?;
+        inner.flush()?;
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
             unsafe {
                 let _ = libc::posix_fadvise(
-                    self.inner.get_ref().as_raw_fd(),
-                    self.last_sweep_offset as libc::off_t,
+                    inner.get_ref().as_raw_fd(),
+                    last_sweep_offset as libc::off_t,
                     0,
                     libc::POSIX_FADV_DONTNEED,
                 );
             }
         }
-        match self.indexer {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = last_sweep_offset;
+        }
+        drop(inner);
+        match indexer {
             Some(indexer) => Ok(Some(indexer.finish()?)),
             None => Ok(None),
         }
@@ -4852,5 +4993,30 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn test_plan_output_cache_reclaim_export_multi_writer_policy() {
+        const MIB: u64 = 1024 * 1024;
+        let policy = OutputCachePolicy::export_multi_writer();
+        assert!(plan_output_cache_reclaim_with_policy(3 * MIB, 0, 0, 0, policy).is_none());
+
+        let p1 = plan_output_cache_reclaim_with_policy(24 * MIB, 0, 0, 0, policy).unwrap();
+        assert_eq!(p1.evict_range, Some((0, 8 * MIB)));
+        assert_eq!(p1.sweep_range, None);
+        assert_eq!(p1.next_sync_offset, 24 * MIB);
+        assert_eq!(p1.next_evict_offset, 8 * MIB);
+
+        let p2 = plan_output_cache_reclaim_with_policy(
+            80 * MIB,
+            p1.next_sync_offset,
+            p1.next_evict_offset,
+            p1.next_sweep_offset,
+            policy,
+        )
+        .unwrap();
+        assert_eq!(p2.evict_range, Some((8 * MIB, 56 * MIB)));
+        assert_eq!(p2.sweep_range, Some((0, 16 * MIB)));
+        assert_eq!(p2.next_sweep_offset, 16 * MIB);
     }
 }
