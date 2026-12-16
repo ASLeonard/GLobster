@@ -1710,11 +1710,52 @@ chr1\t1022\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:49:20:22:0,49,490
         Some(base_s0),
         None,
         None,
+        Some(target.clone()),
+    ))?;
+
+    let base_s1 = dir.path().join("base_s1.bcf");
+    run_merge_pipeline(&opts.merge_config(
+        vec![gvcfs[1].clone()],
+        base_s1.clone(),
+        None,
+        None,
+        None,
+        None,
+    ))?;
+    let full_pvcf_rev = dir.path().join("full_pvcf_rev.bcf");
+    run_merge_pipeline(&opts.merge_config(
+        vec![gvcfs[0].clone()],
+        full_pvcf_rev.clone(),
+        Some(base_s1.clone()),
+        None,
+        None,
+        None,
+    ))?;
+    let reg_pvcf_rev = dir.path().join("reg_pvcf_rev.bcf");
+    run_merge_pipeline(&opts.merge_config(
+        vec![gvcfs[0].clone()],
+        reg_pvcf_rev.clone(),
+        Some(base_s1),
+        None,
+        None,
         Some(target),
     ))?;
 
     assert_records_identical("boundary_del_fresh_vs_store", &reg_fresh, &reg_store)?;
     assert_records_identical("boundary_del_fresh_vs_pvcf", &reg_fresh, &reg_pvcf)?;
+    let (_, full_pvcf_rev_recs) = read_canonical_records(&full_pvcf_rev)?;
+    let (_, reg_pvcf_rev_recs) = read_canonical_records(&reg_pvcf_rev)?;
+    let expected_pvcf_rev_subset: Vec<String> = full_pvcf_rev_recs
+        .into_iter()
+        .filter(|l| {
+            let pos = l.split('\t').nth(1).unwrap().parse::<u32>().unwrap();
+            pos == 470 || pos == 1011
+        })
+        .collect();
+    assert_eq!(
+        reg_pvcf_rev_recs, expected_pvcf_rev_subset,
+        "reverse --pvcf -r (base=S1, new=S0) must match full-contig --pvcf at [470, 1011]"
+    );
     let (_, full_recs) = read_canonical_records(&full_out)?;
     let (_, reg_recs) = read_canonical_records(&reg_fresh)?;
     let expected_full_subset: Vec<String> = full_recs
@@ -1742,6 +1783,262 @@ chr1\t1022\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:49:20:22:0,49,490
         assert!(
             s1_col.starts_with("0/0:"),
             "S1 must remain 0/0 (not ./. RNC=PP) on boundary-crossing deletion: {rec}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_region_overhang_gt_1kb_and_mismatched_store_tiles() -> Result<()> {
+    let dir = tempdir()?;
+    let hdr = |sample: &str, contig_len: u32| {
+        format!(
+            concat!(
+                "##fileformat=VCFv4.2\n",
+                "##FILTER=<ID=PASS,Description=\"All filters passed\">\n",
+                "##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference.\">\n",
+                "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position\">\n",
+                "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
+                "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n",
+                "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read depth\">\n",
+                "##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Min DP\">\n",
+                "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths\">\n",
+                "##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"VAF\">\n",
+                "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"PL\">\n",
+                "##contig=<ID=chr1,length={contig_len}>\n",
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}\n"
+            ),
+            contig_len = contig_len,
+            sample = sample,
+        )
+    };
+
+    // Part A: deletions overhanging target `[2_000, 2_500]` by > 1 Kbp inside a 5,000-bp window.
+    let del_ref_1200: String = std::iter::repeat_n('A', 1_200).collect();
+    let s0_long = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=749\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t750\t.\tA\tG,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,450,500,500,990\n\
+chr1\t751\t.\tA\t<*>\t0\t.\tEND=810\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t811\t.\t{del_ref_1200}\tA,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1.0,0:900,90,0,900,90,990\n\
+chr1\t2011\t.\tA\t<*>\t0\t.\tEND=2489\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t2490\t.\t{del_ref_1200}\tA,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1.0,0:900,90,0,900,90,990\n\
+chr1\t3690\t.\tA\t<*>\t0\t.\tEND=3799\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t3800\t.\tC\tT,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,450,500,500,990\n\
+chr1\t3801\t.\tA\t<*>\t0\t.\tEND=10000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n",
+        hdr = hdr("S0", 10_000),
+    );
+    // S1 splits its ref blocks > 1 Kbp outside [2_000, 2_500] on both sides (at 950 and 3_551).
+    let s1_long = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=950\tGT:GQ:MIN_DP:DP:PL\t0/0:44:22:24:0,44,440\n\
+chr1\t951\t.\tA\t<*>\t0\t.\tEND=2500\tGT:GQ:MIN_DP:DP:PL\t0/0:48:25:26:0,48,480\n\
+chr1\t2501\t.\tA\t<*>\t0\t.\tEND=3550\tGT:GQ:MIN_DP:DP:PL\t0/0:43:13:15:0,43,430\n\
+chr1\t3551\t.\tA\tC,<*>\t33.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:33:15:8,7,0:0.4667,0:330,0,330,400,400,990\n\
+chr1\t3552\t.\tA\t<*>\t0\t.\tEND=10000\tGT:GQ:MIN_DP:DP:PL\t0/0:49:20:22:0,49,490\n",
+        hdr = hdr("S1", 10_000),
+    );
+    let s0_long_path = dir.path().join("S0_long.g.vcf.gz");
+    let s1_long_path = dir.path().join("S1_long.g.vcf.gz");
+    write_indexed_gvcf(&s0_long_path, &s0_long)?;
+    write_indexed_gvcf(&s1_long_path, &s1_long)?;
+    let long_gvcfs = vec![s0_long_path, s1_long_path];
+
+    let long_opts = ParityOpts {
+        local_alleles: false,
+        use_bcf: true,
+        spanning_deletions: true,
+        window_size: 5_000,
+        mismatched_store_window: None,
+        check_stateless_pvcf: false,
+        haploid_contigs: "",
+    };
+    let full_long = dir.path().join("full_long.bcf");
+    let store_long = dir.path().join("long.glst");
+    run_merge_pipeline(&long_opts.merge_config(
+        long_gvcfs.clone(),
+        full_long.clone(),
+        None,
+        None,
+        Some(store_long.clone()),
+        None,
+    ))?;
+
+    let mut long_target = TargetRegions::new();
+    long_target.add_interval("chr1", 2_000, 2_500)?;
+    let reg_long_fresh = dir.path().join("reg_long_fresh.bcf");
+    let reg_long_store = dir.path().join("reg_long_store.bcf");
+    run_merge_pipeline(&long_opts.merge_config(
+        long_gvcfs.clone(),
+        reg_long_fresh.clone(),
+        None,
+        None,
+        None,
+        Some(long_target.clone()),
+    ))?;
+    run_merge_pipeline(&long_opts.merge_config(
+        Vec::new(),
+        reg_long_store.clone(),
+        None,
+        Some(store_long),
+        None,
+        Some(long_target.clone()),
+    ))?;
+
+    let base_long_s1 = dir.path().join("base_long_s1.bcf");
+    run_merge_pipeline(&long_opts.merge_config(
+        vec![long_gvcfs[1].clone()],
+        base_long_s1.clone(),
+        None,
+        None,
+        None,
+        None,
+    ))?;
+    let full_long_pvcf_rev = dir.path().join("full_long_pvcf_rev.bcf");
+    let reg_long_pvcf_rev = dir.path().join("reg_long_pvcf_rev.bcf");
+    run_merge_pipeline(&long_opts.merge_config(
+        vec![long_gvcfs[0].clone()],
+        full_long_pvcf_rev.clone(),
+        Some(base_long_s1.clone()),
+        None,
+        None,
+        None,
+    ))?;
+    run_merge_pipeline(&long_opts.merge_config(
+        vec![long_gvcfs[0].clone()],
+        reg_long_pvcf_rev.clone(),
+        Some(base_long_s1),
+        None,
+        None,
+        Some(long_target),
+    ))?;
+
+    assert_records_identical("long_del_fresh_vs_store", &reg_long_fresh, &reg_long_store)?;
+    let (_, full_long_recs) = read_canonical_records(&full_long)?;
+    let (_, reg_long_recs) = read_canonical_records(&reg_long_fresh)?;
+    let expected_long_subset: Vec<String> = full_long_recs
+        .into_iter()
+        .filter(|l| {
+            let pos = l.split('\t').nth(1).unwrap().parse::<u32>().unwrap();
+            pos == 811 || pos == 2_490
+        })
+        .collect();
+    assert_eq!(reg_long_recs, expected_long_subset);
+    for rec in &reg_long_recs {
+        assert!(
+            rec.split('\t').nth(10).unwrap().starts_with("0/0:"),
+            "S1 must remain 0/0 across >1 Kbp boundary-crossing deletion: {rec}"
+        );
+    }
+    let (_, full_long_pvcf_recs) = read_canonical_records(&full_long_pvcf_rev)?;
+    let (_, reg_long_pvcf_recs) = read_canonical_records(&reg_long_pvcf_rev)?;
+    let expected_long_pvcf_subset: Vec<String> = full_long_pvcf_recs
+        .into_iter()
+        .filter(|l| {
+            let pos = l.split('\t').nth(1).unwrap().parse::<u32>().unwrap();
+            pos == 811 || pos == 2_490
+        })
+        .collect();
+    assert_eq!(reg_long_pvcf_recs, expected_long_pvcf_subset);
+
+    // Part B: `--store -r` when `store.tile_size (500) < merge.window_size (1_000)`.
+    let del_ref_21: String = std::iter::repeat_n('G', 21).collect();
+    let del_ref_16: String = std::iter::repeat_n('T', 16).collect();
+    let s0_tile = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=484\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t485\t.\t{del_ref_21}\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1.0,0:900,90,0,900,90,990\n\
+chr1\t506\t.\tA\t<*>\t0\t.\tEND=1494\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t1495\t.\t{del_ref_16}\tT,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1.0,0:900,90,0,900,90,990\n\
+chr1\t1511\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n",
+        hdr = hdr("S0", 2_000),
+    );
+    let s1_tile = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=500\tGT:GQ:MIN_DP:DP:PL\t0/0:45:25:25:0,50,500\n\
+chr1\t501\t.\tA\t<*>\t0\t.\tEND=1500\tGT:GQ:MIN_DP:DP:PL\t0/0:46:26:26:0,52,520\n\
+chr1\t1501\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:47:27:27:0,54,540\n",
+        hdr = hdr("S1", 2_000),
+    );
+    let s0_tile_path = dir.path().join("S0_tile.g.vcf.gz");
+    let s1_tile_path = dir.path().join("S1_tile.g.vcf.gz");
+    write_indexed_gvcf(&s0_tile_path, &s0_tile)?;
+    write_indexed_gvcf(&s1_tile_path, &s1_tile)?;
+    let tile_gvcfs = vec![s0_tile_path, s1_tile_path];
+
+    let build_opts = ParityOpts {
+        local_alleles: false,
+        use_bcf: true,
+        spanning_deletions: true,
+        window_size: 500,
+        mismatched_store_window: None,
+        check_stateless_pvcf: false,
+        haploid_contigs: "",
+    };
+    let tile_store = dir.path().join("tile_500.glst");
+    let full_tile_500 = dir.path().join("full_tile_500.bcf");
+    run_merge_pipeline(&build_opts.merge_config(
+        tile_gvcfs.clone(),
+        full_tile_500,
+        None,
+        None,
+        Some(tile_store.clone()),
+        None,
+    ))?;
+
+    let read_opts = ParityOpts {
+        window_size: 1_000,
+        ..build_opts
+    };
+    let full_1000 = dir.path().join("full_1000.bcf");
+    run_merge_pipeline(&read_opts.merge_config(
+        tile_gvcfs.clone(),
+        full_1000.clone(),
+        None,
+        None,
+        None,
+        None,
+    ))?;
+    let (_, full_1000_recs) = read_canonical_records(&full_1000)?;
+
+    for (tag, iv_start, iv_end, expected_pos) in [
+        ("right_tile_edge", 480u32, 490u32, 485u32),
+        ("left_tile_edge", 1_505u32, 1_515u32, 1_495u32),
+    ] {
+        let mut t = TargetRegions::new();
+        t.add_interval("chr1", iv_start, iv_end)?;
+        let out_fresh = dir.path().join(format!("tile_fresh_{tag}.bcf"));
+        let out_store = dir.path().join(format!("tile_store_{tag}.bcf"));
+        run_merge_pipeline(&read_opts.merge_config(
+            tile_gvcfs.clone(),
+            out_fresh.clone(),
+            None,
+            None,
+            None,
+            Some(t.clone()),
+        ))?;
+        run_merge_pipeline(&read_opts.merge_config(
+            Vec::new(),
+            out_store.clone(),
+            None,
+            Some(tile_store.clone()),
+            None,
+            Some(t),
+        ))?;
+        assert_records_identical(&format!("mismatched_store_tile/{tag}"), &out_fresh, &out_store)?;
+        let (_, reg_tile_recs) = read_canonical_records(&out_store)?;
+        let expected_tile_subset: Vec<String> = full_1000_recs
+            .iter()
+            .filter(|l| l.split('\t').nth(1).unwrap().parse::<u32>().unwrap() == expected_pos)
+            .cloned()
+            .collect();
+        assert_eq!(reg_tile_recs, expected_tile_subset);
+        assert_eq!(reg_tile_recs.len(), 1);
+        assert!(
+            reg_tile_recs[0].split('\t').nth(10).unwrap().starts_with("0/0:"),
+            "S1 must remain 0/0 across mismatched store tile boundary ({tag}): {}",
+            reg_tile_recs[0]
         );
     }
 

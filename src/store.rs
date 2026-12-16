@@ -14,7 +14,8 @@ use rayon::prelude::*;
 use smallvec::SmallVec;
 
 use crate::index::{
-    ContigInfo, MacroRegion, SampleCallerProvenance, TargetInterval, overlaps_sorted_intervals,
+    ContigInfo, MacroRegion, SampleCallerProvenance, TargetInterval,
+    expand_target_intervals_to_windows, overlaps_sorted_intervals,
 };
 use crate::parser::RegionWindowPacker;
 use crate::schema::{
@@ -2755,6 +2756,9 @@ impl StoreReader {
             };
         }
 
+        let expanded_targets = region.target_intervals.as_deref().map(|ivs| {
+            expand_target_intervals_to_windows(ivs, region.start, region.end, window_size)
+        });
         let batch_to_slots = self.group_sample_map_by_batch(sample_map);
         let mut jobs: Vec<(usize, u32, TileIndexEntry)> = batch_to_slots
             .iter()
@@ -2769,7 +2773,7 @@ impl StoreReader {
                     .filter_map(|t_id| {
                         let tile_start = t_id * tile_size + 1;
                         let tile_end = (t_id + 1) * tile_size;
-                        if let Some(ref targets) = region.target_intervals
+                        if let Some(ref targets) = expanded_targets
                             && !overlaps_sorted_intervals(targets, tile_start, tile_end)
                         {
                             return None;

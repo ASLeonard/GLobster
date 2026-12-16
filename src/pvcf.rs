@@ -33,8 +33,8 @@ use crate::genotyper::{
 };
 use crate::index::{
     ContigInfo, FastBgzfReader, LoadedIndex, MacroRegion, PreadFileReader, SampleCallerProvenance,
-    TargetInterval, TargetRegions, coalesce_chunks, overlaps_sorted_intervals,
-    parse_caller_provenance_line, parse_contig_header_line,
+    TargetInterval, TargetRegions, coalesce_chunks, expand_target_intervals_to_windows,
+    overlaps_sorted_intervals, parse_caller_provenance_line, parse_contig_header_line,
 };
 use crate::parser::{
     parse_ad_slice, parse_f32_fast, parse_filter_status, parse_gt, parse_pl_slice,
@@ -597,8 +597,12 @@ impl PvcfMacroRegionData {
     }
 }
 
-fn query_pvcf_region_chunks(pvcf: &BasePvcfDataset, region: &MacroRegion) -> Result<Vec<Chunk>> {
-    match &region.target_intervals {
+fn query_pvcf_region_chunks(
+    pvcf: &BasePvcfDataset,
+    region: &MacroRegion,
+    target_intervals: Option<&[TargetInterval]>,
+) -> Result<Vec<Chunk>> {
+    match target_intervals {
         None => pvcf
             .index
             .query_chunks(&region.contig_name, region.start, region.end),
@@ -625,14 +629,20 @@ pub fn read_pvcf_macro_region(
     let num_windows = (end_win - start_win + 1) as usize;
     let mut data = PvcfMacroRegionData::new(num_windows);
 
-    let chunks = query_pvcf_region_chunks(pvcf, region)?;
+    let expanded_targets = region.target_intervals.as_deref().map(|ivs| {
+        expand_target_intervals_to_windows(ivs, region.start, region.end, region.window_size)
+    });
+    if expanded_targets.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(data);
+    }
+
+    let chunks = query_pvcf_region_chunks(pvcf, region, expanded_targets.as_deref())?;
     if chunks.is_empty() {
         return Ok(data);
     }
 
-    let effective_end = region
-        .target_intervals
-        .as_ref()
+    let effective_end = expanded_targets
+        .as_deref()
         .and_then(|ivs| ivs.last().map(|iv| iv.end))
         .unwrap_or(region.end)
         .min(region.end);
