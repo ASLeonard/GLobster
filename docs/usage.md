@@ -19,21 +19,28 @@ globster -L gvcfs.txt -o cohort.bcf
 
 ### Incremental `N+M` Cohort Updates (`--pVCF`)
 
-Pass an existing indexed population VCF/BCF via `--pVCF` (`--pvcf`). GLobster automatically updates unchanged cohort sites in $O(M)$ time and selects between two modes:
+Pass an existing indexed population VCF/BCF via `--pVCF` (`--pvcf`). GLobster automatically updates unchanged cohort sites in $O(M)$ time and selects between three modes:
 
 ```bash
-# Exact Sparse Lookup Mode (existing + new gVCFs passed):
+# 1. Exact Sparse Lookup Mode (existing + new gVCFs passed):
 # queries old gVCFs via .tbi/.csi only in windows containing novel sites or alleles
 globster --pVCF cohort_N.vcf.gz -L all_N_plus_M_gvcfs.txt -o cohort_N_plus_M.vcf.gz
 
-# Fast pVCF-Only Mode (only new gVCFs passed):
+# 2. Store-Backed Exact Sparse Mode (--store + new gVCFs, optionally appending --write-store):
+# reads existing samples' reference confidence sparsely on dirty windows from a single .glst archive
+globster --pVCF cohort_N.bcf --store cohort.glst -L new_M_gvcfs.txt \
+  --write-store cohort.glst -o cohort_N_plus_M.bcf
+
+# 3. Fast pVCF-Only Mode (only new gVCFs passed, no --store):
 # zero random I/O on old samples; omitted existing samples receive ./. at brand-new sites
 globster --pVCF cohort_N.bcf new1.g.vcf.gz new2.g.vcf.gz -o cohort_N_plus_M.bcf
 ```
 
-> **Incremental missingness trade-off:** Because population VCFs do not retain `<*>` reference blocks, Fast pVCF-Only Mode leaves omitted existing samples as `./.` at brand-new singleton sites discovered in the new samples. Use Exact Sparse Lookup Mode (passing existing gVCFs alongside `--pVCF`) when complete `0/0` fill-in at novel sites is required.
+> **Incremental missingness trade-off:** Because population VCFs do not retain `<*>` reference blocks, Fast pVCF-Only Mode leaves omitted existing samples as `./.` at brand-new singleton sites discovered in the new samples. Use Exact Sparse Lookup Mode (passing existing gVCFs or `--store` alongside `--pVCF`) when complete `0/0` fill-in at novel sites is required.
 
 ### Target Regions & Indexing
+
+Target fetches via `-r` / `-R` expand to the overlapped Micro-Windows (padding fetch intervals by `1 Kbp` inside overlapped windows) across direct gVCF, `--pVCF`, and `--store` modes so multi-base upstream deletions spanning into target intervals are faithfully captured:
 
 ```bash
 # Comma-separated regions (uses index chunks and skips empty contigs)
@@ -42,6 +49,26 @@ globster -L gvcfs.txt -r chr1,chr2:1000000-2000000 -o subset.bcf
 # 0-based half-open BED targets, forcing CSI index on BGZF VCF output
 globster -L gvcfs.txt -R targets.bed -o cohort.vcf.gz --csi
 ```
+
+### Lossless `.glst` Binary Store (`--write-store` / `--store`)
+
+GLobster can archive all parsed `<*>` reference blocks, variant calls, caller provenance, and per-sample raw headers into a single-file `.glst` (`ornatus` v1) binary store alongside a cohort merge, avoiding thousands of open `.g.vcf.gz` files during downstream re-merges, subsetting, or `N+M` updates:
+
+```bash
+# Build a .glst store alongside an initial whole-genome merge
+# (defaults: --store-batch-size 256, --store-compression-level 2, embedded EOF index;
+#  cannot be combined with -r / -R)
+globster -L gvcfs.txt -t 32 --write-store cohort.glst -o cohort.bcf
+
+# Re-merge, re-filter, or extract a target region from --store without raw .g.vcf.gz files
+globster --store cohort.glst -r chr20 --local-alleles --min-aq 10 -t 32 -o chr20.bcf
+
+# Append new samples in-place (or to a new --write-store path) without re-parsing old gVCFs
+globster --store cohort.glst -L new_M_gvcfs.txt --write-store cohort.glst -t 32 -o cohort_N_plus_M.bcf
+globster --store cohort_N.glst -L new_M_gvcfs.txt --write-store cohort_N_plus_M.glst -t 32 -o cohort_N_plus_M.bcf
+```
+
+> **Store options & tile sizing:** By default, `.glst` stores group 256 samples per tile batch (`--store-batch-size`), compress payloads at DEFLATE level `2` (`--store-compression-level`), embed the master tile directory at EOF (pass `--store-external-index` to write a `<store>.glidx` sidecar instead), and preserve raw per-sample VCF headers (pass `--store-no-raw-headers` to omit them). When appending to an existing store via `--write-store` with `--window-size` omitted, GLobster automatically pins the Micro-Window size to the existing store's native tile size.
 
 ### Exporting Per-Sample gVCFs from a `.glst` Store (`--write-gvcfs`)
 
@@ -82,11 +109,11 @@ globster \
 ## Variant Normalization, `PL` Projection & Output Schema
 
 - **DeepVariant `1.10+` & Legacy gVCFs:** Supports both `GT:GQ:MIN_DP:MED_DP:PL` and `GT:GQ:MIN_DP:PL` reference blocks, mapping `MED_DP` to `FORMAT/DP` on `RefBlock`s when present (while preserving `MIN_DP` in `FORMAT/MIN_DP`), preserving non-zero `PL[0]` and `GQ` on `./.` `<*>` reference blocks, and zeroing `PL` on `./.` variant records whose alleles map solely to `<*>`.
-- **`<*>` `PL` Projection & Normalization:** Projects sample-local diploid and haploid `PL` vectors (`[REF, ALT_1, ..., ALT_m, <*>]`) into the unified cohort allele space `[REF, ALT_1, ..., ALT_K]` via colexicographical indexing (supporting up to 65,533 alternate alleles per site). Uncalled `ALT` alleles are pruned and preserved in `INFO/UNCALLED`, shared right-suffixes are trimmed, mixed SNPs/indels normalize via local `REF` extension without an external FASTA, and spanning deletions (`*`) are projected across overlapping downstream sites and window boundaries.
+- **`<*>` `PL` Projection & Normalization:** Projects sample-local diploid and haploid `PL` vectors (`[REF, ALT_1, ..., ALT_m, <*>]`) into the unified cohort allele space `[REF, ALT_1, ..., ALT_K]` via colexicographical indexing (supporting up to 65,533 alternate alleles per site). Uncalled `ALT` alleles are pruned and preserved in `INFO/UNCALLED`, shared right-suffixes are trimmed, mixed SNPs/indels normalize via local `REF` extension without an external FASTA, and spanning deletions (`*`) are projected across overlapping downstream sites and window boundaries (including converting hemizygous `1/1` calls under `0/1` upstream deletions to `1/*`, or masking deletion-overlapped samples without local calls to `./.` / `.` with `RNC` `--` / `-` when `--no-spanning-deletions` is enabled).
 - **Output Standards:** By default emits **VCF v4.2** (or **BCF v2.2**) with dense `FORMAT/AD`, `VAF`, and `PL` for broad downstream tool compatibility (`GATK`/`htsjdk`, `vcftools`, `bcftools`, `PLINK2`, evaluators). Passing `--local-alleles` explicitly switches output to **VCF v4.5** (`##fileformat=VCFv4.5`) Local Alleles (`FORMAT/LAA`, `LAD`, `LVAF`, `LPL` with `Number=.`/`LR`/`LA`/`LG`), projecting `LPL` directly per sample without quadratic $O(K^2)$ expansion on high-multiallelic sites (and supporting `--pVCF` reads/updates in both same-mode and dense <-> local cross-mode; requires VCF v4.5-aware downstream tools such as `bcftools 1.20+`, `htslib`/`pysam`, or `PLINK2`). Explicit first-allele `GT` phasing bits and within-sample `FORMAT/PS` consistency are enforced in both modes.
   - **`ID`:** Configurable via `--id-mode` (`allele` default: right-trimmed `<CHROM>_<POS>_<REF>_<ALT>` joined by `;` on multiallelic sites; `none` for `.`; `hash` for deterministic `v_<20 base36>` IDs; `sequential` for 1-based integers `1, 2, 3, ...`)
   - **`FILTER`:** `PASS`, `RefCall`, `LowQual`, `LowDP`, `LowCallRate`, `Homopolymer`
-  - **`INFO`:** `DP`, `NS`, `AN`, `AC`, `AF`, `AQ`, `UNCALLED`; plus opt-in `--info` tags (`MAF`, `F_MISSING`, `AC_Hom`, `AC_Het`, `AC_Hemi`, `HWE`, `ExcHet`, `AB`, `PASS_AC`, `HP`)
+  - **`INFO`:** `DP`, `NS`, `AN`, `AC`, `AF`, `AQ`, `UNCALLED`; plus opt-in `--info` tags (`MAF`, `F_MISSING`, `AC_Hom`, `AC_Het`, `AC_Hemi`, per-ALT `Number=A` `HWE` and `ExcHet`, `AB`, `PASS_AC`, `HP`)
   - **`FORMAT`:** `GT`, `GQ`, `DP`, `MIN_DP`, `AD`, `VAF`, `PL` (or `LAA`, `LAD`, `LVAF`, `LPL` under `--local-alleles`), `FT`, `PS` (emitted on sites with phased calls), and opt-in `RNC` (`--rnc`, `Number=1,Type=String`, emitted only on sites with at least one missing-allele reason: `I` = uncalled input with `DP > 0`, `D` = `DP=0` or masked by `--min-sample-dp`, `Q` = masked by `--min-sample-gq`, `M` = missing locus coverage, `P` = partial multi-base `REF` span coverage, `-` = unrepresentable spanning deletion, `L` = lost unrepresented allele, `C` = ploidy/overlapping variant conflict, `Z` = zero effective ploidy, `.` = called)
   - **Provenance Headers:** Always emits `##GLobster_version` and `##GLobster_config`. Input `##DeepVariant_*` and `##reference` headers are emitted at top level when identical across all samples, or deduplicated into compact `##GLobster_input_profile` summary lines when cohorts are heterogeneous (preserved across `--pVCF` updates).
 

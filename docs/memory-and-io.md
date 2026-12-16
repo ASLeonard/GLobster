@@ -97,3 +97,11 @@ For whole-genome merges without out-of-order `-r` targets, `--io-mode auto` sele
   - On clusters with `1 MiB` progressive Lustre stripes, the default `4 MiB` sequential read block (`--read-buffer-kb 4096 --read-ahead-blocks 1`) captures high per-RPC bandwidth while keeping ring memory bounded (`8 MiB/sample`, `~8.5 GiB` at 1,087 samples).
   - On tighter `<= 32–48 GiB` nodes or multi-thousand sample cohorts, pass `--memory-budget <SIZE|auto>` (or `--read-buffer-kb 2048 --read-ahead-blocks 1`) to step ring allocations down automatically.
   - For dedicated future input gVCF directories on Lustre, flat single-stripe `4 MiB` (`lfs setstripe -c 1 -S 4M`) avoids splitting `4 MiB` reads across 2 OSTs past `1 GiB`; keep output directories on default progressive PFL striping so large cohort `.bcf`/`.vcf.gz` files widen across multiple OSTs automatically.
+
+---
+
+## 5. `.glst` Binary Store & `--pVCF` Memory/I/O
+
+- **Single-File `ornatus` v1 Tile Layout:** `--write-store` packs samples in `--store-batch-size` groups (`256` default) per Micro-Window tile compressed with `sirocco` DEFLATE level `2` (`--store-compression-level`), embedding the master tile directory at EOF (or in `<store>.glidx` with `--store-external-index`). When appending to an existing `.glst` store via `--write-store` and omitting `--window-size`, GLobster pins the window size to the existing store's tile size.
+- **Store Ingest, Prefetch & Async Writer Pools:** Reading from `--store` runs on an isolated store ingest pool with coalesced tile reads and multi-window prefetching (prefetch depth `4` by default, scaling to `2` under `--memory-budget < 16 GiB` and `1` under `< 8 GiB`). Writing via `--write-store` uses a dedicated async background writer queue (depth `6` by default, scaling to `2` under `--memory-budget < 16 GiB`) and issues Linux `posix_fadvise(POSIX_FADV_DONTNEED)` cache eviction across large `.glst` reads and writes.
+- **Bounded-Memory & Parallel `--pVCF` Updates:** Incremental `--pVCF` updates split Macro-Regions into sub-regions sized to `--memory-budget` (falling back to `--store` or `.tbi`/`.csi` lookups only on dirty windows), reuse open file handles/headers across sub-regions, and decode base pVCF records in parallel.

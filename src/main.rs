@@ -108,7 +108,7 @@ struct Cli {
     #[arg(short = 'L', long = "file-list", value_name = "FILE")]
     file_list: Option<PathBuf>,
 
-    /// Output population VCF/BCF file path (`.vcf.gz` / `.bgz` for BGZF-compressed VCF, `.bcf` for BCF2, `.vcf` for uncompressed).
+    /// Output population VCF/BCF file path (`.vcf.gz` / `.bgz` for BGZF-compressed VCF, `.bcf` for BCF2; pass `--compression-level 0` for uncompressed BGZF).
     #[arg(short = 'o', long = "output", value_name = "PATH", required_unless_present = "write_gvcfs")]
     output: Option<PathBuf>,
 

@@ -29,7 +29,7 @@ use crate::unifier::{UnifiedSite, UnifiedWindow};
 /// Output file format for the merged population dataset, auto-detected from the file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
-    /// BGZF-compressed VCF v4.5 text (`.vcf.gz` / `.bgz`).
+    /// BGZF-compressed VCF v4.2 / v4.5 text (`.vcf.gz` / `.bgz`).
     VcfBgzf,
     /// BGZF-compressed binary BCF v2.2 (`.bcf`).
     Bcf,
@@ -3215,7 +3215,12 @@ mod tests {
             let pos = usize::from(rec_buf.variant_start().unwrap());
             let qual = rec_buf.quality_score().unwrap();
             let ref_bases = rec_buf.reference_bases().to_string();
-            let alt_bases = rec_buf.alternate_bases().as_ref().to_vec();
+            let alt_bases: Vec<String> = rec_buf
+                .alternate_bases()
+                .as_ref()
+                .iter()
+                .map(|a| a.clone().unwrap_or_else(|| ".".to_string()))
+                .collect();
             decoded_records.push((chrom, pos, qual, ref_bases, alt_bases));
         }
         assert_eq!(

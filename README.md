@@ -8,14 +8,15 @@
 
 Fast, clean-room Rust merger for indexed **DeepVariant gVCFs** (`.g.vcf.gz`) into squared-off **VCF v4.2 (default) / VCF v4.5 (`--local-alleles`) / BCF v2.2** cohorts at 1,000+ whole-genome scale.
 
-> **v0.8.0:** See [CHANGELOG.md](CHANGELOG.md) for release notes and recent performance updates.
+> **v0.9.0:** See [CHANGELOG.md](CHANGELOG.md) for release notes and recent performance updates.
 
 ## Highlights
 
 - **Exact `<*>` `PL` Projection & Normalization:** Colexicographical diploid/haploid `PL` projection, `INFO/UNCALLED` pruning, spanning deletions (`*`), and FASTA-free allele normalization (`DeepVariant 1.10+` and legacy gVCFs).
 - **Streaming I/O & Dedicated Ingest Pool:** Zero-seek ring prefetching with fixed `min(threads, samples)` readers by default (opt-in `--adaptive-io`), dedicated ingest Rayon pool decoupled from genotyping/encoding, `sirocco` BGZF compression & decompression, single-pass SWAR parsing, and columnar genotyping.
 - **Throughput-First with Opt-In Memory Budgets:** Uses fast `100 kb` windows and `4 MiB × 1` read rings by default, or scales windows, batch width, and read rings to fit `--memory-budget <SIZE|auto>`.
-- **Incremental `N+M` Updates (`--pVCF`):** Updates existing cohorts in $O(M)$ time via sparse index lookups or fast pVCF-only merging.
+- **Lossless `.glst` Binary Store & gVCF Export (`--write-store`, `--store`, `--write-gvcfs`):** Archives cohort reference blocks, variants, provenance, and raw headers into a single-file `ornatus` v1 `.glst` store for fast re-merging, region subsetting, store appending, and on-demand per-sample `.g.vcf.gz` reconstruction (`--write-gvcfs`).
+- **Incremental `N+M` Updates (`--pVCF`):** Updates existing cohorts in $O(M)$ time via sparse `.tbi`/`.csi` index lookups, `--store`-backed sparse lookups without retaining thousands of raw `.g.vcf.gz` files, or fast pVCF-only merging.
 - **Strict Explicit Ploidy:** Supports `--sex-map`/`--ped`, `--par-bed`, and `--haploid-contigs` without hidden genome-build or `chrM` assumptions.
 - **Masking, Provenance & Rich Annotations:** Opt-in `--min-sample-dp`/`--min-sample-gq` genotype masking, conditional `FORMAT/RNC` no-call reason codes (`--rnc`), opt-in population `INFO` annotations (`--info`), `--local-alleles` VCF v4.5 `LAA`/`LAD`/`LVAF`/`LPL` encoding (supporting up to 65,533 cohort `ALT` alleles without quadratic `PL` blowup), and heterogeneity-safe DeepVariant caller provenance headers.
 
@@ -25,10 +26,16 @@ Fast, clean-room Rust merger for indexed **DeepVariant gVCFs** (`.g.vcf.gz`) int
 cargo build --release
 
 # Merge indexed DeepVariant gVCFs into a BCF2 cohort (+ .csi index)
-globster -L gvcfs.txt -t 32 -o cohort.bcf
+# and optionally archive into a single-file .glst store
+globster -L gvcfs.txt -t 32 --write-store cohort.glst -o cohort.bcf
 
-# Incremental N+M update from an existing pVCF
-globster --pVCF cohort_N.bcf -L all_N_plus_M_gvcfs.txt -t 32 -o cohort_N_plus_M.bcf
+# Store-backed incremental N+M update (appends new samples into cohort.glst)
+globster --pVCF cohort_N.bcf --store cohort.glst -L new_M_gvcfs.txt \
+  --write-store cohort.glst -t 32 -o cohort_N_plus_M.bcf
+
+# Re-merge a region or export per-sample .g.vcf.gz files from a .glst store
+globster --store cohort.glst -r chr20 --local-alleles -o chr20.bcf
+globster --store cohort.glst --write-gvcfs exported_gvcfs/ --fasta ref.fa --samples S1,S2
 ```
 
 ## Documentation
