@@ -1,66 +1,16 @@
+mod common;
+
 use std::fs::{self, File};
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::process::{Command, Output};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+use common::{run_globster, run_globster_expect_err, write_indexed_gvcf_from_str};
 use globster::writer::compress_bgzf_chunk_with_level;
 use noodles::bgzf;
 use noodles::core::Region;
-use noodles::csi;
-use noodles::tabix;
 use noodles::vcf;
 use tempfile::tempdir;
-
-fn write_indexed_gvcf_from_str(vcf_gz_path: &Path, vcf_text: &str) -> Result<()> {
-    use noodles::core::Position;
-    use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
-
-    let file = File::create(vcf_gz_path)
-        .with_context(|| format!("failed to create {}", vcf_gz_path.display()))?;
-    let mut writer = bgzf::io::Writer::new(file);
-    let mut indexer = tabix::index::Indexer::default();
-    indexer.set_header(csi::binning_index::index::header::Builder::vcf().build());
-
-    for raw_line in vcf_text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        let start_vpos = writer.virtual_position();
-        writer.write_all(line.as_bytes())?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-        let end_vpos = writer.virtual_position();
-
-        if !line.starts_with('#') {
-            let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() >= 8 {
-                let chrom = fields[0];
-                let pos: usize = fields[1].parse()?;
-                let ref_len = fields[3].len();
-                let mut end_pos = pos + ref_len.saturating_sub(1);
-                for token in fields[7].split(';') {
-                    if let Some(end_str) = token.strip_prefix("END=")
-                        && let Ok(parsed_end) = end_str.parse::<usize>()
-                    {
-                        end_pos = end_pos.max(parsed_end);
-                    }
-                }
-                let start_p = Position::try_from(pos)?;
-                let end_p = Position::try_from(end_pos)?;
-                indexer.add_record(chrom, start_p, end_p, Chunk::new(start_vpos, end_vpos))?;
-            }
-        }
-    }
-
-    writer.finish()?;
-    let index = indexer.build();
-    let mut tbi_os = vcf_gz_path.as_os_str().to_os_string();
-    tbi_os.push(".tbi");
-    tabix::fs::write(Path::new(&tbi_os), &index)?;
-    Ok(())
-}
 
 fn build_synthetic_fasta_seqs() -> (String, String, String) {
     let bases = *b"ACGT";
@@ -92,7 +42,7 @@ fn build_synthetic_fasta_seqs() -> (String, String, String) {
 fn write_plain_fasta_and_fai(dir: &Path) -> Result<(std::path::PathBuf, String, String, String)> {
     let (chr1, chr2, chrx) = build_synthetic_fasta_seqs();
     let fa_path = dir.join("ref.fa");
-    let fai_path = dir.path_buf_join("ref.fa.fai");
+    let fai_path = dir.join("ref.fa.fai");
 
     let mut fa_bytes = Vec::new();
     let mut fai_str = String::new();
@@ -110,83 +60,39 @@ fn write_plain_fasta_and_fai(dir: &Path) -> Result<(std::path::PathBuf, String, 
     Ok((fa_path, chr1, chr2, chrx))
 }
 
-trait PathExtHelper {
-    fn path_buf_join(&self, name: &str) -> std::path::PathBuf;
-}
-
-impl PathExtHelper for Path {
-    fn path_buf_join(&self, name: &str) -> std::path::PathBuf {
-        self.join(name)
+fn read_vcf_lines(path: &Path, header_only: bool) -> Result<Vec<String>> {
+    let f = File::open(path)?;
+    let mut reader = bgzf::io::Reader::new(f);
+    let mut lines = Vec::new();
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        if reader.read_line(&mut buf)? == 0 {
+            break;
+        }
+        let trimmed = buf.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if header_only {
+                lines.push(trimmed.to_string());
+            }
+        } else if header_only {
+            break;
+        } else {
+            lines.push(trimmed.to_string());
+        }
     }
-}
-
-fn run_globster(args: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_globster"))
-        .args(args)
-        .output()
-        .expect("failed to execute globster binary");
-    assert!(
-        output.status.success(),
-        "globster {:?} failed with status {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-        args,
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
-}
-
-fn run_globster_expect_err(args: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_globster"))
-        .args(args)
-        .output()
-        .expect("failed to execute globster binary");
-    assert!(
-        !output.status.success(),
-        "expected globster {:?} to fail, but it succeeded",
-        args
-    );
-    output
+    Ok(lines)
 }
 
 fn read_vcf_data_lines(path: &Path) -> Result<Vec<String>> {
-    let f = File::open(path)?;
-    let mut reader = bgzf::io::Reader::new(f);
-    let mut lines = Vec::new();
-    let mut buf = String::new();
-    loop {
-        buf.clear();
-        let n = reader.read_line(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = buf.trim_end_matches(&['\r', '\n'][..]);
-        if !trimmed.starts_with('#') && !trimmed.is_empty() {
-            lines.push(trimmed.to_string());
-        }
-    }
-    Ok(lines)
+    read_vcf_lines(path, false)
 }
 
 fn read_vcf_header_lines(path: &Path) -> Result<Vec<String>> {
-    let f = File::open(path)?;
-    let mut reader = bgzf::io::Reader::new(f);
-    let mut lines = Vec::new();
-    let mut buf = String::new();
-    loop {
-        buf.clear();
-        let n = reader.read_line(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = buf.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.starts_with('#') {
-            lines.push(trimmed.to_string());
-        } else {
-            break;
-        }
-    }
-    Ok(lines)
+    read_vcf_lines(path, true)
 }
 
 fn make_sample_gvcfs(chr1: &str, chr2: &str, chrx: &str) -> (String, String, String) {
@@ -592,7 +498,11 @@ fn test_export_gvcf_error_cases() -> Result<()> {
         mismatch_fa.to_str().unwrap(),
     ]);
     assert!(String::from_utf8_lossy(&err_len.stderr).contains("length mismatch"));
-    assert!(!mismatch_dir.join("S1.g.vcf.gz").exists());
+    assert!(
+        !mismatch_dir.exists(),
+        "failed FASTA validation should not leave behind {}",
+        mismatch_dir.display()
+    );
 
     // Conflicting merge flag
     run_globster_expect_err(&[
@@ -666,5 +576,66 @@ fn test_export_gvcf_without_fasta_warns_uses_ref_n_and_remerges_identically() ->
         read_vcf_data_lines(&remerged_pvcf)?
     );
 
+    Ok(())
+}
+
+#[test]
+fn test_export_backfills_missing_contig_lengths_and_overlapped_refblock_target_base() -> Result<()> {
+    let dir = tempdir()?;
+    let (fa_path, chr1, chr2, chrx) = write_plain_fasta_and_fai(dir.path())?;
+    let (s1_txt, _, _) = make_sample_gvcfs(&chr1, &chr2, &chrx);
+    // Strip `,length=...` from ##contig lines to simulate a header without contig lengths.
+    let s1_nolen = s1_txt
+        .replace("##contig=<ID=chr1,length=3000>", "##contig=<ID=chr1>")
+        .replace("##contig=<ID=chr2,length=2500>", "##contig=<ID=chr2>")
+        .replace("##contig=<ID=chrX,length=2000>", "##contig=<ID=chrX>");
+    let g1 = dir.path().join("S1.g.vcf.gz");
+    write_indexed_gvcf_from_str(&g1, &s1_nolen)?;
+
+    let store_path = dir.path().join("nolen_noraw.glst");
+    let pvcf_path = dir.path().join("pvcf.vcf.gz");
+    run_globster(&[
+        g1.to_str().unwrap(),
+        "--window-size",
+        "1000",
+        "--store-no-raw-headers",
+        "--write-store",
+        store_path.to_str().unwrap(),
+        "-o",
+        pvcf_path.to_str().unwrap(),
+    ]);
+
+    // Target `-r chr1:600-1400` lies strictly inside S1's `chr1:501..=1499` RefBlock (rb.start=501 < region.start=600)
+    // AND S1's chr1 was missing length in the store:
+    // 1. Synthesized header should carry FASTA-backfilled lengths (`##contig=<ID=chr1,length=3000>`).
+    // 2. Emitted RefBlock should keep exact FASTA base at rb.start = 501 despite tight region fetch.
+    let out_dir = dir.path().join("exported_backfill");
+    run_globster(&[
+        "--store",
+        store_path.to_str().unwrap(),
+        "--write-gvcfs",
+        out_dir.to_str().unwrap(),
+        "--fasta",
+        fa_path.to_str().unwrap(),
+        "-r",
+        "chr1:600-1400",
+    ]);
+
+    let exported = out_dir.join("S1.g.vcf.gz");
+    let hdr = read_vcf_header_lines(&exported)?;
+    assert!(
+        hdr.iter().any(|l| l == "##contig=<ID=chr1,length=3000>"),
+        "expected FASTA-backfilled contig length in synthesized header: {hdr:#?}"
+    );
+    let data = read_vcf_data_lines(&exported)?;
+    assert_eq!(data.len(), 1);
+    assert!(
+        data[0].starts_with(&format!(
+            "chr1\t501\t.\t{}\t<*>\t0\t.\tEND=1499\t",
+            chr1.as_bytes()[500] as char
+        )),
+        "unexpected RefBlock REF base or span for overlapped -r target: {}",
+        data[0]
+    );
     Ok(())
 }

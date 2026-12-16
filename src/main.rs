@@ -298,6 +298,17 @@ struct Cli {
     samples_file: Option<PathBuf>,
 }
 
+fn read_nonempty_lines(path: &Path, flag_name: &str) -> Result<Vec<String>> {
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("failed to read {flag_name} {}", path.display()))?;
+    Ok(content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
 fn collect_export_samples(cli: &Cli) -> Result<Option<Vec<String>>> {
     if cli.samples.is_none() && cli.samples_file.is_none() {
         return Ok(None);
@@ -318,17 +329,11 @@ fn collect_export_samples(cli: &Cli) -> Result<Option<Vec<String>>> {
         }
     }
     if let Some(path) = &cli.samples_file {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("failed to read --samples-file {}", path.display()))?;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if !seen.insert(trimmed.to_string()) {
+        for trimmed in read_nonempty_lines(path, "--samples-file")? {
+            if !seen.insert(trimmed.clone()) {
                 bail!("duplicate sample name '{trimmed}' in --samples / --samples-file");
             }
-            names.push(trimmed.to_string());
+            names.push(trimmed);
         }
     }
     if names.is_empty() {
@@ -368,11 +373,33 @@ fn validate_cli_mode(cli: &Cli) -> Result<()> {
             || cli.rnc
             || !cli.info.eq_ignore_ascii_case("NONE")
             || cli.local_alleles
+            || cli.id_mode != CliVariantIdMode::Allele
         {
             bail!("merge genotyping/filtering flags cannot be used with --write-gvcfs");
         }
-        if cli.store_no_raw_headers || cli.store_external_index {
-            bail!("--store-no-raw-headers and --store-external-index only apply when writing a .glst store");
+        if cli.window_size.is_some() {
+            bail!(
+                "--window-size cannot be used with --write-gvcfs (export reads the .glst store's native tile size)"
+            );
+        }
+        if cli.io_mode != CliIoMode::Auto
+            || cli.read_buffer_kb.is_some()
+            || cli.adaptive_io
+            || cli.no_adaptive_io
+            || cli.read_ahead_blocks.is_some()
+        {
+            bail!(
+                "gVCF streaming I/O flags (--io-mode, --read-buffer-kb, --adaptive-io, --no-adaptive-io, --read-ahead-blocks) cannot be used with --write-gvcfs"
+            );
+        }
+        if cli.store_no_raw_headers
+            || cli.store_external_index
+            || cli.store_batch_size != DEFAULT_STORE_BATCH_SIZE
+            || cli.store_compression_level != DEFAULT_STORE_COMPRESSION_LEVEL
+        {
+            bail!(
+                "store creation flags (--store-batch-size, --store-compression-level, --store-no-raw-headers, --store-external-index) only apply when writing a .glst store"
+            );
         }
     } else {
         if cli.fasta.is_some() {
@@ -391,13 +418,8 @@ fn validate_cli_mode(cli: &Cli) -> Result<()> {
 fn collect_input_paths(cli: &Cli) -> Result<Vec<PathBuf>> {
     let mut paths = cli.inputs.clone();
     if let Some(list_path) = &cli.file_list {
-        let content = fs::read_to_string(list_path)
-            .with_context(|| format!("failed to read --file-list {}", list_path.display()))?;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                paths.push(PathBuf::from(trimmed));
-            }
+        for line in read_nonempty_lines(list_path, "--file-list")? {
+            paths.push(PathBuf::from(line));
         }
     }
     if paths.is_empty() && cli.store.is_none() {
@@ -1250,6 +1272,24 @@ mod tests {
             "S1",
         ]);
         assert!(validate_cli_mode(&cli_merge_with_samples).is_err());
+
+        for extra_flags in [
+            vec!["--window-size", "50000"],
+            vec!["--id-mode", "none"],
+            vec!["--io-mode", "stream"],
+            vec!["--read-buffer-kb", "128"],
+            vec!["--adaptive-io"],
+            vec!["--store-batch-size", "64"],
+            vec!["--store-compression-level", "5"],
+        ] {
+            let mut argv = vec!["globster", "--store", "cohort.glst", "--write-gvcfs", "out_gvcfs"];
+            argv.extend_from_slice(&extra_flags);
+            let cli_bad = Cli::parse_from(argv);
+            assert!(
+                validate_cli_mode(&cli_bad).is_err(),
+                "expected {extra_flags:?} to be rejected with --write-gvcfs"
+            );
+        }
 
         Ok(())
     }

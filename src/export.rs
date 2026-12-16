@@ -19,13 +19,20 @@ use crate::schema::{
 };
 use crate::store::StoreReader;
 use crate::writer::{
-    CohortVcfWriter, EncodedWindowChunk, OutputIndexFormat, bgzf_compression_level,
+    CohortVcfWriter, EncodedWindowChunk, OutputIndexFormat, RecordBgzfSink, bgzf_compression_level,
     encode_vcf_bgzf_stream_with_index,
 };
 
 const DEFAULT_FLUSH_TILE_STRIDE: usize = 16;
 const EXPORT_WRITER_BUF_BYTES: usize = 256 * 1024;
 const SINGLE_SAMPLE_SLICE_MIN_RECORDS: usize = 1024;
+
+const HEADER_FILTER_LOWQUAL: &[u8] =
+    b"##FILTER=<ID=LowQual,Description=\"Confidence in this variant being real is below calling threshold.\">\n";
+const HEADER_FORMAT_VAF: &[u8] =
+    b"##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"Variant allele fractions.\">\n";
+const HEADER_ALT_STAR: &[u8] =
+    b"##ALT=<ID=*,Description=\"Represents allele(s) other than observed.\">\n";
 
 /// Configuration for exporting per-sample `.g.vcf.gz` files from a `.glst` store.
 #[derive(Debug, Clone)]
@@ -264,12 +271,15 @@ impl IndexedFasta {
 fn read_plain_exact(file: &File, offset: u64, mut buf: &mut [u8]) -> Result<()> {
     let mut cur = offset;
     while !buf.is_empty() {
-        let n = file.read_at(buf, cur)?;
-        if n == 0 {
-            bail!("unexpected EOF reading FASTA at offset {cur}");
+        match file.read_at(buf, cur) {
+            Ok(0) => bail!("unexpected EOF reading FASTA at offset {cur}"),
+            Ok(n) => {
+                cur += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
         }
-        cur += n as u64;
-        buf = &mut buf[n..];
     }
     Ok(())
 }
@@ -318,19 +328,13 @@ fn format_raw_vcf_header_lines(lines: &[String], sample_name: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(lines.iter().map(|l| l.len() + 1).sum::<usize>() + 256);
     let append_missing_tags = |buf: &mut Vec<u8>| {
         if !has_lowqual {
-            buf.extend_from_slice(
-                b"##FILTER=<ID=LowQual,Description=\"Confidence in this variant being real is below calling threshold.\">\n",
-            );
+            buf.extend_from_slice(HEADER_FILTER_LOWQUAL);
         }
         if !has_vaf {
-            buf.extend_from_slice(
-                b"##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"Variant allele fractions.\">\n",
-            );
+            buf.extend_from_slice(HEADER_FORMAT_VAF);
         }
         if !has_star_alt {
-            buf.extend_from_slice(
-                b"##ALT=<ID=*,Description=\"Represents allele(s) other than observed.\">\n",
-            );
+            buf.extend_from_slice(HEADER_ALT_STAR);
         }
     };
 
@@ -352,6 +356,7 @@ fn format_raw_vcf_header_lines(lines: &[String], sample_name: &str) -> Vec<u8> {
 
 fn build_sample_vcf_header(
     store: &StoreReader,
+    header_contigs: &[ContigInfo],
     global_sample_idx: usize,
     sample_name: &str,
 ) -> (Vec<u8>, RefFormatStyle) {
@@ -362,7 +367,7 @@ fn build_sample_vcf_header(
     }
 
     let prov = &store.sample_provenance()[global_sample_idx];
-    let bytes = format_synthesized_gvcf_header(store.contigs(), prov, sample_name);
+    let bytes = format_synthesized_gvcf_header(header_contigs, prov, sample_name);
     (bytes, RefFormatStyle::MinDp)
 }
 
@@ -382,20 +387,24 @@ fn format_synthesized_gvcf_header(
     }
     out.extend_from_slice(
         b"##FILTER=<ID=PASS,Description=\"All filters passed\">\n\
-          ##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference.\">\n\
-          ##FILTER=<ID=LowQual,Description=\"Confidence in this variant being real is below calling threshold.\">\n\
-          ##FILTER=<ID=NoCall,Description=\"Site has depth=0 resulting in no call.\">\n\
+          ##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference.\">\n",
+    );
+    out.extend_from_slice(HEADER_FILTER_LOWQUAL);
+    out.extend_from_slice(
+        b"##FILTER=<ID=NoCall,Description=\"Site has depth=0 resulting in no call.\">\n\
           ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position (for use with symbolic alleles)\">\n\
           ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
           ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Conditional genotype quality\">\n\
           ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read depth\">\n\
           ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Minimum DP observed within the GVCF block\">\n\
-          ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Read depth for each allele\">\n\
-          ##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"Variant allele fractions.\">\n\
-          ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred-scaled genotype likelihoods rounded to the closest integer\">\n\
-          ##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set\">\n\
-          ##ALT=<ID=*,Description=\"Represents allele(s) other than observed.\">\n",
+          ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Read depth for each allele\">\n",
     );
+    out.extend_from_slice(HEADER_FORMAT_VAF);
+    out.extend_from_slice(
+        b"##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred-scaled genotype likelihoods rounded to the closest integer\">\n\
+          ##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set\">\n",
+    );
+    out.extend_from_slice(HEADER_ALT_STAR);
     let mut itoa_buf = itoa::Buffer::new();
     for c in contigs {
         out.extend_from_slice(b"##contig=<ID=");
@@ -431,6 +440,16 @@ fn format_exact_f32(val: f32, ryu_buf: &mut ryu::Buffer, out: &mut Vec<u8>) {
 fn write_gt_allele(allele: GenotypeAllele, itoa_buf: &mut itoa::Buffer, out: &mut Vec<u8>) {
     if let Some(idx) = allele.index() {
         out.extend_from_slice(itoa_buf.format(idx).as_bytes());
+    } else {
+        out.push(b'.');
+    }
+}
+
+#[inline]
+fn write_opt_gq(rb: &RefBlock, itoa_buf: &mut itoa::Buffer, out: &mut Vec<u8>) {
+    out.push(b':');
+    if rb.has_gq() {
+        out.extend_from_slice(itoa_buf.format(rb.gq).as_bytes());
     } else {
         out.push(b'.');
     }
@@ -487,37 +506,20 @@ pub fn format_ref_block_line(
     }
 
     // Tag values matching the selected FORMAT schema
-    if style == RefFormatStyle::MedDp && has_distinct_dp {
-        out.push(b':');
-        if rb.has_gq() {
-            out.extend_from_slice(itoa_buf.format(rb.gq).as_bytes());
-        } else {
-            out.push(b'.');
-        }
-        out.push(b':');
-        out.extend_from_slice(itoa_buf.format(rb.min_dp).as_bytes());
+    if style == RefFormatStyle::MinDp && has_distinct_dp {
         out.push(b':');
         out.extend_from_slice(itoa_buf.format(rb.dp).as_bytes());
-    } else if has_distinct_dp {
-        out.push(b':');
-        out.extend_from_slice(itoa_buf.format(rb.dp).as_bytes());
-        out.push(b':');
-        if rb.has_gq() {
-            out.extend_from_slice(itoa_buf.format(rb.gq).as_bytes());
-        } else {
-            out.push(b'.');
-        }
+        write_opt_gq(rb, itoa_buf, out);
         out.push(b':');
         out.extend_from_slice(itoa_buf.format(rb.min_dp).as_bytes());
     } else {
-        out.push(b':');
-        if rb.has_gq() {
-            out.extend_from_slice(itoa_buf.format(rb.gq).as_bytes());
-        } else {
-            out.push(b'.');
-        }
+        write_opt_gq(rb, itoa_buf, out);
         out.push(b':');
         out.extend_from_slice(itoa_buf.format(rb.min_dp).as_bytes());
+        if style == RefFormatStyle::MedDp && has_distinct_dp {
+            out.push(b':');
+            out.extend_from_slice(itoa_buf.format(rb.dp).as_bytes());
+        }
     }
 
     // PL
@@ -644,6 +646,26 @@ struct SampleContigState {
     active_spanning: Vec<SpanningVariantKey>,
 }
 
+impl SampleContigState {
+    #[inline]
+    fn contains_spanning(&self, v: &VariantRecord) -> bool {
+        self.active_spanning
+            .iter()
+            .any(|(p, r, a)| *p == v.pos && *r == v.ref_allele && *a == v.alt_alleles)
+    }
+
+    #[inline]
+    fn track_spanning(&mut self, v: &VariantRecord, tile_start: u32) {
+        self.active_spanning
+            .retain(|(p, r, _)| p.saturating_add((r.len() as u32).saturating_sub(1)) >= tile_start);
+        if !self.contains_spanning(v) {
+            self.active_spanning
+                .push((v.pos, v.ref_allele.clone(), v.alt_alleles.clone()));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum ExportRecordRef<'a> {
     Ref(RefBlock, u8),
     Var(&'a VariantRecord),
@@ -704,12 +726,7 @@ where
         loop {
             while v_idx < vars.len() {
                 let v = &vars[v_idx];
-                if v.pos < tile_start
-                    && state
-                        .active_spanning
-                        .iter()
-                        .any(|(p, r, a)| *p == v.pos && *r == v.ref_allele && *a == v.alt_alleles)
-                {
+                if v.pos < tile_start && state.contains_spanning(v) {
                     v_idx += 1;
                 } else {
                     break;
@@ -742,20 +759,7 @@ where
                 let v = &vars[v_idx];
                 v_idx += 1;
                 if v.end_pos() > tile_end {
-                    state.active_spanning.retain(|(p, r, _)| {
-                        p.saturating_add((r.len() as u32).saturating_sub(1)) >= tile_start
-                    });
-                    if !state
-                        .active_spanning
-                        .iter()
-                        .any(|(p, r, a)| *p == v.pos && *r == v.ref_allele && *a == v.alt_alleles)
-                    {
-                        state.active_spanning.push((
-                            v.pos,
-                            v.ref_allele.clone(),
-                            v.alt_alleles.clone(),
-                        ));
-                    }
+                    state.track_spanning(v, tile_start);
                 }
                 if let Some((prev, prev_base)) = state.pending_ref.take() {
                     on_record(ExportRecordRef::Ref(prev, prev_base))?;
@@ -817,6 +821,34 @@ fn flush_pending_refs(
     Ok(flushed.into_iter().sum())
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn emit_export_record(
+    sink: &mut RecordBgzfSink<'_>,
+    contig_name: &str,
+    item: ExportRecordRef<'_>,
+    style: RefFormatStyle,
+    itoa_buf: &mut itoa::Buffer,
+    ryu_buf: &mut ryu::Buffer,
+    rb_count: &mut u64,
+    var_count: &mut u64,
+) -> Result<()> {
+    match item {
+        ExportRecordRef::Ref(rb, base) => {
+            *rb_count += 1;
+            sink.emit(rb.start, rb.end, |line| {
+                format_ref_block_line(contig_name, &rb, base, style, itoa_buf, line);
+            })
+        }
+        ExportRecordRef::Var(v) => {
+            *var_count += 1;
+            sink.emit(v.pos, v.end_pos(), |line| {
+                format_variant_record_line(contig_name, v, itoa_buf, ryu_buf, line);
+            })
+        }
+    }
+}
+
 fn encode_record_refs_slice(
     records: &[ExportRecordRef<'_>],
     contig_name: &str,
@@ -830,31 +862,48 @@ fn encode_record_refs_slice(
         encode_vcf_bgzf_stream_with_index(compression_level, records.len(), track_index, |sink| {
             let mut itoa_buf = itoa::Buffer::new();
             let mut ryu_buf = ryu::Buffer::new();
-            for item in records {
-                match item {
-                    ExportRecordRef::Ref(rb, base) => {
-                        rb_count += 1;
-                        sink.emit(rb.start, rb.end, |line| {
-                            format_ref_block_line(contig_name, rb, *base, style, &mut itoa_buf, line);
-                        })?;
-                    }
-                    ExportRecordRef::Var(v) => {
-                        var_count += 1;
-                        sink.emit(v.pos, v.end_pos(), |line| {
-                            format_variant_record_line(
-                                contig_name,
-                                v,
-                                &mut itoa_buf,
-                                &mut ryu_buf,
-                                line,
-                            );
-                        })?;
-                    }
-                }
+            for &item in records {
+                emit_export_record(
+                    sink,
+                    contig_name,
+                    item,
+                    style,
+                    &mut itoa_buf,
+                    &mut ryu_buf,
+                    &mut rb_count,
+                    &mut var_count,
+                )?;
             }
             Ok(records.len())
         })?;
     Ok((chunk, rb_count, var_count))
+}
+
+/// Computes the tight 1-based inclusive `[min_start, max_start]` FASTA slice needed for the
+/// `RefBlock` starts present in `tiles` within `[region_start, region_end]`.
+/// Returns `None` when `tiles` contain no `RefBlock`s starting inside `[region_start, region_end]`.
+fn compute_tile_ref_fetch_span(
+    tiles: &[(u32, Vec<PackedWindowBuffer>)],
+    region_start: u32,
+    region_end: u32,
+) -> Option<(u32, u32)> {
+    let mut min_start = u32::MAX;
+    let mut max_start = 0u32;
+    for (_, bufs) in tiles {
+        for buf in bufs {
+            for rb in &buf.ref_blocks {
+                if rb.start >= region_start && rb.start <= region_end {
+                    min_start = min_start.min(rb.start);
+                    max_start = max_start.max(rb.start);
+                }
+            }
+        }
+    }
+    if min_start <= max_start {
+        Some((min_start, max_start))
+    } else {
+        None
+    }
 }
 
 fn validate_sample_filename(sample_name: &str) -> Result<()> {
@@ -1002,16 +1051,9 @@ pub fn run_export_gvcf_pipeline(config: &ExportGvcfConfig) -> Result<ExportGvcfS
         validate_sample_filename(&store.sample_names()[idx])?;
     }
 
-    fs::create_dir_all(&config.output_dir).with_context(|| {
-        format!(
-            "failed creating export output directory {}",
-            config.output_dir.display()
-        )
-    })?;
-
-    // Resolve active contigs and verify FASTA coverage up front when --fasta is provided
-    let mut active_contigs: Vec<ContigInfo> = store
-        .contigs()
+    // Resolve active contigs and verify FASTA coverage up front (before creating output_dir or writers)
+    let mut header_contigs: Vec<ContigInfo> = store.contigs().to_vec();
+    let mut active_contigs: Vec<ContigInfo> = header_contigs
         .iter()
         .filter(|c| store.has_contig_data(&c.name))
         .filter(|c| {
@@ -1032,6 +1074,14 @@ pub fn run_export_gvcf_pipeline(config: &ExportGvcfConfig) -> Result<ExportGvcfS
                     fa_path.display()
                 )
             })?;
+            let fa_len_u32 = u32::try_from(fa_len).map_err(|_| {
+                anyhow!(
+                    "contig '{}' length {} bp in FASTA {} exceeds u32::MAX",
+                    contig.name,
+                    fa_len,
+                    fa_path.display()
+                )
+            })?;
             if let Some(store_len) = contig.length {
                 if fa_len != u64::from(store_len) {
                     bail!(
@@ -1043,16 +1093,24 @@ pub fn run_export_gvcf_pipeline(config: &ExportGvcfConfig) -> Result<ExportGvcfS
                     );
                 }
             } else {
-                contig.length = Some(fa_len.min(u64::from(u32::MAX)) as u32);
+                contig.length = Some(fa_len_u32);
+                if let Some(hc) = header_contigs.iter_mut().find(|c| c.name == contig.name) {
+                    hc.length = Some(fa_len_u32);
+                }
             }
         }
     }
 
+    fs::create_dir_all(&config.output_dir).with_context(|| {
+        format!(
+            "failed creating export output directory {}",
+            config.output_dir.display()
+        )
+    })?;
+
     // Auto-promote .tbi -> .csi if any header or FASTA-backfilled contig exceeds 512 Mb
-    let needs_csi = store
-        .contigs()
+    let needs_csi = header_contigs
         .iter()
-        .chain(active_contigs.iter())
         .any(|c| c.length.is_some_and(|l| l > crate::TABIX_MAX_CONTIG_LEN));
     let effective_index_format = match config.index_format {
         OutputIndexFormat::Tbi if needs_csi => OutputIndexFormat::Csi,
@@ -1072,7 +1130,7 @@ pub fn run_export_gvcf_pipeline(config: &ExportGvcfConfig) -> Result<ExportGvcfS
     let max_batch_selected = by_batch.iter().map(Vec::len).max().unwrap_or(1).max(1);
     let nofile_soft_limit = detect_nofile_soft_limit();
     let tuning = plan_export_tuning(
-        store.batch_size().min(max_batch_selected),
+        max_batch_selected,
         store.tile_size(),
         config.macro_region_size,
         config.memory_budget_bytes,
@@ -1133,11 +1191,11 @@ pub fn run_export_gvcf_pipeline(config: &ExportGvcfConfig) -> Result<ExportGvcfS
             for &global_idx in chunk {
                 let sample_name = &store.sample_names()[global_idx];
                 let (header_bytes, style) =
-                    build_sample_vcf_header(&store, global_idx, sample_name);
+                    build_sample_vcf_header(&store, &header_contigs, global_idx, sample_name);
                 let out_path = config.output_dir.join(format!("{sample_name}.g.vcf.gz"));
                 let writer = CohortVcfWriter::create_with_raw_vcf_header(
                     &out_path,
-                    store.contigs(),
+                    &header_contigs,
                     &header_bytes,
                     effective_index_format,
                     config.compression_level,
@@ -1175,11 +1233,12 @@ pub fn run_export_gvcf_pipeline(config: &ExportGvcfConfig) -> Result<ExportGvcfS
                     continue;
                 }
 
-                let fasta_slice = match &fasta {
-                    Some(fa) => {
-                        fa.fetch_region_upper(&region.contig_name, region.start, region.end)?
-                    }
-                    None => Vec::new(),
+                let (fasta_start, fasta_slice) = match (&fasta, compute_tile_ref_fetch_span(&tiles, region.start, region.end)) {
+                    (Some(fa), Some((fetch_start, fetch_end))) => (
+                        fetch_start,
+                        fa.fetch_region_upper(&region.contig_name, fetch_start, fetch_end)?,
+                    ),
+                    _ => (region.start, Vec::new()),
                 };
 
                 if chunk_len > 1 {
@@ -1215,37 +1274,20 @@ pub fn run_export_gvcf_pipeline(config: &ExportGvcfConfig) -> Result<ExportGvcfS
                                             tile_size,
                                             &region.contig_name,
                                             fasta.as_ref(),
-                                            region.start,
+                                            fasta_start,
                                             &fasta_slice,
                                             |item| {
                                                 total += 1;
-                                                match item {
-                                                    ExportRecordRef::Ref(rb, base) => {
-                                                        rb_n += 1;
-                                                        sink.emit(rb.start, rb.end, |line| {
-                                                            format_ref_block_line(
-                                                                &region.contig_name,
-                                                                &rb,
-                                                                base,
-                                                                styles[slot],
-                                                                &mut itoa_buf,
-                                                                line,
-                                                            );
-                                                        })
-                                                    }
-                                                    ExportRecordRef::Var(v) => {
-                                                        var_n += 1;
-                                                        sink.emit(v.pos, v.end_pos(), |line| {
-                                                            format_variant_record_line(
-                                                                &region.contig_name,
-                                                                v,
-                                                                &mut itoa_buf,
-                                                                &mut ryu_buf,
-                                                                line,
-                                                            );
-                                                        })
-                                                    }
-                                                }
+                                                emit_export_record(
+                                                    sink,
+                                                    &region.contig_name,
+                                                    item,
+                                                    styles[slot],
+                                                    &mut itoa_buf,
+                                                    &mut ryu_buf,
+                                                    &mut rb_n,
+                                                    &mut var_n,
+                                                )
                                             },
                                         )?;
                                         Ok(total)
@@ -1273,7 +1315,7 @@ pub fn run_export_gvcf_pipeline(config: &ExportGvcfConfig) -> Result<ExportGvcfS
                         tile_size,
                         &region.contig_name,
                         fasta.as_ref(),
-                        region.start,
+                        fasta_start,
                         &fasta_slice,
                         |item| {
                             items.push(item);
@@ -1739,5 +1781,46 @@ mod tests {
         let single = plan_export_tuning(1, tile, macro_sz, None, Some(4096));
         assert_eq!(single.max_open_writers, 1);
         assert_eq!(single.export_region_size, 8_000_000);
+    }
+
+    #[test]
+    fn test_compute_tile_ref_fetch_span() {
+        let mut empty_buf = PackedWindowBuffer::new();
+        empty_buf.variants.push(VariantRecord {
+            pos: 500,
+            qual: 30.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(b"A"),
+            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"G")],
+            gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 30,
+            dp: 20,
+            min_dp: None,
+            ad: SmallVec::from_slice(&[10, 10, 0]),
+            vaf: SmallVec::from_slice(&[0.5, 0.0]),
+            pl: SmallVec::from_slice(&[300, 0, 290, 350, 340, 900]),
+            ps: None,
+        });
+        let tiles_var_only = vec![(0, vec![empty_buf])];
+        assert_eq!(compute_tile_ref_fetch_span(&tiles_var_only, 1, 1000), None);
+
+        // Includes one RefBlock starting before region_start (excluded from span; handled by lookup fallback)
+        // and two inside [500, 1500].
+        let mut mixed_buf = PackedWindowBuffer::new();
+        mixed_buf
+            .ref_blocks
+            .push(RefBlock::new_full(100, 600, 30, 25, 60, 600, 50, 0, FilterStatus::Pass, None));
+        mixed_buf
+            .ref_blocks
+            .push(RefBlock::new_full(605, 800, 30, 25, 60, 600, 50, 0, FilterStatus::Pass, None));
+        mixed_buf
+            .ref_blocks
+            .push(RefBlock::new_full(1200, 1400, 30, 25, 60, 600, 50, 0, FilterStatus::Pass, None));
+        let tiles_mixed = vec![(0, vec![mixed_buf])];
+        assert_eq!(
+            compute_tile_ref_fetch_span(&tiles_mixed, 500, 1500),
+            Some((605, 1200))
+        );
     }
 }
