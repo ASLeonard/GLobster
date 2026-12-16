@@ -1433,6 +1433,69 @@ pub fn read_sample_sub_region(
     Ok(windows)
 }
 
+/// Expands `intervals` overlapping `[sub_start, sub_end]` to the full `window_size`-aligned
+/// window bounds overlapped by each interval inside `[sub_start, sub_end]`, returning sorted,
+/// coalesced fetch/filter intervals.
+///
+/// Deletions overlapping a target interval boundary (`pos <= iv.end < end_pos` or
+/// `pos < iv.start <= end_pos`) are still emitted as cohort sites because their reference span
+/// overlaps the target interval. Genotyping `0/0` samples across the full deletion span requires
+/// reading reference blocks and overlapping variants across the full enclosing window bounds
+/// (since `genotyper` clamps `span_end` at `window_end`), while site emission in
+/// [`crate::unifier`] and [`crate::pvcf`] continues to filter against the exact unexpanded
+/// target intervals.
+pub(crate) fn expand_target_intervals_to_windows(
+    intervals: &[TargetInterval],
+    sub_start: u32,
+    sub_end: u32,
+    window_size: u32,
+) -> Vec<TargetInterval> {
+    let sub_start = sub_start.max(1);
+    if sub_start > sub_end {
+        return Vec::new();
+    }
+    let ws = window_size.max(1);
+    let mut expanded: Vec<TargetInterval> = intervals
+        .iter()
+        .filter(|iv| iv.start <= iv.end && iv.overlaps(sub_start, sub_end))
+        .map(|iv| {
+            let cs = iv.start.max(sub_start);
+            let ce = iv.end.min(sub_end);
+            let first_win_start = (cs.saturating_sub(1) / ws)
+                .saturating_mul(ws)
+                .saturating_add(1)
+                .max(sub_start);
+            let last_win_end = (ce.saturating_sub(1) / ws)
+                .saturating_add(1)
+                .saturating_mul(ws)
+                .min(sub_end);
+            TargetInterval::new(first_win_start, last_win_end)
+        })
+        .collect();
+    TargetRegions::coalesce_in_place(&mut expanded);
+    expanded
+}
+
+/// Clamps `intervals` overlapping `[sub_start, sub_end]` strictly to `[sub_start, sub_end]`
+/// without expanding to full window bounds (used for sparse dirty-interval lookups).
+fn clamp_target_intervals_for_fetch(
+    intervals: &[TargetInterval],
+    sub_start: u32,
+    sub_end: u32,
+) -> Vec<TargetInterval> {
+    let sub_start = sub_start.max(1);
+    if sub_start > sub_end {
+        return Vec::new();
+    }
+    let mut clamped: Vec<TargetInterval> = intervals
+        .iter()
+        .filter(|iv| iv.start <= iv.end && iv.overlaps(sub_start, sub_end))
+        .map(|iv| TargetInterval::new(iv.start.max(sub_start), iv.end.min(sub_end)))
+        .collect();
+    TargetRegions::coalesce_in_place(&mut clamped);
+    clamped
+}
+
 /// Variant of [`read_sample_sub_region`] with configurable read-ahead buffer size and returned [`IoCounters`].
 #[allow(clippy::too_many_arguments)]
 pub fn read_sample_sub_region_with_options(
@@ -1444,38 +1507,58 @@ pub fn read_sample_sub_region_with_options(
     target_intervals: Option<&[TargetInterval]>,
     buf_cap: usize,
 ) -> Result<(Vec<(u32, PackedWindowBuffer)>, IoCounters)> {
-    let target_intervals = target_intervals.map(|intervals| {
-        let mut sorted = intervals.to_vec();
-        TargetRegions::coalesce_in_place(&mut sorted);
-        sorted
+    read_sample_sub_region_inner(
+        sample,
+        contig_name,
+        sub_start,
+        sub_end,
+        window_size,
+        target_intervals,
+        buf_cap,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_sample_sub_region_inner(
+    sample: &SampleDataset,
+    contig_name: &str,
+    sub_start: u32,
+    sub_end: u32,
+    window_size: u32,
+    target_intervals: Option<&[TargetInterval]>,
+    buf_cap: usize,
+    expand_to_windows: bool,
+) -> Result<(Vec<(u32, PackedWindowBuffer)>, IoCounters)> {
+    let fetch_targets = target_intervals.map(|intervals| {
+        if expand_to_windows {
+            expand_target_intervals_to_windows(intervals, sub_start, sub_end, window_size)
+        } else {
+            clamp_target_intervals_for_fetch(intervals, sub_start, sub_end)
+        }
     });
-    let target_intervals = target_intervals.as_deref();
+    let target_intervals = fetch_targets.as_deref();
     let (chunks, effective_end) = match target_intervals {
         None => (
             sample.index.query_chunks(contig_name, sub_start, sub_end)?,
             sub_end,
         ),
         Some(intervals) => {
+            if intervals.is_empty() {
+                return Ok((Vec::new(), IoCounters::default()));
+            }
             const TABIX_MIN_BIN_WIDTH: u32 = 16_384;
             let mut query_intervals: Vec<TargetInterval> = Vec::new();
             let mut max_end = 0u32;
             for iv in intervals {
-                if !iv.overlaps(sub_start, sub_end) {
-                    continue;
-                }
-                let cs = iv.start.max(sub_start);
-                let ce = iv.end.min(sub_end);
-                max_end = max_end.max(ce);
+                max_end = max_end.max(iv.end);
                 if let Some(last) = query_intervals.last_mut()
-                    && cs <= last.end.saturating_add(TABIX_MIN_BIN_WIDTH)
+                    && iv.start <= last.end.saturating_add(TABIX_MIN_BIN_WIDTH)
                 {
-                    last.end = last.end.max(ce);
+                    last.end = last.end.max(iv.end);
                 } else {
-                    query_intervals.push(TargetInterval::new(cs, ce));
+                    query_intervals.push(*iv);
                 }
-            }
-            if query_intervals.is_empty() {
-                return Ok((Vec::new(), IoCounters::default()));
             }
             let mut all_chunks = Vec::new();
             for qiv in query_intervals {
@@ -3396,13 +3479,15 @@ pub fn read_sample_intervals(
     let sub_start = (first_win * region.window_size + 1).max(region.start);
     let sub_end = ((last_win + 1) * region.window_size).min(region.end);
 
-    let mut windows = read_sample_sub_region(
+    let (mut windows, _) = read_sample_sub_region_inner(
         sample,
         &region.contig_name,
         sub_start,
         sub_end,
         region.window_size,
         Some(&sorted_ivs),
+        PREAD_BUF_CAP,
+        false,
     )?;
     windows.retain(|(win_id, _)| {
         let (ws, we) = region.window_bounds(*win_id);
@@ -4185,5 +4270,88 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                 None
             );
         }
+    }
+
+    #[test]
+    fn test_expand_target_intervals_to_windows() {
+        // Mid-window interval expands to its full enclosing window.
+        assert_eq!(
+            expand_target_intervals_to_windows(
+                &[TargetInterval::new(10_000, 10_200)],
+                1,
+                100_000,
+                100_000,
+            ),
+            vec![TargetInterval::new(1, 100_000)]
+        );
+
+        // Non-window-aligned interval snaps to its overlapped windows (`[1..=500]` .. `[1001..=1500]`)
+        // without pulling in out-of-target window 3 (`1501..=2000`).
+        assert_eq!(
+            expand_target_intervals_to_windows(&[TargetInterval::new(480, 1_020)], 1, 2_000, 500),
+            vec![TargetInterval::new(1, 1_500)]
+        );
+
+        // Window-aligned interval incurs zero extra expansion beyond its own window bounds.
+        assert_eq!(
+            expand_target_intervals_to_windows(&[TargetInterval::new(501, 1_000)], 1, 2_000, 500),
+            vec![TargetInterval::new(501, 1_000)]
+        );
+
+        // Unsorted intervals spanning adjacent windows coalesce cleanly; separate windows stay disjoint.
+        assert_eq!(
+            expand_target_intervals_to_windows(
+                &[
+                    TargetInterval::new(250_000, 250_100),
+                    TargetInterval::new(50_000, 50_100),
+                    TargetInterval::new(110_000, 110_100),
+                ],
+                1,
+                400_000,
+                100_000,
+            ),
+            vec![TargetInterval::new(1, 300_000)]
+        );
+        assert_eq!(
+            expand_target_intervals_to_windows(
+                &[
+                    TargetInterval::new(250_000, 250_100),
+                    TargetInterval::new(50_000, 50_100),
+                ],
+                1,
+                400_000,
+                100_000,
+            ),
+            vec![
+                TargetInterval::new(1, 100_000),
+                TargetInterval::new(200_001, 300_000),
+            ]
+        );
+        assert_eq!(
+            expand_target_intervals_to_windows(
+                &[TargetInterval::new(1_000, u32::MAX)],
+                1,
+                u32::MAX,
+                100_000,
+            ),
+            vec![TargetInterval::new(1, u32::MAX)]
+        );
+
+        // Intervals outside [sub_start, sub_end], inverted intervals, or empty/zero bounds return empty.
+        assert!(
+            expand_target_intervals_to_windows(&[TargetInterval::new(1, 500)], 1_001, 2_000, 500)
+                .is_empty()
+        );
+        assert!(
+            expand_target_intervals_to_windows(&[TargetInterval::new(600, 500)], 1, 2_000, 500)
+                .is_empty()
+        );
+        assert!(
+            expand_target_intervals_to_windows(&[TargetInterval::new(100, 200)], 500, 400, 500)
+                .is_empty()
+        );
+        assert!(
+            expand_target_intervals_to_windows(&[TargetInterval::new(0, 0)], 0, 0, 500).is_empty()
+        );
     }
 }
