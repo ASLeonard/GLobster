@@ -48,8 +48,8 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked --lib --bins
 
-      - name: Run synthetic data CLI test
-        run: cargo test --locked --test cli_synthetic -- --nocapture
+      - name: Run integration tests
+        run: cargo test --locked --test cli_synthetic --test parity_matrix -- --nocapture
 
   docker-smoke:
     name: Docker Build Smoke Test
