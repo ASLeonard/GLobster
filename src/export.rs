@@ -286,7 +286,6 @@ fn read_plain_exact(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefFormatStyle {
     MedDp,
-    Dp,
     MinDp,
 }
 
@@ -299,6 +298,58 @@ fn detect_ref_format_style(raw_lines: &[String]) -> RefFormatStyle {
     RefFormatStyle::MinDp
 }
 
+fn format_raw_vcf_header_lines(lines: &[String], sample_name: &str) -> Vec<u8> {
+    let mut has_lowqual = false;
+    let mut has_vaf = false;
+    let mut has_star_alt = false;
+    let mut has_chrom = false;
+    for line in lines {
+        if line.starts_with("##FILTER=<ID=LowQual,") {
+            has_lowqual = true;
+        } else if line.starts_with("##FORMAT=<ID=VAF,") {
+            has_vaf = true;
+        } else if line.starts_with("##ALT=<ID=*,") {
+            has_star_alt = true;
+        } else if line.starts_with("#CHROM\t") {
+            has_chrom = true;
+        }
+    }
+
+    let mut out = Vec::with_capacity(lines.iter().map(|l| l.len() + 1).sum::<usize>() + 256);
+    let append_missing_tags = |buf: &mut Vec<u8>| {
+        if !has_lowqual {
+            buf.extend_from_slice(
+                b"##FILTER=<ID=LowQual,Description=\"Confidence in this variant being real is below calling threshold.\">\n",
+            );
+        }
+        if !has_vaf {
+            buf.extend_from_slice(
+                b"##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"Variant allele fractions.\">\n",
+            );
+        }
+        if !has_star_alt {
+            buf.extend_from_slice(
+                b"##ALT=<ID=*,Description=\"Represents allele(s) other than observed.\">\n",
+            );
+        }
+    };
+
+    for line in lines {
+        if line.starts_with("#CHROM\t") {
+            append_missing_tags(&mut out);
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+    if !has_chrom {
+        append_missing_tags(&mut out);
+        out.extend_from_slice(b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t");
+        out.extend_from_slice(sample_name.as_bytes());
+        out.push(b'\n');
+    }
+    out
+}
+
 fn build_sample_vcf_header(
     store: &StoreReader,
     global_sample_idx: usize,
@@ -306,18 +357,7 @@ fn build_sample_vcf_header(
 ) -> (Vec<u8>, RefFormatStyle) {
     if let Some(lines) = store.export_sample_raw_header(global_sample_idx) {
         let style = detect_ref_format_style(&lines);
-        let mut out = Vec::with_capacity(lines.iter().map(|l| l.len() + 1).sum::<usize>() + 128);
-        for line in &lines {
-            out.extend_from_slice(line.as_bytes());
-            out.push(b'\n');
-        }
-        if !lines.last().is_some_and(|l| l.starts_with("#CHROM\t")) {
-            out.extend_from_slice(
-                b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t",
-            );
-            out.extend_from_slice(sample_name.as_bytes());
-            out.push(b'\n');
-        }
+        let out = format_raw_vcf_header_lines(&lines, sample_name);
         return (out, style);
     }
 
@@ -423,13 +463,13 @@ pub fn format_ref_block_line(
 
     let ps_opt = rb.phase_set();
     let has_ps = ps_opt.is_some();
-    let use_dp_col = style == RefFormatStyle::Dp || (style == RefFormatStyle::MinDp && rb.dp != rb.min_dp);
+    let has_distinct_dp = rb.dp != rb.min_dp;
 
-    match (style, use_dp_col, has_ps) {
-        (RefFormatStyle::MedDp, _, false) => out.extend_from_slice(b"GT:GQ:MIN_DP:MED_DP:PL\t"),
-        (RefFormatStyle::MedDp, _, true) => out.extend_from_slice(b"GT:GQ:MIN_DP:MED_DP:PL:PS\t"),
-        (_, true, false) => out.extend_from_slice(b"GT:DP:GQ:MIN_DP:PL\t"),
-        (_, true, true) => out.extend_from_slice(b"GT:DP:GQ:MIN_DP:PL:PS\t"),
+    match (style, has_distinct_dp, has_ps) {
+        (RefFormatStyle::MedDp, true, false) => out.extend_from_slice(b"GT:GQ:MIN_DP:MED_DP:PL\t"),
+        (RefFormatStyle::MedDp, true, true) => out.extend_from_slice(b"GT:GQ:MIN_DP:MED_DP:PL:PS\t"),
+        (RefFormatStyle::MinDp, true, false) => out.extend_from_slice(b"GT:DP:GQ:MIN_DP:PL\t"),
+        (RefFormatStyle::MinDp, true, true) => out.extend_from_slice(b"GT:DP:GQ:MIN_DP:PL:PS\t"),
         (_, false, false) => out.extend_from_slice(b"GT:GQ:MIN_DP:PL\t"),
         (_, false, true) => out.extend_from_slice(b"GT:GQ:MIN_DP:PL:PS\t"),
     }
@@ -447,7 +487,7 @@ pub fn format_ref_block_line(
     }
 
     // Tag values matching the selected FORMAT schema
-    if style == RefFormatStyle::MedDp {
+    if style == RefFormatStyle::MedDp && has_distinct_dp {
         out.push(b':');
         if rb.has_gq() {
             out.extend_from_slice(itoa_buf.format(rb.gq).as_bytes());
@@ -458,7 +498,7 @@ pub fn format_ref_block_line(
         out.extend_from_slice(itoa_buf.format(rb.min_dp).as_bytes());
         out.push(b':');
         out.extend_from_slice(itoa_buf.format(rb.dp).as_bytes());
-    } else if use_dp_col {
+    } else if has_distinct_dp {
         out.push(b':');
         out.extend_from_slice(itoa_buf.format(rb.dp).as_bytes());
         out.push(b':');
@@ -751,6 +791,32 @@ fn encode_and_write_pending_ref(
     Ok(1)
 }
 
+fn flush_pending_refs(
+    states: &mut [SampleContigState],
+    writers: &mut [CohortVcfWriter],
+    contig_name: &str,
+    styles: &[RefFormatStyle],
+    compression_level: u8,
+    track_index: bool,
+) -> Result<u64> {
+    let flushed: Vec<u64> = states
+        .par_iter_mut()
+        .zip(writers.par_iter_mut())
+        .enumerate()
+        .map(|(slot, (st, wr))| {
+            encode_and_write_pending_ref(
+                st,
+                wr,
+                contig_name,
+                styles[slot],
+                compression_level,
+                track_index,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(flushed.into_iter().sum())
+}
+
 fn encode_record_refs_slice(
     records: &[ExportRecordRef<'_>],
     contig_name: &str,
@@ -966,16 +1032,27 @@ pub fn run_export_gvcf_pipeline(config: &ExportGvcfConfig) -> Result<ExportGvcfS
                     fa_path.display()
                 )
             })?;
-            if contig.length.is_none() {
+            if let Some(store_len) = contig.length {
+                if fa_len != u64::from(store_len) {
+                    bail!(
+                        "contig '{}' length mismatch: .glst store has {} bp, FASTA {} has {} bp",
+                        contig.name,
+                        store_len,
+                        fa_path.display(),
+                        fa_len
+                    );
+                }
+            } else {
                 contig.length = Some(fa_len.min(u64::from(u32::MAX)) as u32);
             }
         }
     }
 
-    // Auto-promote .tbi -> .csi if any header contig exceeds 512 Mb
+    // Auto-promote .tbi -> .csi if any header or FASTA-backfilled contig exceeds 512 Mb
     let needs_csi = store
         .contigs()
         .iter()
+        .chain(active_contigs.iter())
         .any(|c| c.length.is_some_and(|l| l > crate::TABIX_MAX_CONTIG_LEN));
     let effective_index_format = match config.index_format {
         OutputIndexFormat::Tbi if needs_csi => OutputIndexFormat::Csi,
@@ -1079,22 +1156,14 @@ pub fn run_export_gvcf_pipeline(config: &ExportGvcfConfig) -> Result<ExportGvcfS
                 if let Some(ref prev_contig) = cur_contig
                     && prev_contig != &region.contig_name
                 {
-                    let flushed: Vec<u64> = states
-                        .par_iter_mut()
-                        .zip(writers.par_iter_mut())
-                        .enumerate()
-                        .map(|(slot, (st, wr))| {
-                            encode_and_write_pending_ref(
-                                st,
-                                wr,
-                                prev_contig,
-                                styles[slot],
-                                config.compression_level,
-                                track_index,
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    stats.total_ref_blocks += flushed.into_iter().sum::<u64>();
+                    stats.total_ref_blocks += flush_pending_refs(
+                        &mut states,
+                        &mut writers,
+                        prev_contig,
+                        &styles,
+                        config.compression_level,
+                        track_index,
+                    )?;
                 }
                 if cur_contig.as_deref() != Some(region.contig_name.as_str()) {
                     cur_contig = Some(region.contig_name.clone());
@@ -1252,22 +1321,14 @@ pub fn run_export_gvcf_pipeline(config: &ExportGvcfConfig) -> Result<ExportGvcfS
             }
 
             if let Some(ref last_contig) = cur_contig {
-                let flushed: Vec<u64> = states
-                    .par_iter_mut()
-                    .zip(writers.par_iter_mut())
-                    .enumerate()
-                    .map(|(slot, (st, wr))| {
-                        encode_and_write_pending_ref(
-                            st,
-                            wr,
-                            last_contig,
-                            styles[slot],
-                            config.compression_level,
-                            track_index,
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                stats.total_ref_blocks += flushed.into_iter().sum::<u64>();
+                stats.total_ref_blocks += flush_pending_refs(
+                    &mut states,
+                    &mut writers,
+                    last_contig,
+                    &styles,
+                    config.compression_level,
+                    track_index,
+                )?;
             }
 
             let idx_paths: Vec<Option<PathBuf>> = writers
@@ -1457,9 +1518,59 @@ mod tests {
         );
         format_ref_block_line("chr1", &rb_phased, b'G', RefFormatStyle::MinDp, &mut itoa_buf, &mut out);
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            String::from_utf8(out.clone()).unwrap(),
             "chr1\t200\t.\tG\t<*>\t0\tRefCall\tEND=250\tGT:DP:GQ:MIN_DP:PL\t0|0:40:45:18:1,55,500\n"
         );
+
+        // Default DeepVariant header with MED_DP declared but dp == min_dp emits GT:GQ:MIN_DP:PL (does not fabricate MED_DP)
+        out.clear();
+        let rb_flat_med = RefBlock::new_full(
+            300,
+            350,
+            25,
+            25,
+            60,
+            600,
+            50,
+            0,
+            FilterStatus::Pass,
+            None,
+        );
+        format_ref_block_line("chr1", &rb_flat_med, b'T', RefFormatStyle::MedDp, &mut itoa_buf, &mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "chr1\t300\t.\tT\t<*>\t0\t.\tEND=350\tGT:GQ:MIN_DP:PL\t0/0:50:25:0,60,600\n"
+        );
+    }
+
+    #[test]
+    fn test_format_raw_vcf_header_lines_restores_missing_tags_only_when_needed() {
+        let minimal = vec![
+            "##fileformat=VCFv4.2".to_string(),
+            "##contig=<ID=chr1,length=1000>".to_string(),
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1".to_string(),
+        ];
+        let restored = String::from_utf8(format_raw_vcf_header_lines(&minimal, "S1")).unwrap();
+        let lines: Vec<&str> = restored.lines().collect();
+        assert_eq!(lines[0], "##fileformat=VCFv4.2");
+        assert_eq!(lines[1], "##contig=<ID=chr1,length=1000>");
+        assert!(lines[2].starts_with("##FILTER=<ID=LowQual,"));
+        assert!(lines[3].starts_with("##FORMAT=<ID=VAF,"));
+        assert!(lines[4].starts_with("##ALT=<ID=*,"));
+        assert_eq!(
+            lines[5],
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1"
+        );
+
+        let complete = vec![
+            "##fileformat=VCFv4.2".to_string(),
+            "##FILTER=<ID=LowQual,Description=\"custom\">".to_string(),
+            "##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"custom\">".to_string(),
+            "##ALT=<ID=*,Description=\"custom\">".to_string(),
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1".to_string(),
+        ];
+        let exact = String::from_utf8(format_raw_vcf_header_lines(&complete, "S1")).unwrap();
+        assert_eq!(exact, format!("{}\n", complete.join("\n")));
     }
 
     #[test]

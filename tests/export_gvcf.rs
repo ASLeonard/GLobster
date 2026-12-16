@@ -577,6 +577,23 @@ fn test_export_gvcf_error_cases() -> Result<()> {
     ]);
     assert!(String::from_utf8_lossy(&err_fai.stderr).contains("missing FASTA index"));
 
+    // Mismatched FASTA contig length fails up front before creating partial output files
+    let mismatch_fa = dir.path().join("mismatch.fa");
+    let mismatch_fai = dir.path().join("mismatch.fa.fai");
+    fs::write(&mismatch_fa, ">chr1\nACGT\n>chr2\nACGT\n>chrX\nACGT\n")?;
+    fs::write(&mismatch_fai, "chr1\t4\t6\t4\t5\nchr2\t4\t17\t4\t5\nchrX\t4\t28\t4\t5\n")?;
+    let mismatch_dir = dir.path().join("mismatch_out");
+    let err_len = run_globster_expect_err(&[
+        "--store",
+        store_path.to_str().unwrap(),
+        "--write-gvcfs",
+        mismatch_dir.to_str().unwrap(),
+        "--fasta",
+        mismatch_fa.to_str().unwrap(),
+    ]);
+    assert!(String::from_utf8_lossy(&err_len.stderr).contains("length mismatch"));
+    assert!(!mismatch_dir.join("S1.g.vcf.gz").exists());
+
     // Conflicting merge flag
     run_globster_expect_err(&[
         "--store",

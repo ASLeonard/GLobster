@@ -57,7 +57,7 @@ globster --store cohort.glst --write-gvcfs exported_gvcfs/ \
   --fasta ref.fa.gz --samples-file keep.txt -r chr20 --csi
 ```
 
-> **Round-trip scope:** Exact `1`-bp `REF` bases on `<*>` reference blocks are populated from `--fasta` (or `N` if omitted), adjacent `RefBlock`s split across `.glst` tile boundaries are stitched back together, and per-sample raw VCF headers are restored when stored (or synthesized when `--store-no-raw-headers` was used). Extra caller-specific `INFO` tags beyond `END` and non-`.` `ID` fields unused by GLobster genotyping are not stored in `.glst` tiles and are omitted on export, and custom `FILTER` values outside `PASS`/`.`/`RefCall`/`LowQual`/`NoCall` map to `LowQual`.
+> **Round-trip scope:** Exact `1`-bp `REF` bases on `<*>` reference blocks are populated from `--fasta` (or `N` if omitted), adjacent `RefBlock`s split across `.glst` tile boundaries are stitched back together, and per-sample raw VCF headers are restored when stored (or synthesized when `--store-no-raw-headers` was used). Input variant records are expected to carry `<*>`/`<NON_REF>` (standard DeepVariant gVCFs) so `AD`/`VAF`/`PL` lengths match the emitted `ALT` list. Extra caller-specific `INFO` tags beyond `END` and non-`.` `ID` fields unused by GLobster genotyping are not stored in `.glst` tiles and are omitted on export, and custom `FILTER` values outside `PASS`/`.`/`RefCall`/`LowQual`/`NoCall` map to `LowQual`.
 
 ### Sex Chromosomes, PARs, Haploid Contigs & Filtering
 

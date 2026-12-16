@@ -2234,16 +2234,6 @@ pub fn encode_vcf_bgzf_stream_with_index(
     )
 }
 
-/// Encodes and BGZF-compresses an arbitrary stream of single-sample VCF records into a
-/// self-contained `EncodedWindowChunk` with worker-local BGZF virtual-offset index entries.
-pub fn encode_vcf_bgzf_stream(
-    compression_level: u8,
-    record_cap: usize,
-    drive: impl FnOnce(&mut RecordBgzfSink<'_>) -> Result<usize>,
-) -> Result<(usize, EncodedWindowChunk)> {
-    encode_vcf_bgzf_stream_with_index(compression_level, record_cap, true, drive)
-}
-
 /// Encodes and BGZF-compresses a Micro-Window's `MergedSiteRecord`s on a worker thread at
 /// `compression_level` using `dict`, `id_mode`, and `base_seq_id`.
 #[allow(clippy::too_many_arguments)]
@@ -2811,24 +2801,35 @@ impl CohortVcfWriter {
         Ok(())
     }
 
-    /// Appends the final 28-byte BGZF EOF marker, flushes the VCF/BCF file,
+    /// Appends the final 28-byte BGZF EOF marker, flushes and closes the VCF/BCF file handle,
     /// and writes the on-the-fly `.tbi` or `.csi` index file if enabled.
-    pub fn finish_with_index(mut self) -> Result<Option<PathBuf>> {
-        self.inner.write_all(&BGZF_EOF_BLOCK)?;
-        self.inner.flush()?;
+    pub fn finish_with_index(self) -> Result<Option<PathBuf>> {
+        let Self {
+            mut inner,
+            indexer,
+            last_sweep_offset,
+            ..
+        } = self;
+        inner.write_all(&BGZF_EOF_BLOCK)?;
+        inner.flush()?;
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
             unsafe {
                 let _ = libc::posix_fadvise(
-                    self.inner.get_ref().as_raw_fd(),
-                    self.last_sweep_offset as libc::off_t,
+                    inner.get_ref().as_raw_fd(),
+                    last_sweep_offset as libc::off_t,
                     0,
                     libc::POSIX_FADV_DONTNEED,
                 );
             }
         }
-        match self.indexer {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = last_sweep_offset;
+        }
+        drop(inner);
+        match indexer {
             Some(indexer) => Ok(Some(indexer.finish()?)),
             None => Ok(None),
         }
