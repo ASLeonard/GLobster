@@ -1433,6 +1433,56 @@ pub fn read_sample_sub_region(
     Ok(windows)
 }
 
+/// Context padding (in bp) applied around `target_intervals` during indexed gVCF reads.
+///
+/// Deletions overlapping a target interval boundary (`pos <= iv.end < end_pos` or
+/// `pos < iv.start <= end_pos`) are still emitted as cohort sites because their reference span
+/// overlaps the target interval. Genotyping `0/0` samples across the full deletion span requires
+/// reading reference blocks and overlapping variants slightly beyond the interval edges, while
+/// site emission in [`crate::unifier`] continues to filter against the exact unpadded intervals.
+/// Padding is clamped to the bounds of the windows overlapped by each interval within
+/// `[sub_start, sub_end]` so no extra out-of-target windows are populated.
+pub(crate) const TARGET_CONTEXT_PAD_BP: u32 = 1_000;
+
+/// Expands `intervals` overlapping `[sub_start, sub_end]` by [`TARGET_CONTEXT_PAD_BP`] on each
+/// edge, clamped to the `window_size`-aligned window span of each interval inside
+/// `[sub_start, sub_end]`, and returns the sorted, coalesced fetch/filter intervals.
+fn pad_target_intervals_for_fetch(
+    intervals: &[TargetInterval],
+    sub_start: u32,
+    sub_end: u32,
+    window_size: u32,
+) -> Vec<TargetInterval> {
+    let sub_start = sub_start.max(1);
+    if sub_start > sub_end {
+        return Vec::new();
+    }
+    let ws = window_size.max(1);
+    let mut padded: Vec<TargetInterval> = intervals
+        .iter()
+        .filter(|iv| iv.start <= iv.end && iv.overlaps(sub_start, sub_end))
+        .map(|iv| {
+            let cs = iv.start.max(sub_start);
+            let ce = iv.end.min(sub_end);
+            let first_win_start = (cs.saturating_sub(1) / ws)
+                .saturating_mul(ws)
+                .saturating_add(1)
+                .max(sub_start);
+            let last_win_end = (ce.saturating_sub(1) / ws)
+                .saturating_add(1)
+                .saturating_mul(ws)
+                .min(sub_end);
+            TargetInterval::new(
+                cs.saturating_sub(TARGET_CONTEXT_PAD_BP)
+                    .max(first_win_start),
+                ce.saturating_add(TARGET_CONTEXT_PAD_BP).min(last_win_end),
+            )
+        })
+        .collect();
+    TargetRegions::coalesce_in_place(&mut padded);
+    padded
+}
+
 /// Variant of [`read_sample_sub_region`] with configurable read-ahead buffer size and returned [`IoCounters`].
 #[allow(clippy::too_many_arguments)]
 pub fn read_sample_sub_region_with_options(
@@ -1444,38 +1494,30 @@ pub fn read_sample_sub_region_with_options(
     target_intervals: Option<&[TargetInterval]>,
     buf_cap: usize,
 ) -> Result<(Vec<(u32, PackedWindowBuffer)>, IoCounters)> {
-    let target_intervals = target_intervals.map(|intervals| {
-        let mut sorted = intervals.to_vec();
-        TargetRegions::coalesce_in_place(&mut sorted);
-        sorted
-    });
-    let target_intervals = target_intervals.as_deref();
+    let padded_targets = target_intervals
+        .map(|intervals| pad_target_intervals_for_fetch(intervals, sub_start, sub_end, window_size));
+    let target_intervals = padded_targets.as_deref();
     let (chunks, effective_end) = match target_intervals {
         None => (
             sample.index.query_chunks(contig_name, sub_start, sub_end)?,
             sub_end,
         ),
         Some(intervals) => {
+            if intervals.is_empty() {
+                return Ok((Vec::new(), IoCounters::default()));
+            }
             const TABIX_MIN_BIN_WIDTH: u32 = 16_384;
             let mut query_intervals: Vec<TargetInterval> = Vec::new();
             let mut max_end = 0u32;
             for iv in intervals {
-                if !iv.overlaps(sub_start, sub_end) {
-                    continue;
-                }
-                let cs = iv.start.max(sub_start);
-                let ce = iv.end.min(sub_end);
-                max_end = max_end.max(ce);
+                max_end = max_end.max(iv.end);
                 if let Some(last) = query_intervals.last_mut()
-                    && cs <= last.end.saturating_add(TABIX_MIN_BIN_WIDTH)
+                    && iv.start <= last.end.saturating_add(TABIX_MIN_BIN_WIDTH)
                 {
-                    last.end = last.end.max(ce);
+                    last.end = last.end.max(iv.end);
                 } else {
-                    query_intervals.push(TargetInterval::new(cs, ce));
+                    query_intervals.push(*iv);
                 }
-            }
-            if query_intervals.is_empty() {
-                return Ok((Vec::new(), IoCounters::default()));
             }
             let mut all_chunks = Vec::new();
             for qiv in query_intervals {
@@ -4185,5 +4227,79 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                 None
             );
         }
+    }
+
+    #[test]
+    fn test_pad_target_intervals_for_fetch() {
+        // Mid-window interval expands by TARGET_CONTEXT_PAD_BP on both sides inside its window.
+        assert_eq!(
+            pad_target_intervals_for_fetch(
+                &[TargetInterval::new(10_000, 10_200)],
+                1,
+                100_000,
+                100_000,
+            ),
+            vec![TargetInterval::new(
+                10_000 - TARGET_CONTEXT_PAD_BP,
+                10_200 + TARGET_CONTEXT_PAD_BP,
+            )]
+        );
+
+        // Non-window-aligned interval clamps to its overlapped windows (`[1..=500]` .. `[1001..=1500]`)
+        // without pulling in out-of-target window 3 (`1501..=2000`).
+        assert_eq!(
+            pad_target_intervals_for_fetch(&[TargetInterval::new(480, 1_020)], 1, 2_000, 500),
+            vec![TargetInterval::new(1, 1_500)]
+        );
+
+        // Window-aligned interval incurs zero extra expansion beyond its own window bounds.
+        assert_eq!(
+            pad_target_intervals_for_fetch(&[TargetInterval::new(501, 1_000)], 1, 2_000, 500),
+            vec![TargetInterval::new(501, 1_000)]
+        );
+
+        // Unsorted / overlapping intervals coalesce cleanly; open-ended u32::MAX saturates safely.
+        assert_eq!(
+            pad_target_intervals_for_fetch(
+                &[
+                    TargetInterval::new(50_000, 50_100),
+                    TargetInterval::new(6_500, 6_600),
+                    TargetInterval::new(5_000, 5_100),
+                ],
+                1,
+                100_000,
+                100_000,
+            ),
+            vec![
+                TargetInterval::new(4_000, 7_600),
+                TargetInterval::new(49_000, 51_100),
+            ]
+        );
+        assert_eq!(
+            pad_target_intervals_for_fetch(
+                &[TargetInterval::new(1_000, u32::MAX)],
+                1,
+                u32::MAX,
+                100_000,
+            ),
+            vec![TargetInterval::new(1, u32::MAX)]
+        );
+
+        // Intervals outside [sub_start, sub_end], inverted intervals, or empty/zero bounds return empty.
+        assert!(
+            pad_target_intervals_for_fetch(&[TargetInterval::new(1, 500)], 1_001, 2_000, 500)
+                .is_empty()
+        );
+        assert!(
+            pad_target_intervals_for_fetch(&[TargetInterval::new(600, 500)], 1, 2_000, 500)
+                .is_empty()
+        );
+        assert!(
+            pad_target_intervals_for_fetch(&[TargetInterval::new(100, 200)], 500, 400, 500)
+                .is_empty()
+        );
+        assert!(
+            pad_target_intervals_for_fetch(&[TargetInterval::new(0, 0)], 0, 0, 500).is_empty()
+        );
     }
 }

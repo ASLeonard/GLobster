@@ -1509,47 +1509,239 @@ fn test_parity_matrix_vcf_bcf_and_region_slice_equivalence() -> Result<()> {
         ))?;
         assert_vcf_bcf_records_equivalent(&format!("vcf_vs_bcf/{tag}"), &vcf_out, &bcf_out)?;
 
-        // 2. Window-aligned `-r` region slice parity (`fresh` vs `--store` vs full-contig subset).
-        let mut regions = TargetRegions::new();
-        regions.add_interval("chr1", 501, 1000)?;
-        let reg_fresh = dir.path().join(format!("reg_fresh_{tag}.bcf"));
-        let reg_store = dir.path().join(format!("reg_store_{tag}.bcf"));
-        run_merge_pipeline(&opts.merge_config(
-            gvcfs.clone(),
-            reg_fresh.clone(),
-            None,
-            None,
-            None,
-            Some(regions.clone()),
-        ))?;
-        run_merge_pipeline(&opts.merge_config(
-            Vec::new(),
-            reg_store.clone(),
-            None,
-            Some(store_path),
-            None,
-            Some(regions),
-        ))?;
-        assert_records_identical(&format!("region_slice/{tag}"), &reg_fresh, &reg_store)?;
-
+        // 2. Region slice parity (`fresh` vs `--store` vs full-contig subset) across:
+        //    - window-aligned `-r chr1:501-1000`
+        //    - non-window-aligned `-r chr1:480-1020` (Issue #26 right-edge deletion regression)
+        //    - multi-interval `-R` (`chr1:480-1020` + `chr1:1200-1450`)
         let (_, full_bcf_recs) = read_canonical_records(&bcf_out)?;
-        let (_, reg_recs) = read_canonical_records(&reg_fresh)?;
+        let region_cases: &[(&str, &[(u32, u32)])] = &[
+            ("aligned_501_1000", &[(501, 1000)]),
+            ("unaligned_480_1020", &[(480, 1020)]),
+            ("multi_bed", &[(480, 1020), (1200, 1450)]),
+        ];
+        for (case_name, ivs) in region_cases {
+            let mut regions = TargetRegions::new();
+            for &(s, e) in *ivs {
+                regions.add_interval("chr1", s, e)?;
+            }
+            let reg_fresh = dir.path().join(format!("reg_fresh_{case_name}_{tag}.bcf"));
+            let reg_store = dir.path().join(format!("reg_store_{case_name}_{tag}.bcf"));
+            run_merge_pipeline(&opts.merge_config(
+                gvcfs.clone(),
+                reg_fresh.clone(),
+                None,
+                None,
+                None,
+                Some(regions.clone()),
+            ))?;
+            run_merge_pipeline(&opts.merge_config(
+                Vec::new(),
+                reg_store.clone(),
+                None,
+                Some(store_path.clone()),
+                None,
+                Some(regions),
+            ))?;
+            assert_records_identical(
+                &format!("region_slice/{case_name}/{tag}"),
+                &reg_fresh,
+                &reg_store,
+            )?;
+
+            let (_, reg_recs) = read_canonical_records(&reg_fresh)?;
+            assert!(
+                !reg_recs.is_empty(),
+                "[region_slice/{case_name}/{tag}] expected non-empty records"
+            );
+            // Active windows are the 500-bp windows overlapping any target interval; sites in
+            // active windows are emitted iff their `[pos, pos + ref.len() - 1]` overlaps a target.
+            let win_size = opts.window_size;
+            let expected_subset: Vec<String> = full_bcf_recs
+                .iter()
+                .filter(|line| {
+                    let mut cols = line.split('\t');
+                    let chrom = cols.next().unwrap_or("");
+                    if chrom != "chr1" {
+                        return false;
+                    }
+                    let pos: u32 = cols.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let _id = cols.next();
+                    let ref_len = cols.next().map_or(1, str::len) as u32;
+                    let end_pos = pos + ref_len.saturating_sub(1);
+                    let win_start = ((pos - 1) / win_size) * win_size + 1;
+                    let win_end = win_start + win_size - 1;
+                    ivs.iter().any(|&(s, e)| {
+                        s <= win_end
+                            && e >= win_start
+                            && pos <= e.min(win_end)
+                            && end_pos >= s.max(win_start)
+                    })
+                })
+                .cloned()
+                .collect();
+            assert_eq!(
+                reg_recs, expected_subset,
+                "[region_slice/{case_name}/{tag}] region slice must match full-contig subset"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_region_boundary_crossing_deletions_preserve_ref_coverage() -> Result<()> {
+    let dir = tempdir()?;
+    let hdr = |sample: &str| {
+        format!(
+            concat!(
+                "##fileformat=VCFv4.2\n",
+                "##FILTER=<ID=PASS,Description=\"All filters passed\">\n",
+                "##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference.\">\n",
+                "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position\">\n",
+                "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
+                "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n",
+                "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read depth\">\n",
+                "##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Min DP\">\n",
+                "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths\">\n",
+                "##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"VAF\">\n",
+                "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"PL\">\n",
+                "##contig=<ID=chr1,length=2000>\n",
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}\n"
+            ),
+            sample = sample
+        )
+    };
+
+    // Sample 0 carries two 16-bp deletions crossing the target interval `[480, 1020]`:
+    //   - left edge:  chr1:470..=485 (starts before 480, ends inside)
+    //   - right edge: chr1:1011..=1026 (starts inside, ends past 1020)
+    // Plus out-of-target SNPs at 460 and 1035 that must NOT be emitted.
+    let s0_text = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=459\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t460\t.\tA\tG,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,450,500,500,990\n\
+chr1\t461\t.\tA\t<*>\t0\t.\tEND=469\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t470\t.\tGATTTGGATCAAGTGT\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1.0,0:900,90,0,900,90,990\n\
+chr1\t486\t.\tA\t<*>\t0\t.\tEND=1010\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t1011\t.\tGATTTGGATCAAGTGT\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1.0,0:900,90,0,900,90,990\n\
+chr1\t1027\t.\tA\t<*>\t0\t.\tEND=1034\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t1035\t.\tC\tT,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,450,500,500,990\n\
+chr1\t1036\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n",
+        hdr = hdr("S0")
+    );
+
+    // Sample 1 is hom-ref across both deletions, but splits its records right outside each edge:
+    //   - left edge:  450..=475 (strictly < 480) + 476..=979
+    //   - right edge: 980..=1020 + 1021 (0/1 SNP strictly > 1020) + 1022..=2000
+    let s1_text = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=449\tGT:GQ:MIN_DP:DP:PL\t0/0:50:25:25:0,50,500\n\
+chr1\t450\t.\tA\t<*>\t0\t.\tEND=475\tGT:GQ:MIN_DP:DP:PL\t0/0:44:22:24:0,44,440\n\
+chr1\t476\t.\tA\t<*>\t0\t.\tEND=979\tGT:GQ:MIN_DP:DP:PL\t0/0:48:25:26:0,48,480\n\
+chr1\t980\t.\tA\t<*>\t0\t.\tEND=1020\tGT:GQ:MIN_DP:DP:PL\t0/0:43:13:15:0,43,430\n\
+chr1\t1021\t.\tA\tC,<*>\t33.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:33:15:8,7,0:0.4667,0:330,0,330,400,400,990\n\
+chr1\t1022\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:49:20:22:0,49,490\n",
+        hdr = hdr("S1")
+    );
+
+    let s0_path = dir.path().join("S0.g.vcf.gz");
+    let s1_path = dir.path().join("S1.g.vcf.gz");
+    write_indexed_gvcf(&s0_path, &s0_text)?;
+    write_indexed_gvcf(&s1_path, &s1_text)?;
+    let gvcfs = vec![s0_path, s1_path];
+
+    let opts = ParityOpts {
+        local_alleles: false,
+        use_bcf: true,
+        spanning_deletions: true,
+        window_size: 500,
+        mismatched_store_window: None,
+        check_stateless_pvcf: false,
+        haploid_contigs: "",
+    };
+
+    let full_out = dir.path().join("full.bcf");
+    let store_path = dir.path().join("cohort.glst");
+    run_merge_pipeline(&opts.merge_config(
+        gvcfs.clone(),
+        full_out.clone(),
+        None,
+        None,
+        Some(store_path.clone()),
+        None,
+    ))?;
+
+    let mut target = TargetRegions::new();
+    target.add_interval("chr1", 480, 1020)?;
+    let reg_fresh = dir.path().join("reg_fresh.bcf");
+    let reg_store = dir.path().join("reg_store.bcf");
+    run_merge_pipeline(&opts.merge_config(
+        gvcfs.clone(),
+        reg_fresh.clone(),
+        None,
+        None,
+        None,
+        Some(target.clone()),
+    ))?;
+    run_merge_pipeline(&opts.merge_config(
+        Vec::new(),
+        reg_store.clone(),
+        None,
+        Some(store_path),
+        None,
+        Some(target.clone()),
+    ))?;
+
+    // Also verify `--pvcf -r` (adding S1 onto a base pVCF containing S0).
+    let base_s0 = dir.path().join("base_s0.bcf");
+    run_merge_pipeline(&opts.merge_config(
+        vec![gvcfs[0].clone()],
+        base_s0.clone(),
+        None,
+        None,
+        None,
+        None,
+    ))?;
+    let reg_pvcf = dir.path().join("reg_pvcf.bcf");
+    run_merge_pipeline(&opts.merge_config(
+        vec![gvcfs[1].clone()],
+        reg_pvcf.clone(),
+        Some(base_s0),
+        None,
+        None,
+        Some(target),
+    ))?;
+
+    assert_records_identical("boundary_del_fresh_vs_store", &reg_fresh, &reg_store)?;
+    assert_records_identical("boundary_del_fresh_vs_pvcf", &reg_fresh, &reg_pvcf)?;
+    let (_, full_recs) = read_canonical_records(&full_out)?;
+    let (_, reg_recs) = read_canonical_records(&reg_fresh)?;
+    let expected_full_subset: Vec<String> = full_recs
+        .into_iter()
+        .filter(|l| {
+            let pos = l.split('\t').nth(1).unwrap().parse::<u32>().unwrap();
+            pos == 470 || pos == 1011
+        })
+        .collect();
+    assert_eq!(
+        reg_recs, expected_full_subset,
+        "region merge must match full-contig merge across all INFO/FORMAT fields at [470, 1011]"
+    );
+    let emitted_positions: Vec<u32> = reg_recs
+        .iter()
+        .map(|l| l.split('\t').nth(1).unwrap().parse::<u32>().unwrap())
+        .collect();
+    assert_eq!(
+        emitted_positions,
+        vec![470, 1011],
+        "only the two boundary-crossing deletions overlapping [480, 1020] should be emitted"
+    );
+    for rec in &reg_recs {
+        let s1_col = rec.split('\t').nth(10).unwrap();
         assert!(
-            !reg_recs.is_empty(),
-            "[region_slice/{tag}] expected non-empty records in chr1:501-1000"
-        );
-        let expected_subset: Vec<String> = full_bcf_recs
-            .into_iter()
-            .filter(|line| {
-                let mut cols = line.split('\t');
-                let chrom = cols.next().unwrap_or("");
-                let pos: u32 = cols.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                chrom == "chr1" && (501..=1000).contains(&pos)
-            })
-            .collect();
-        assert_eq!(
-            reg_recs, expected_subset,
-            "[region_slice/{tag}] -r chr1:501-1000 must match full-contig subset"
+            s1_col.starts_with("0/0:"),
+            "S1 must remain 0/0 (not ./. RNC=PP) on boundary-crossing deletion: {rec}"
         );
     }
 
