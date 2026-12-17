@@ -2235,3 +2235,286 @@ chr1\t1501\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:47:27:27:0,54,540
 
     Ok(())
 }
+
+#[test]
+fn test_window_boundary_warnings_right_clamp_and_left_omitted() -> Result<()> {
+    let dir = tempdir()?;
+    let hdr = |sample: &str| {
+        format!(
+            concat!(
+                "##fileformat=VCFv4.2\n",
+                "##FILTER=<ID=PASS,Description=\"All filters passed\">\n",
+                "##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference.\">\n",
+                "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position\">\n",
+                "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
+                "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n",
+                "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read depth\">\n",
+                "##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Min DP\">\n",
+                "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths\">\n",
+                "##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"VAF\">\n",
+                "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"PL\">\n",
+                "##contig=<ID=chr1,length=2000>\n",
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}\n"
+            ),
+            sample = sample,
+        )
+    };
+
+    // Both S0 and S2 carry the 16-bp deletion at chr1:495..=510 crossing window 0/1 (500/501)
+    // to verify deduplicated left_omitted_sites counting across multiple carriers.
+    let del_ref_16 = "ACGTACGTACGTACGT";
+    let s0_text = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=494\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t495\t.\t{del_ref_16}\tA,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1.0,0:900,90,0,900,90,990\n\
+chr1\t511\t.\tA\t<*>\t0\t.\tEND=599\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t600\t.\tC\tT,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,450,500,500,990\n\
+chr1\t601\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n",
+        hdr = hdr("S0")
+    );
+    let s1_text = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:25:25:0,50,500\n",
+        hdr = hdr("S1")
+    );
+    let s2_text = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=494\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t495\t.\t{del_ref_16}\tA,<*>\t48.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15,0:0.5,0:480,0,480,520,520,990\n\
+chr1\t511\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n",
+        hdr = hdr("S2")
+    );
+
+    let s0_path = dir.path().join("S0.g.vcf.gz");
+    let s1_path = dir.path().join("S1.g.vcf.gz");
+    let s2_path = dir.path().join("S2.g.vcf.gz");
+    write_indexed_gvcf(&s0_path, &s0_text)?;
+    write_indexed_gvcf(&s1_path, &s1_text)?;
+    write_indexed_gvcf(&s2_path, &s2_text)?;
+    let gvcfs = vec![s0_path.clone(), s1_path.clone(), s2_path.clone()];
+
+    let opts = ParityOpts {
+        local_alleles: false,
+        use_bcf: true,
+        spanning_deletions: true,
+        window_size: 500,
+        mismatched_store_window: None,
+        check_stateless_pvcf: false,
+        haploid_contigs: "",
+    };
+
+    // 1. Whole-contig merge across fresh, --store, and --pvcf: right_clamped_sites == 1.
+    let store_path = dir.path().join("cohort.glst");
+    let full_stats = run_merge_pipeline(&opts.merge_config(
+        gvcfs.clone(),
+        dir.path().join("full.bcf"),
+        None,
+        None,
+        Some(store_path.clone()),
+        None,
+    ))?;
+    assert_eq!(full_stats.boundary_warnings.right_clamped_sites, 1);
+    assert_eq!(full_stats.boundary_warnings.max_right_overhang_bp, 10);
+    assert_eq!(
+        full_stats.boundary_warnings.max_right_example,
+        Some((String::from("chr1"), 495, 510, 500))
+    );
+    assert_eq!(full_stats.boundary_warnings.left_omitted_sites, 0);
+
+    let store_full_stats = run_merge_pipeline(&opts.merge_config(
+        Vec::new(),
+        dir.path().join("store_full.bcf"),
+        None,
+        Some(store_path.clone()),
+        None,
+        None,
+    ))?;
+    assert_eq!(
+        store_full_stats.boundary_warnings,
+        full_stats.boundary_warnings
+    );
+
+    let base_s0 = dir.path().join("base_s0.bcf");
+    run_merge_pipeline(&opts.merge_config(
+        vec![s0_path],
+        base_s0.clone(),
+        None,
+        None,
+        None,
+        None,
+    ))?;
+    let pvcf_full_stats = run_merge_pipeline(&opts.merge_config(
+        vec![s1_path.clone(), s2_path],
+        dir.path().join("pvcf_full.bcf"),
+        Some(base_s0.clone()),
+        None,
+        None,
+        None,
+    ))?;
+    assert_eq!(pvcf_full_stats.boundary_warnings, full_stats.boundary_warnings);
+
+    // 2. Targeted -r chr1:501-1000 across fresh, --store, and --pvcf: left_omitted_sites == 1.
+    let mut win1_target = TargetRegions::new();
+    win1_target.add_interval("chr1", 501, 1000)?;
+    for (label, stats) in [
+        (
+            "fresh",
+            run_merge_pipeline(&opts.merge_config(
+                gvcfs.clone(),
+                dir.path().join("reg_win1_fresh.bcf"),
+                None,
+                None,
+                None,
+                Some(win1_target.clone()),
+            ))?,
+        ),
+        (
+            "store",
+            run_merge_pipeline(&opts.merge_config(
+                Vec::new(),
+                dir.path().join("reg_win1_store.bcf"),
+                None,
+                Some(store_path),
+                None,
+                Some(win1_target.clone()),
+            ))?,
+        ),
+        (
+            "pvcf_homref_new",
+            // Even when Window 1 has no owned sites and no dirty sites (base_s0 only at 600? Here 600 is in base_s0;
+            // also check pure empty-window-records below).
+            run_merge_pipeline(&opts.merge_config(
+                vec![s1_path.clone()],
+                dir.path().join("reg_win1_pvcf.bcf"),
+                Some(base_s0),
+                None,
+                None,
+                Some(win1_target.clone()),
+            ))?,
+        ),
+    ] {
+        assert_eq!(
+            stats.boundary_warnings.right_clamped_sites, 0,
+            "[{label}] unexpected right clamp"
+        );
+        assert_eq!(
+            stats.boundary_warnings.left_omitted_sites, 1,
+            "[{label}] expected 1 deduplicated left-omitted site"
+        );
+        assert_eq!(
+            stats.boundary_warnings.left_omitted_example,
+            Some((String::from("chr1"), 495, 510, 501)),
+            "[{label}] unexpected left-omitted example"
+        );
+    }
+
+    // 2b. --pvcf where target window has NO owned base sites and NO dirty sites, only spanning record.
+    let s0_only_del = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=494\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t495\t.\t{del_ref_16}\tA,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1.0,0:900,90,0,900,90,990\n\
+chr1\t511\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n",
+        hdr = hdr("S0")
+    );
+    let s0_only_del_path = dir.path().join("S0_only_del.g.vcf.gz");
+    write_indexed_gvcf(&s0_only_del_path, &s0_only_del)?;
+    let base_only_del = dir.path().join("base_only_del.bcf");
+    run_merge_pipeline(&opts.merge_config(
+        vec![s0_only_del_path],
+        base_only_del.clone(),
+        None,
+        None,
+        None,
+        None,
+    ))?;
+    let pvcf_empty_win_stats = run_merge_pipeline(&opts.merge_config(
+        vec![s1_path.clone()],
+        dir.path().join("pvcf_empty_win.bcf"),
+        Some(base_only_del),
+        None,
+        None,
+        Some(win1_target),
+    ))?;
+    assert_eq!(pvcf_empty_win_stats.boundary_warnings.left_omitted_sites, 1);
+
+    // 3. No false positive when upstream deletion enters window via window expansion (495..=510)
+    //    but does NOT overlap the actual target [520, 1000].
+    let mut far_target = TargetRegions::new();
+    far_target.add_interval("chr1", 520, 1000)?;
+    let far_stats = run_merge_pipeline(&opts.merge_config(
+        gvcfs.clone(),
+        dir.path().join("reg_far.bcf"),
+        None,
+        None,
+        None,
+        Some(far_target),
+    ))?;
+    assert_eq!(far_stats.boundary_warnings.left_omitted_sites, 0);
+    assert_eq!(far_stats.boundary_warnings.right_clamped_sites, 0);
+
+    // 4. No false positive for left_omitted_sites when owning window 0 WAS active (-r chr1:480-1020).
+    let mut span_both_target = TargetRegions::new();
+    span_both_target.add_interval("chr1", 480, 1020)?;
+    let both_stats = run_merge_pipeline(&opts.merge_config(
+        gvcfs,
+        dir.path().join("reg_both.bcf"),
+        None,
+        None,
+        None,
+        Some(span_both_target),
+    ))?;
+    assert_eq!(both_stats.boundary_warnings.right_clamped_sites, 1);
+    assert_eq!(both_stats.boundary_warnings.left_omitted_sites, 0);
+
+    // 5. No false positive for DeepVariant right-padded multiallelic SNPs where only the
+    //    trimmed 1-bp SNP is called and the uncalled candidate deletion is pruned.
+    let s0_padded_snp = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=494\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t495\t.\tACGTACGTACGTACGT\tTCGTACGTACGTACGT,A,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0,0:0.5,0,0:450,0,450,500,500,990,500,500,990,990\n\
+chr1\t511\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n",
+        hdr = hdr("S0")
+    );
+    let s0_padded_snp_path = dir.path().join("S0_padded_snp.g.vcf.gz");
+    write_indexed_gvcf(&s0_padded_snp_path, &s0_padded_snp)?;
+    let mut win1_only = TargetRegions::new();
+    win1_only.add_interval("chr1", 501, 1000)?;
+    let padded_snp_stats = run_merge_pipeline(&opts.merge_config(
+        vec![s0_padded_snp_path, s1_path.clone()],
+        dir.path().join("padded_snp.bcf"),
+        None,
+        None,
+        None,
+        Some(win1_only),
+    ))?;
+    assert_eq!(padded_snp_stats.boundary_warnings.left_omitted_sites, 0);
+
+    // 6. Deterministic earliest `win_start` tie-breaking when one deletion spans 2+ active windows.
+    let long_del_516: String = std::iter::repeat_n('A', 516).collect();
+    let s0_multi_win = format!(
+        "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=494\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n\
+chr1\t495\t.\t{long_del_516}\tA,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1.0,0:900,90,0,900,90,990\n\
+chr1\t1011\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:DP:PL\t0/0:50:30:30:0,60,600\n",
+        hdr = hdr("S0")
+    );
+    let s0_multi_win_path = dir.path().join("S0_multi_win.g.vcf.gz");
+    write_indexed_gvcf(&s0_multi_win_path, &s0_multi_win)?;
+    let mut win1_2_target = TargetRegions::new();
+    win1_2_target.add_interval("chr1", 501, 1500)?;
+    let multi_win_stats = run_merge_pipeline(&opts.merge_config(
+        vec![s0_multi_win_path, s1_path],
+        dir.path().join("multi_win_span.bcf"),
+        None,
+        None,
+        None,
+        Some(win1_2_target),
+    ))?;
+    assert_eq!(multi_win_stats.boundary_warnings.left_omitted_sites, 1);
+    assert_eq!(
+        multi_win_stats.boundary_warnings.left_omitted_example,
+        Some((String::from("chr1"), 495, 1010, 501))
+    );
+
+    Ok(())
+}

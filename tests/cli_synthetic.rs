@@ -1833,3 +1833,189 @@ chr1\t120002\t.\tT\t<*>\t0\t.\tEND=150000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:39:22:24:
 
     Ok(())
 }
+
+#[test]
+fn test_cli_window_boundary_warnings_stderr() -> Result<()> {
+    let dir = tempdir()?;
+    let hdr = |sample: &str| {
+        format!(
+            concat!(
+                "##fileformat=VCFv4.2\n",
+                "##contig=<ID=chr1,length=2000>\n",
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}\n",
+            ),
+            sample = sample,
+        )
+    };
+    let s0_path = dir.path().join("S0.g.vcf.gz");
+    let s1_path = dir.path().join("S1.g.vcf.gz");
+    write_indexed_gvcf_from_str(
+        &s0_path,
+        &format!(
+            "{hdr}\
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=494\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600\n\
+chr1\t495\t.\tACGTACGTACGTACGT\tA,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1,0:900,90,0,900,90,990\n\
+chr1\t511\t.\tA\t<*>\t0\t.\tEND=599\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600\n\
+chr1\t600\t.\tC\tT,<*>\t45.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:450,0,450,500,500,990\n\
+chr1\t601\t.\tA\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600\n",
+            hdr = hdr("S0")
+        ),
+    )?;
+    write_indexed_gvcf_from_str(
+        &s1_path,
+        &format!(
+            "{hdr}chr1\t1\t.\tA\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600\n",
+            hdr = hdr("S1")
+        ),
+    )?;
+
+    // 1a. Normal whole-contig merge (no -r, no --verbose) suppresses right-clamp stderr noise.
+    let out_quiet_whole = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "--window-size",
+            "500",
+            "-o",
+            dir.path().join("right_quiet.bcf").to_str().unwrap(),
+            s0_path.to_str().unwrap(),
+            s1_path.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(
+        out_quiet_whole.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_quiet_whole.stderr)
+    );
+    let quiet_whole_stderr = String::from_utf8_lossy(&out_quiet_whole.stderr);
+    assert!(
+        !quiet_whole_stderr.contains("[globster] Warning:"),
+        "expected no boundary warnings on quiet whole-contig merge, got: {quiet_whole_stderr}"
+    );
+
+    // 1b. Whole-contig merge with --verbose prints the right-clamp summary warning on stderr.
+    let out_verbose_whole = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "--verbose",
+            "--window-size",
+            "500",
+            "-o",
+            dir.path().join("right_verbose.bcf").to_str().unwrap(),
+            s0_path.to_str().unwrap(),
+            s1_path.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(
+        out_verbose_whole.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_verbose_whole.stderr)
+    );
+    let verbose_whole_stderr = String::from_utf8_lossy(&out_verbose_whole.stderr);
+    assert!(
+        verbose_whole_stderr.contains("[globster] Warning: 1 emitted site(s) extended past a window_end boundary")
+            && verbose_whole_stderr.contains("chr1:495-510 past window_end 500"),
+        "expected right-clamp warning on --verbose whole-contig merge, got: {verbose_whole_stderr}"
+    );
+    assert!(
+        !verbose_whole_stderr.contains("upstream multi-base variant"),
+        "unexpected left-omitted warning on whole-contig merge: {verbose_whole_stderr}"
+    );
+
+    // 1c. Targeted -r merge (without --verbose) prints the right-clamp summary warning on stderr.
+    let out_right_target = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "--window-size",
+            "500",
+            "-r",
+            "chr1:480-1020",
+            "-o",
+            dir.path().join("right_target.bcf").to_str().unwrap(),
+            s0_path.to_str().unwrap(),
+            s1_path.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(
+        out_right_target.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_right_target.stderr)
+    );
+    let right_target_stderr = String::from_utf8_lossy(&out_right_target.stderr);
+    assert!(
+        right_target_stderr.contains("[globster] Warning: 1 emitted site(s) extended past a window_end boundary")
+            && right_target_stderr.contains("chr1:495-510 past window_end 500"),
+        "expected right-clamp warning on targeted -r merge, got: {right_target_stderr}"
+    );
+
+    // 2a. Left-omitted deletion on -r chr1:501-1000 emits left-omitted summary warning with '*' clause.
+    let out_left = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "--window-size",
+            "500",
+            "-r",
+            "chr1:501-1000",
+            "-o",
+            dir.path().join("left.bcf").to_str().unwrap(),
+            s0_path.to_str().unwrap(),
+            s1_path.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(out_left.status.success(), "{}", String::from_utf8_lossy(&out_left.stderr));
+    let left_stderr = String::from_utf8_lossy(&out_left.stderr);
+    assert!(
+        left_stderr.contains("[globster] Warning: 1 upstream multi-base variant(s) overlapped a target region")
+            && left_stderr.contains("chr1:495-510 before window_start 501")
+            && left_stderr.contains("downstream spanning '*' alleles were still applied"),
+        "expected left-omitted warning with '*' clause on stderr, got: {left_stderr}"
+    );
+    assert!(
+        !left_stderr.contains("window_end boundary"),
+        "unexpected right-clamp warning on -r chr1:501-1000: {left_stderr}"
+    );
+
+    // 2b. With --no-spanning-deletions, the left-omitted warning omits the spanning '*' clause.
+    let out_left_no_star = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "--window-size",
+            "500",
+            "--no-spanning-deletions",
+            "-r",
+            "chr1:501-1000",
+            "-o",
+            dir.path().join("left_no_star.bcf").to_str().unwrap(),
+            s0_path.to_str().unwrap(),
+            s1_path.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(
+        out_left_no_star.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_left_no_star.stderr)
+    );
+    let left_no_star_stderr = String::from_utf8_lossy(&out_left_no_star.stderr);
+    assert!(
+        left_no_star_stderr.contains("[globster] Warning: 1 upstream multi-base variant(s) overlapped a target region")
+            && left_no_star_stderr.contains("chr1:495-510 before window_start 501")
+            && !left_no_star_stderr.contains("spanning '*' alleles"),
+        "expected left-omitted warning without '*' clause on stderr, got: {left_no_star_stderr}"
+    );
+
+    // 3. Clean targeted merge without boundary crossings produces no boundary warnings on stderr.
+    let out_clean = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "--window-size",
+            "1000",
+            "-r",
+            "chr1:480-1000",
+            "-o",
+            dir.path().join("clean.bcf").to_str().unwrap(),
+            s0_path.to_str().unwrap(),
+            s1_path.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(out_clean.status.success(), "{}", String::from_utf8_lossy(&out_clean.stderr));
+    let clean_stderr = String::from_utf8_lossy(&out_clean.stderr);
+    assert!(
+        !clean_stderr.contains("[globster] Warning:"),
+        "expected no warnings on clean targeted merge, got: {clean_stderr}"
+    );
+
+    Ok(())
+}
