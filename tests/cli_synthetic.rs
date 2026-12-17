@@ -183,7 +183,12 @@ fn record_signature(header: &vcf::Header, rec: &RecordBuf) -> RecordSignature {
     let chrom = rec.reference_sequence_name().to_string();
     let pos = usize::from(rec.variant_start().expect("expected variant position"));
     let ref_bases = rec.reference_bases().to_string();
-    let alt_bases: Vec<String> = rec.alternate_bases().as_ref().to_vec();
+    let alt_bases: Vec<String> = rec
+        .alternate_bases()
+        .as_ref()
+        .iter()
+        .map(|a| a.clone().unwrap_or_else(|| ".".to_string()))
+        .collect();
     let filters: Vec<String> = rec
         .filters()
         .iter(header)
@@ -1486,7 +1491,7 @@ fn test_cli_local_alleles_vcf45_pvcf_and_above_253_alts() -> Result<()> {
             .alternate_bases()
             .as_ref()
             .iter()
-            .map(|a| a.to_string())
+            .map(|a| a.as_deref().unwrap_or(".").to_string())
             .collect();
         for check_sample in [254usize, 259usize] {
             let expected_idx = alt_vec

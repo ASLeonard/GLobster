@@ -15,6 +15,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.9.0] - 2026-12-17
+
+### Added
+- **Single-File `.glst` (`ornatus` v1) Lossless Binary gVCF Store (`src/store.rs`, `src/lib.rs`, `src/pvcf.rs`, `src/main.rs`)**:
+  - Added `--write-store` and `--store` (alongside `--store-batch-size` default `256`, `--store-compression-level` default `2`, `--store-no-raw-headers`, and `--store-external-index` `.glidx` sidecar) to archive parsed `<*>` reference blocks, variants, caller provenance, and raw headers in a single-file tile store.
+  - Supports re-merging/subsetting from `--store` without raw `.g.vcf.gz` files, in-place or cloned appending (`--store ... --write-store ...`) with automatic `--window-size` tile pinning, isolated store ingest pool with coalesced/prefetched tile reads, async background `.glst` writer, Linux `posix_fadvise(DONTNEED)` reclaim, and store-backed exact sparse `--pVCF` updates.
+- **Per-Sample `.g.vcf.gz` Export from `.glst` (`src/export.rs`, `src/store.rs`, `src/main.rs`)**:
+  - Added `--write-gvcfs` (`--write-gVCFs`), optional indexed `--fasta` (falling back to `REF=N` when omitted), `--samples`, and `--samples-file` to reconstruct per-sample `.g.vcf.gz` + `.tbi`/`.csi` files via selective sample tile decoding and tile-boundary `RefBlock` stitching.
+- **Opt-In VCF v4.5 Local Alleles & Wide Allele Indices (`src/genotyper.rs`, `src/writer.rs`, `src/pvcf.rs`, `src/schema.rs`)**:
+  - Added `--local-alleles` to emit VCF v4.5 `FORMAT/LAA`, `LAD`, `LVAF`, and `LPL` with $O(1)$ `RefBlock`/spanning-deletion handling and dense ↔ local cross-mode `--pVCF` support.
+  - Widened `GenotypeAllele` to `u16` (supporting up to 65,533 cohort `ALT` alleles), upgraded BCF `FORMAT/GT` to `Int16` above 62 ALTs, and encoded BCF `FORMAT/LAA` as `Int32` above 32,767 ALTs without sentinel collision.
+- **Docker Release Image & CI/GHCR Workflows (`Dockerfile`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`)**:
+  - Added multi-stage `linux/amd64` `Dockerfile` (with `BUILD_PORTABLE=1` build arg), automated GHCR container publishing on `v*` tags, Node 24 CI actions, and a main-branch Docker smoke test.
+- **Downstream QC Docs, Benchmarks & Parity/Fuzz Test Suites (`docs/benchmarks.md`, `docs/usage.md`, `tests/parity_matrix.rs`, `tests/export_gvcf.rs`)**:
+  - Added `bcftools 1.24+` and Hail `0.2.x` recipes (including `VCFv4.5` header patching), `N=2,507` 1000 Genomes `chr20` benchmarks vs GLnexus `v1.2.7`, cross-mode parity matrix (including `--write-gvcfs` export-then-remerge round-trips), and a randomized `.glst` store fuzz suite.
+- **Micro-Window Boundary Summary Warnings (`src/lib.rs`)**:
+  - Added `WindowBoundaryWarnings` and `MergeStats::boundary_warnings` across fresh, `--store`, and `--pVCF` merges, printing end-of-run `stderr` summary warnings for `-r`/`-R` omitted upstream spanning variants (`left_omitted_sites`) and for right-clamped sites (`right_clamped_sites`, emitted on `stderr` under `-r`/`-R` or `--verbose`).
+
+### Changed
+- **Default VCF v4.2 Output (`src/writer.rs`, `src/main.rs`)**:
+  - Emits `##fileformat=VCFv4.2` with dense `AD`/`VAF`/`PL` by default for broad downstream tool compatibility; `##fileformat=VCFv4.5` is opt-in via `--local-alleles`.
+- **Dedicated Ingest Pool & Fixed Default Ring Concurrency (`src/lib.rs`, `src/main.rs`)**:
+  - Decoupled Phase 1 batch ingestion onto a dedicated `globster-ing` Rayon pool and switched streaming mode back to fixed `min(threads, samples)` ring readers by default with opt-in `--adaptive-io` (eliminating the adaptive I/O ratchet; `--no-adaptive-io` retained for compatibility).
+- **Bounded-Memory & Parallel `--pVCF` Updates (`src/pvcf.rs`, `src/lib.rs`, `src/index.rs`)**:
+  - Bounded memory per sub-region in `--pVCF` mode, reused open file handles and headers across sub-regions, and parallelized base pVCF record parsing.
+- **Aggregate Cohort Provenance Headers (`src/writer.rs`, `src/pvcf.rs`)**:
+  - Dropped `--sample-headers` in favor of compact aggregate `##GLobster_input_profile` summary headers on heterogeneous cohorts (with misaligned partial pVCF reconciliation).
+- **Per-ALT `INFO/HWE` & `INFO/ExcHet`, and Homopolymer Filter Default (`src/genotyper.rs`, `src/writer.rs`, `src/main.rs`)**:
+  - Updated `INFO/HWE` and `INFO/ExcHet` to `Number=A` per-ALT emission matching `bcftools +fill-tags`; defaulted `--max-homopolymer-alleles` to `0` (disabled) and excluded `INFO/UNCALLED` from homopolymer allele counting.
+- **Dependencies (`Cargo.toml`, `Cargo.lock`, `docs/installation.md`)**:
+  - Updated `noodles` (`0.120.0` → `0.121.0`), `sirocco` (`0.4.1` → `0.4.2`), `memchr` (`2.8.3` → `2.8.4`), and transitive lockfile dependencies (`zlib-rs 0.6.10`, `serde 1.0.230`, `indexmap 2.15.0`, `getrandom 0.4.4`, `borsh 1.9.0`, `cc 1.14.0`, etc.); updated documented Rust MSRV in `docs/installation.md` to `rustc >= 1.91`.
+
+### Fixed
+- **Target Region (`-r`/`-R`) Spanning Coverage (`src/index.rs`, `src/pvcf.rs`, `src/store.rs`)**:
+  - Expanded `-r`/`-R` target fetches to full overlapped Micro-Windows across direct gVCF, `--pVCF`, and `--store` modes so multi-base deletions inside overlapped windows preserve reference coverage.
+- **Spanning Deletions & Phasing (`src/genotyper.rs`, `src/pl.rs`, `src/pvcf.rs`)**:
+  - Converted hemizygous `1/1` calls under `0/1` upstream deletions to `1/*`; masked deletion-overlapped samples without a local called variant under `--no-spanning-deletions` (`./.` / `.` with `RNC` `--`/`-`); projected multiallelic upstream spanning deletions across `AD`, `VAF`, and `PL`; prevented `*` corruption and preserved phased spanning-deletion `PS` in `--pVCF` even when the upstream deletion is unphased; scoped multi-base missing calls in `--pVCF` so they do not poison overlapping `0/0` sites.
+- **Sex-Aware Ploidy & Haploid `PL` (`src/ploidy.rs`, `src/pl.rs`, `src/pvcf.rs`)**:
+  - Added support for DeepVariant sex-aware homozygous diploid records (`0/0`/`1/1`/`./.`) in configured haploid regions, RefBlock `PL` coercion, per-site PAR checks, zero-ploidy `.` preservation on bridged deletions, and haploid local-to-dense `PL` conversion.
+
+---
+
 ## [0.8.0] - 2026-11-26
 
 ### Added

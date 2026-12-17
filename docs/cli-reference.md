@@ -18,11 +18,11 @@
 | Flag | Description | Default |
 | :--- | :--- | :--- |
 | `--store <FILE>` | Existing `.glst` binary gVCF store file to read samples from | — |
-| `--write-store <FILE>` | Output `.glst` binary gVCF store file to create or append during merge/update | — |
+| `--write-store <FILE>` | Output `.glst` binary gVCF store file to create or append during merge/update (cannot be combined with `-r`/`-R`) | — |
 | `--store-batch-size <N>` | Number of samples grouped per `.glst` sample batch | `256` |
 | `--store-compression-level <LEVEL>` | Compression level for `.glst` store payloads (`0` = raw, `1..=9` = DEFLATE) | `2` |
 | `--store-no-raw-headers` | Omit verbatim raw VCF header templates from `.glst` store headers | Off |
-| `--store-external-index` | Write the `.glst` master tile directory to a separate `.glidx` sidecar file | Off |
+| `--store-external-index` | Write the `.glst` master tile directory to a separate `<store>.glidx` sidecar file instead of embedding at EOF | Off |
 | `--write-gvcfs`, `--write-gVCFs <DIR>` | Export per-sample `.g.vcf.gz` (+ `.tbi`/`.csi`) files from `--store` into `<DIR>` | — |
 | `--fasta <FILE>` | Indexed reference FASTA (`.fa`/`.fasta` with `.fai`, or BGZF `.fa.gz` with `.fai` + `.gzi`) for `--write-gvcfs` (strongly recommended; required for identical round-trips and GATK / `bcftools norm`) | Optional (`REF=N` fallback on `<*>` blocks) |
 | `--samples <SAMPLES>` | Comma-separated sample names to export with `--write-gvcfs` | All samples in `--store` |
@@ -48,9 +48,9 @@
 | :--- | :--- | :--- |
 | `--min-sample-dp <INT>` | Mask individual sample genotypes with sample `DP` below this threshold to missing (`./.` or `.`; `0` = disabled) | `0` |
 | `--min-sample-gq <INT>` | Mask individual sample genotypes with sample `GQ` below this threshold to missing (`./.` or `.`; `0` = disabled) | `0` |
-| `--local-alleles` | Emit **VCF v4.5** (`##fileformat=VCFv4.5`) with per-sample localized `FORMAT/LAA`, `LAD`, `LVAF`, `LPL` (`Number=LA`/`LR`/`LG`) instead of dense `AD`/`VAF`/`PL`, avoiding $O(K^2)$ `PL` expansion on high-multiallelic sites (both `.vcf.gz` and `.bcf`, plus `--pVCF` updates; requires VCF v4.5-aware tools such as `bcftools 1.20+`, `htslib`/`pysam`, or `PLINK2`) | Off (`VCFv4.2` dense `AD`/`VAF`/`PL`) |
+| `--local-alleles` | Emit **VCF v4.5** (`##fileformat=VCFv4.5`) with per-sample localized `FORMAT/LAA`, `LAD`, `LVAF`, `LPL` (`Number=LA`/`LR`/`LG`) instead of dense `AD`/`VAF`/`PL`, avoiding $O(K^2)$ `PL` expansion on high-multiallelic sites (both `.vcf.gz` and `.bcf`, plus `--pVCF` updates; requires VCF v4.5-aware tools such as `bcftools 1.20+` (`1.24+` recommended), `htslib`/`pysam`, or `PLINK2`) | Off (`VCFv4.2` dense `AD`/`VAF`/`PL`) |
 | `--rnc` | Emit conditional per-sample `FORMAT/RNC` reason-for-no-call codes (`I`, `D`, `Q`, `M`, `P`, `-`, `L`, `C`, `Z`) on sites with at least one no-call reason | Off |
-| `--info <FIELDS>` | Comma-separated optional site-level `INFO` annotations (`NONE`, `ALL`, `MAF`, `F_MISSING`, `AC_Hom`, `AC_Het`, `AC_Hemi`, `HWE`, `ExcHet`, `AB`, `PASS_AC`, `HP`) | `NONE` |
+| `--info <FIELDS>` | Comma-separated optional site-level `INFO` annotations (`NONE`, `ALL`, `MAF`, `F_MISSING`, `AC_Hom`, `AC_Het`, `AC_Hemi`, `HWE`, `ExcHet` [per-ALT, `Number=A`], `AB`, `PASS_AC`, `HP`) | `NONE` |
 | `--id-mode <MODE>` | Variant `ID` format: `allele` (`<CHROM>_<POS>_<REF>_<ALT>`, `;`-separated on multiallelics), `none` (`.`), `hash` (`v_<20 base36>`), or `sequential` (`1,2,3,...`) | `allele` |
 
 ## Parallelism, Batching & Memory
@@ -59,9 +59,9 @@
 | :--- | :--- | :--- |
 | `-t`, `--threads <N>` | Number of Rayon worker threads across ingest, genotyping, and BGZF compression | All logical cores |
 | `--macro-region-size <INT>` | Genomic Macro-Region span in base pairs | `30000000` |
-| `--window-size <BP>` | Genomic Micro-Window span in base pairs (scales down only when `--memory-budget` is set) | `100000` |
+| `--window-size <BP>` | Genomic Micro-Window span in base pairs (scales down only when `--memory-budget` is set; pins to the store's tile size when omitted while appending to an existing `.glst` store) | `100000` |
 | `--memory-budget <SIZE\|auto>` | Optional total process memory budget (`64G`, `32GiB`, `16384M`, bare GiB integer, or `auto` for cgroup/host RAM) — see [How `--memory-budget` Filters Down](memory-and-io.md#how---memory-budget-filters-down) | Uncapped (throughput-first) |
-| `-v`, `--verbose` | Print per-batch coordinates, timings, I/O telemetry, adaptive concurrency changes, and RSS to stderr | Off |
+| `-v`, `--verbose` | Print per-batch coordinates, timings, I/O telemetry, adaptive concurrency changes, RSS, and right-edge window-boundary warnings to stderr | Off |
 
 ## I/O & Compression
 
@@ -71,5 +71,5 @@
 | `--read-buffer-kb <KIB>` | Per-sample sequential read block size in KiB | `4096` in stream mode (unless `--memory-budget` scales down); `64` in indexed mode |
 | `--adaptive-io` | Opt in to adaptive streaming I/O concurrency (scales ring readers up to `2 * min(threads, samples)` when wall-clock throughput improves; steps down on sustained congestion) | Off (fixed `min(threads, samples)` readers) |
 | `--no-adaptive-io` | Explicitly pin ring readers to `min(threads, samples)` (default behavior; kept for compatibility) | Default |
-| `--read-ahead-blocks <N>` | Per-sample async read-ahead ring buffer depth in blocks (`0` = disabled/synchronous) | `1` in stream mode (unless `--memory-budget` scales down) |
+| `--read-ahead-blocks <N>` | Per-sample async read-ahead ring buffer depth in blocks (`0` = fallback to indexed mode) | `1` in stream mode (unless `--memory-budget` scales down) |
 | `--compression-level`, `--compress-level <LEVEL>` | BGZF output compression level (`0` = uncompressed BGZF, `1` = fastest, `4` = fast default, `6` = zlib default, up to `9` via `sirocco` DEFLATE) | `4` |

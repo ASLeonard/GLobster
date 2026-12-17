@@ -55,7 +55,7 @@ To constrain memory on tighter nodes or containers, pass **`--memory-budget <SIZ
 
 5. **Step 3 — Streaming Read Ring (`--read-buffer-kb` & `--read-ahead-blocks`):**
    - For whole-genome streaming with cached FDs, GLobster assigns `ring_budget = clamp(B / 4, 64 MiB, 16 GiB)` and `per_sample = ring_budget / N`:
-     - If `per_sample < 128 KiB`, async ring lookahead disables automatically (`--read-buffer-kb 64 --read-ahead-blocks 0`, synchronous streaming).
+     - If `per_sample < 128 KiB`, async ring lookahead disables automatically (`read_ahead_blocks = 0`, falling back to indexed mode with `64 KiB` read buffers).
      - Otherwise, GLobster picks a stripe-aligned power-of-two read block `buf_cap = floor_pow2(clamp(per_sample / 2, 64 KiB, 4 MiB))` and lookahead depth `read_ahead_blocks = clamp(per_sample / buf_cap - 1, 1, clamp(4 MiB / buf_cap, 1, 4))`.
    - Together, `1` active `cur_buf` plus `read_ahead_blocks` queued ring blocks per sample always obey `N * (read_ahead_blocks + 1) * buf_cap <= ring_budget`. (Non-stream / `--io-mode indexed` runs always use `64 KiB` buffers and `read_ahead_blocks = 0`.)
 
@@ -68,7 +68,7 @@ To constrain memory on tighter nodes or containers, pass **`--memory-budget <SIZ
 | `1,087` | `16G` | `50,000 bp` | `768 MiB` (`5` win = `250 kb`) | `1024 KiB × 2` (`3.18 GiB`) |
 | `4,000` | `64G` | `50,000 bp` | `3,264 MiB` (`6` win = `300 kb`) | `2048 KiB × 1` (`15.63 GiB`) |
 | `4,000` | `16G` | `12,500 bp` | `768 MiB` (`6` win = `75 kb`) | `512 KiB × 1` (`3.91 GiB`) |
-| `8,000` | `2G` | `6,250 bp` | `256 MiB` (`2` win = `12.5 kb`) | `64 KiB × 0` (sync, `~0.49 GiB`) |
+| `8,000` | `2G` | `6,250 bp` | `256 MiB` (`2` win = `12.5 kb`) | `64 KiB × 0` (indexed fallback, `~0.49 GiB`) |
 
 #### Manual Override Precedence
 
@@ -97,3 +97,11 @@ For whole-genome merges without out-of-order `-r` targets, `--io-mode auto` sele
   - On clusters with `1 MiB` progressive Lustre stripes, the default `4 MiB` sequential read block (`--read-buffer-kb 4096 --read-ahead-blocks 1`) captures high per-RPC bandwidth while keeping ring memory bounded (`8 MiB/sample`, `~8.5 GiB` at 1,087 samples).
   - On tighter `<= 32–48 GiB` nodes or multi-thousand sample cohorts, pass `--memory-budget <SIZE|auto>` (or `--read-buffer-kb 2048 --read-ahead-blocks 1`) to step ring allocations down automatically.
   - For dedicated future input gVCF directories on Lustre, flat single-stripe `4 MiB` (`lfs setstripe -c 1 -S 4M`) avoids splitting `4 MiB` reads across 2 OSTs past `1 GiB`; keep output directories on default progressive PFL striping so large cohort `.bcf`/`.vcf.gz` files widen across multiple OSTs automatically.
+
+---
+
+## 5. `.glst` Binary Store & `--pVCF` Memory/I/O
+
+- **Single-File `ornatus` v1 Tile Layout:** `--write-store` packs samples in `--store-batch-size` groups (`256` default) per Micro-Window tile compressed with `sirocco` DEFLATE level `2` (`--store-compression-level`), embedding the master tile directory at EOF (or in `<store>.glidx` with `--store-external-index`). When appending to an existing `.glst` store via `--write-store` and omitting `--window-size`, GLobster pins the window size to the existing store's tile size.
+- **Store Ingest, Prefetch & Async Writer Pools:** Reading from `--store` runs on an isolated store ingest pool with coalesced tile reads and multi-window prefetching (prefetch depth `4` by default, scaling to `2` under `--memory-budget < 16 GiB` and `1` under `< 8 GiB`). Writing via `--write-store` uses a dedicated async background writer queue (depth `6` by default, scaling to `2` under `--memory-budget < 16 GiB`) and issues Linux `posix_fadvise(POSIX_FADV_DONTNEED)` cache eviction across large `.glst` reads and writes.
+- **Bounded-Memory & Parallel `--pVCF` Updates:** Incremental `--pVCF` updates split Macro-Regions into sub-regions sized to `--memory-budget` (falling back to `--store` or `.tbi`/`.csi` lookups only on dirty windows), reuse open file handles/headers across sub-regions, and decode base pVCF records in parallel.

@@ -2053,7 +2053,10 @@ fn bcf_record_buf_to_merged(
     let ref_allele = AlleleBytes::from_slice(rec_buf.reference_bases().as_bytes());
     let mut alt_alleles: SmallVec<[AlleleBytes; 2]> = SmallVec::new();
     for alt in rec_buf.alternate_bases().as_ref() {
-        alt_alleles.push(AlleleBytes::from_slice(alt.as_bytes()));
+        let alt_str = alt
+            .as_deref()
+            .ok_or_else(|| anyhow!("BCF record contains missing ALT allele"))?;
+        alt_alleles.push(AlleleBytes::from_slice(alt_str.as_bytes()));
     }
     let k = alt_alleles.len();
     let qual = rec_buf.quality_score().unwrap_or(0.0);
