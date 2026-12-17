@@ -55,7 +55,7 @@ To constrain memory on tighter nodes or containers, pass **`--memory-budget <SIZ
 
 5. **Step 3 — Streaming Read Ring (`--read-buffer-kb` & `--read-ahead-blocks`):**
    - For whole-genome streaming with cached FDs, GLobster assigns `ring_budget = clamp(B / 4, 64 MiB, 16 GiB)` and `per_sample = ring_budget / N`:
-     - If `per_sample < 128 KiB`, async ring lookahead disables automatically (`--read-buffer-kb 64 --read-ahead-blocks 0`, synchronous streaming).
+     - If `per_sample < 128 KiB`, async ring lookahead disables automatically (`read_ahead_blocks = 0`, falling back to indexed mode with `64 KiB` read buffers).
      - Otherwise, GLobster picks a stripe-aligned power-of-two read block `buf_cap = floor_pow2(clamp(per_sample / 2, 64 KiB, 4 MiB))` and lookahead depth `read_ahead_blocks = clamp(per_sample / buf_cap - 1, 1, clamp(4 MiB / buf_cap, 1, 4))`.
    - Together, `1` active `cur_buf` plus `read_ahead_blocks` queued ring blocks per sample always obey `N * (read_ahead_blocks + 1) * buf_cap <= ring_budget`. (Non-stream / `--io-mode indexed` runs always use `64 KiB` buffers and `read_ahead_blocks = 0`.)
 
@@ -68,7 +68,7 @@ To constrain memory on tighter nodes or containers, pass **`--memory-budget <SIZ
 | `1,087` | `16G` | `50,000 bp` | `768 MiB` (`5` win = `250 kb`) | `1024 KiB × 2` (`3.18 GiB`) |
 | `4,000` | `64G` | `50,000 bp` | `3,264 MiB` (`6` win = `300 kb`) | `2048 KiB × 1` (`15.63 GiB`) |
 | `4,000` | `16G` | `12,500 bp` | `768 MiB` (`6` win = `75 kb`) | `512 KiB × 1` (`3.91 GiB`) |
-| `8,000` | `2G` | `6,250 bp` | `256 MiB` (`2` win = `12.5 kb`) | `64 KiB × 0` (sync, `~0.49 GiB`) |
+| `8,000` | `2G` | `6,250 bp` | `256 MiB` (`2` win = `12.5 kb`) | `64 KiB × 0` (indexed fallback, `~0.49 GiB`) |
 
 #### Manual Override Precedence
 

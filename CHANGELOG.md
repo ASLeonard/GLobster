@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.9.0] - 2026-12-16
+## [0.9.0] - 2026-12-17
 
 ### Added
 - **Single-File `.glst` (`ornatus` v1) Lossless Binary gVCF Store (`src/store.rs`, `src/lib.rs`, `src/pvcf.rs`, `src/main.rs`)**:
@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added multi-stage `linux/amd64` `Dockerfile` (with `BUILD_PORTABLE=1` build arg), automated GHCR container publishing on `v*` tags, Node 24 CI actions, and a main-branch Docker smoke test.
 - **Downstream QC Docs, Benchmarks & Parity/Fuzz Test Suites (`docs/benchmarks.md`, `docs/usage.md`, `tests/parity_matrix.rs`, `tests/export_gvcf.rs`)**:
   - Added `bcftools 1.24+` and Hail `0.2.x` recipes (including `VCFv4.5` header patching), `N=2,507` 1000 Genomes `chr20` benchmarks vs GLnexus `v1.2.7`, cross-mode parity matrix (including `--write-gvcfs` export-then-remerge round-trips), and a randomized `.glst` store fuzz suite.
+- **Micro-Window Boundary Summary Warnings (`src/lib.rs`)**:
+  - Added `WindowBoundaryWarnings` and `MergeStats::boundary_warnings` across fresh, `--store`, and `--pVCF` merges, printing end-of-run `stderr` summary warnings for `-r`/`-R` omitted upstream spanning variants (`left_omitted_sites`) and for right-clamped sites (`right_clamped_sites`, emitted on `stderr` under `-r`/`-R` or `--verbose`).
 
 ### Changed
 - **Default VCF v4.2 Output (`src/writer.rs`, `src/main.rs`)**:
@@ -47,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Target Region (`-r`/`-R`) Spanning Coverage (`src/index.rs`, `src/pvcf.rs`, `src/store.rs`)**:
-  - Expanded `-r`/`-R` target fetches to overlapped Micro-Windows and padded fetch intervals by `1 Kbp` inside overlapped windows so upstream multi-base deletions spanning into target regions are captured.
+  - Expanded `-r`/`-R` target fetches to full overlapped Micro-Windows across direct gVCF, `--pVCF`, and `--store` modes so multi-base deletions inside overlapped windows preserve reference coverage.
 - **Spanning Deletions & Phasing (`src/genotyper.rs`, `src/pl.rs`, `src/pvcf.rs`)**:
   - Converted hemizygous `1/1` calls under `0/1` upstream deletions to `1/*`; masked deletion-overlapped samples without a local called variant under `--no-spanning-deletions` (`./.` / `.` with `RNC` `--`/`-`); projected multiallelic upstream spanning deletions across `AD`, `VAF`, and `PL`; prevented `*` corruption and preserved phased spanning-deletion `PS` in `--pVCF` even when the upstream deletion is unphased; scoped multi-base missing calls in `--pVCF` so they do not poison overlapping `0/0` sites.
 - **Sex-Aware Ploidy & Haploid `PL` (`src/ploidy.rs`, `src/pl.rs`, `src/pvcf.rs`)**:
