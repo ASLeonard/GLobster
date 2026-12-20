@@ -3679,11 +3679,22 @@ fn run_store_merge_pipeline(
     };
     let requested_store_plan: Option<StoreContigPlan> =
         if let Some(ref write_path) = config.write_store {
-            Some(plan_write_store_contigs(
+            let plan = plan_write_store_contigs(
                 write_path,
                 &contigs,
                 config.target_regions.as_ref(),
-            )?)
+            )?;
+            if !raw_new_samples.is_empty()
+                && let Some(ref tr) = config.target_regions
+            {
+                tr.validate_whole_contigs(&new_contigs).with_context(|| {
+                    format!(
+                        "cannot append incoming gVCFs to --write-store ({}) with --regions/-r/-R",
+                        write_path.display()
+                    )
+                })?;
+            }
+            Some(plan)
         } else {
             None
         };
@@ -4754,17 +4765,17 @@ fn run_pvcf_update_pipeline(
     }
 
     let mut store_existing_map: Vec<(usize, usize)> = Vec::new();
-    let mut existing_has_backing: Vec<bool> =
-        existing_gvcfs.iter().map(|g| g.is_some()).collect();
+    let existing_has_gvcf: Vec<bool> = existing_gvcfs.iter().map(|g| g.is_some()).collect();
+    let mut existing_in_store: Vec<bool> = vec![false; num_existing];
     let mut store_prov_by_pvcf_idx: Vec<Option<&crate::index::SampleCallerProvenance>> =
         vec![None; num_existing];
     if let Some(ref sr) = store_reader {
         for (pvcf_idx, name) in pvcf.sample_names.iter().enumerate() {
-            if !existing_has_backing[pvcf_idx]
+            if !existing_has_gvcf[pvcf_idx]
                 && let Some(store_idx) = sr.sample_index(name)
             {
                 store_existing_map.push((store_idx, pvcf_idx));
-                existing_has_backing[pvcf_idx] = true;
+                existing_in_store[pvcf_idx] = true;
                 store_prov_by_pvcf_idx[pvcf_idx] = Some(&sr.sample_provenance()[store_idx]);
             }
         }
@@ -4864,6 +4875,17 @@ fn run_pvcf_update_pipeline(
                 &contigs,
                 config.target_regions.as_ref(),
             )?;
+            if !new_samples.is_empty()
+                && let Some(ref tr) = config.target_regions
+            {
+                tr.validate_whole_contigs(&cohort_contigs)
+                    .with_context(|| {
+                        format!(
+                            "cannot append incoming gVCFs to --write-store ({}) with --regions/-r/-R",
+                            write_path.display()
+                        )
+                    })?;
+            }
             if let Some(ref store_path) = config.input_store
                 && let Some(ref sr) = store_reader
             {
@@ -5269,10 +5291,17 @@ fn run_pvcf_update_pipeline(
         TargetRegions::coalesce_in_place(&mut macro_dirty_intervals);
         genotype_encode_secs += t_classify.elapsed().as_secs_f64();
 
-        // Phase 3: Sparse on-demand lookup on existing store / gVCFs (only if dirty intervals exist)
+        // Phase 3: Sparse on-demand lookup on existing store / gVCFs (only if dirty intervals exist).
+        // Only treat the store as backing `region.contig_name` when it actually has data on that
+        // contig; otherwise fall back to pVCF-synthesized buffers so per-chromosome stores do not
+        // overwrite existing genotypes on other chromosomes with `./.`.
+        let store_backs_contig = store_reader
+            .as_ref()
+            .is_some_and(|sr| sr.has_contig_data(&region.contig_name));
         let t_sparse = Instant::now();
         let mut dirty_existing: Vec<Vec<PackedWindowBuffer>> = if !macro_dirty_intervals.is_empty()
             && has_any_existing_source
+            && store_backs_contig
             && let Some(ref sr) = store_reader
             && !store_existing_map.is_empty()
         {
@@ -5402,7 +5431,9 @@ fn run_pvcf_update_pipeline(
             } else {
                 let mut sample_buffers = dirty_existing[w_idx].clone();
                 let mut any_synthesized_existing = false;
-                for (s_idx, &has_backing) in existing_has_backing.iter().enumerate() {
+                for s_idx in 0..num_existing {
+                    let has_backing = existing_has_gvcf[s_idx]
+                        || (store_backs_contig && existing_in_store[s_idx]);
                     if !has_backing {
                         any_synthesized_existing = true;
                         sample_buffers[s_idx] = synthesize_existing_sample_window_buffer(

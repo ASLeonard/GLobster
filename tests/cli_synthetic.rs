@@ -2266,11 +2266,46 @@ fn test_cli_write_store_whole_contig_regions() -> Result<()> {
     assert_eq!(chry_recs.len(), 1);
     assert_eq!(usize::from(chry_recs[0].variant_start().unwrap()), 2500);
 
+    // 3b. Passing a per-chromosome `--store` (`chr2.glst`) alongside a whole-genome `--pvcf`
+    //     without `--write-store` must fall back to pVCF synthesis on contigs absent from the
+    //     store (`chr1`, `chr3`) instead of erasing existing genotypes to `./.`.
+    let wg_bcf = dir.path().join("wg.bcf");
+    let wg_pvcf_nostore = dir.path().join("wg_pvcf_nostore.bcf");
+    let wg_pvcf_chr2store = dir.path().join("wg_pvcf_chr2store.bcf");
+    run_globster(&["--pvcf", &p(&wg_bcf), &s3s, "-o", &p(&wg_pvcf_nostore)]);
+    run_globster(&[
+        "--pvcf", &p(&wg_bcf), "--store", &p(&chr2_store), &s3s, "-o", &p(&wg_pvcf_chr2store),
+    ]);
+    let (h_ns, r_ns) = read_bcf_records(&wg_pvcf_nostore)?;
+    let (h_cs, r_cs) = read_bcf_records(&wg_pvcf_chr2store)?;
+    let chr1_sig_ns = r_ns.iter().map(|r| record_signature(&h_ns, r)).find(|s| s.0 == "chr1");
+    let chr1_sig_cs = r_cs.iter().map(|r| record_signature(&h_cs, r)).find(|s| s.0 == "chr1");
+    assert_eq!(chr1_sig_ns, chr1_sig_cs);
+    assert!(chr1_sig_cs.as_ref().is_some_and(|sig| {
+        sig.3.iter().any(|a| a == "G")
+            && sig.3.iter().any(|a| a == "C")
+            && sig.5[0].as_deref() == Some("0/1")
+    }));
+
     // 4. Safety rejections: none may create `-o` or a new store file, and chr2.glst stays intact.
+    let s_nolen = dir.path().join("S_nolen.g.vcf.gz");
+    let s_chr1_only = dir.path().join("S_chr1_only.g.vcf.gz");
+    write_indexed_gvcf_from_str(
+        &s_nolen,
+        "##fileformat=VCFv4.2\n##contig=<ID=chrNoLen>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS_nolen\nchrNoLen\t10\t.\tA\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:500,0,480,520,510,990\n",
+    )?;
+    write_indexed_gvcf_from_str(
+        &s_chr1_only,
+        &format!("##fileformat=VCFv4.2\n##contig=<ID=chr1,length=2000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS_chr1_only\n{r1}"),
+    )?;
+    let (nolen_s, chr1_only_s) = (p(&s_nolen), p(&s_chr1_only));
     let (chr2_s, wg_s, v3_s, stand_s) = (p(&chr2_store), p(&wg_store), p(&chr2_v3_bcf), p(&standalone_store));
     let rejection_cases: Vec<(&str, &str, Vec<&str>, bool)> = vec![
         ("partial-contig fresh", "partial-contig", vec![&s5s, "-r", "chr2:1-1000", "--write-store", "{STORE}", "-o", "{OUT}"], true),
         ("unknown contig fresh", "not found in input contig headers", vec![&s5s, "-r", "chr99", "--write-store", "{STORE}", "-o", "{OUT}"], true),
+        ("missing contig length fresh", "lacks a positive length", vec![&nolen_s, "-r", "chrNoLen", "--write-store", "{STORE}", "-o", "{OUT}"], true),
+        ("incoming gVCF missing requested contig (--store)", "not found in input contig headers", vec!["--store", &chr2_s, "--write-store", &chr2_s, "-r", "chr2", &chr1_only_s, "-o", "{OUT}"], false),
+        ("incoming gVCF missing requested contig (--pvcf)", "not found in input contig headers", vec!["--pvcf", &v3_s, "--store", &chr2_s, "--write-store", &chr2_s, "-r", "chr2", &chr1_only_s, "-o", "{OUT}"], false),
         ("mismatched in-place append (chr1 into chr2)", "mismatched --regions", vec!["--store", &chr2_s, "--write-store", &chr2_s, "-r", "chr1", &s5s, "-o", "{OUT}"], false),
         ("mismatched in-place append (chr2 into wg)", "mismatched --regions", vec!["--store", &wg_s, "--write-store", &wg_s, "-r", "chr2", &s5s, "-o", "{OUT}"], false),
         ("forgot -r appending wg gVCF into chr2 (in-place)", "additional contig(s)", vec!["--store", &chr2_s, "--write-store", &chr2_s, &s5s, "-o", "{OUT}"], false),

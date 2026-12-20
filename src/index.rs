@@ -504,9 +504,9 @@ impl TargetRegions {
         Ok(out)
     }
 
-    /// Validates that every entry in `self` covers an entire contig present in `contigs`.
-    /// Accepts unbounded whole-contig specs (`1..=u32::MAX`, e.g. `-r chr20` or `-r chr20:1-`)
-    /// as well as explicit full-length intervals (`1..=len` when `len > 0` is declared in `contigs`).
+    /// Validates that every entry in `self` covers an entire contig present in `contigs` with a
+    /// positive declared length. Accepts unbounded whole-contig specs (`1..=u32::MAX`, e.g.
+    /// `-r chr20` or `-r chr20:1-`) as well as explicit full-length intervals (`1..=len`).
     pub fn validate_whole_contigs(&self, contigs: &[ContigInfo]) -> Result<()> {
         let candidates = self.sorted_whole_contig_candidates()?;
         let contig_lengths: HashMap<&str, Option<u32>> = contigs
@@ -520,9 +520,13 @@ impl TargetRegions {
                     name
                 );
             };
-            let covers_whole =
-                iv.end == u32::MAX || len_opt.is_some_and(|len| len > 0 && iv.end >= len);
-            if !covers_whole {
+            let Some(len) = len_opt.filter(|&l| l > 0) else {
+                bail!(
+                    "--regions/-r/-R contig '{}' lacks a positive length in input contig headers and cannot be safely written as a whole-contig .glst store",
+                    name
+                );
+            };
+            if iv.end != u32::MAX && iv.end < len {
                 bail!(
                     "partial-contig --regions/-r/-R '{}:{}-{}' is not supported; only whole-contig regions (e.g. -r {}) are allowed when writing a .glst store",
                     name,
@@ -4459,9 +4463,10 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         assert!(empty.preflight_whole_contigs().is_err());
         assert!(empty.validate_whole_contigs(&contigs).is_err());
 
-        // Whole-contig names, open-ended `1-`, explicit full length, and coalesced adjacent spans pass.
+        // Whole-contig names, open-ended `1-`, explicit full length, and coalesced adjacent spans
+        // pass for contigs with positive declared lengths.
         let mut ok_named = TargetRegions::new();
-        ok_named.add_region_str("chr2,chr1:1-,chrUn,chrZero")?;
+        ok_named.add_region_str("chr2,chr1:1-")?;
         ok_named.validate_whole_contigs(&contigs)?;
 
         let mut ok_explicit = TargetRegions::new();
@@ -4472,13 +4477,15 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         ok_bed.add_bed_reader(std::io::Cursor::new("chr2\t0\t2000\n"))?;
         ok_bed.validate_whole_contigs(&contigs)?;
 
-        // Partial starts, truncated ends, disjoint intervals, bounded unknown/zero-length contigs,
-        // and unknown contigs are all rejected.
+        // Partial starts, truncated ends, disjoint intervals, missing/zero-length contigs
+        // (even unbounded), and unknown contigs are all rejected.
         for bad_spec in [
             "chr1:2-1000",
             "chr1:1-999",
             "chr1:1-400,chr1:600-1000",
+            "chrUn",
             "chrUn:1-1000",
+            "chrZero",
             "chrZero:1-1",
             "chr99",
             "chr99:1-200",
