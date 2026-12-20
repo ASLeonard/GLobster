@@ -2024,3 +2024,286 @@ chr1\t601\t.\tA\t<*>\t0\t.\tEND=2000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600\
 
     Ok(())
 }
+
+#[test]
+fn test_cli_write_store_whole_contig_regions() -> Result<()> {
+    let dir = tempdir()?;
+    let p = |path: &std::path::Path| path.to_str().unwrap().to_string();
+    let make_gvcf = |sample: &str, c1_alt: &str, c2_alt: &str, c3_alt: &str| {
+        format!(
+            concat!(
+                "##fileformat=VCFv4.2\n",
+                "##DeepVariant_version=1.10.0\n",
+                "##contig=<ID=chr1,length=2000>\n",
+                "##contig=<ID=chr2,length=2000>\n",
+                "##contig=<ID=chr3,length=2000>\n",
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}\n",
+                "chr1\t1\t.\tA\t<*>\t0\t.\tEND=99\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:25:28:0,40,600\n",
+                "{c1_alt}",
+                "chr1\t101\t.\tC\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:25:28:0,40,600\n",
+                "chr2\t1\t.\tA\t<*>\t0\t.\tEND=499\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:42:26:30:0,42,610\n",
+                "{c2_alt}",
+                "chr2\t501\t.\tG\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:42:26:30:0,42,610\n",
+                "chr3\t1\t.\tT\t<*>\t0\t.\tEND=799\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:38:22:25:0,38,550\n",
+                "{c3_alt}",
+                "chr3\t801\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:38:22:25:0,38,550\n",
+            ),
+            sample = sample,
+            c1_alt = c1_alt,
+            c2_alt = c2_alt,
+            c3_alt = c3_alt,
+        )
+    };
+    let s1 = dir.path().join("S1.g.vcf.gz");
+    let s2 = dir.path().join("S2.g.vcf.gz");
+    let s3 = dir.path().join("S3.g.vcf.gz");
+    let s4 = dir.path().join("S4.g.vcf.gz");
+    let s5 = dir.path().join("S5.g.vcf.gz");
+    let r1 = "chr1\t100\t.\tA\t<*>\t0\t.\tEND=100\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:25:28:0,40,600\n";
+    let r2 = "chr2\t500\t.\tC\t<*>\t0\t.\tEND=500\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:42:26:30:0,42,610\n";
+    let r3 = "chr3\t800\t.\tG\t<*>\t0\t.\tEND=800\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:38:22:25:0,38,550\n";
+    write_indexed_gvcf_from_str(
+        &s1,
+        &make_gvcf(
+            "S1",
+            "chr1\t100\t.\tA\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:45:30:15,15,0:0.5,0:500,0,480,520,510,990\n",
+            "chr2\t500\t.\tC\tT,<*>\t55.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:32:16,16,0:0.5,0:550,0,520,600,580,990\n",
+            r3,
+        ),
+    )?;
+    write_indexed_gvcf_from_str(
+        &s2,
+        &make_gvcf(
+            "S2",
+            r1,
+            r2,
+            "chr3\t800\t.\tG\tA,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1,0:600,90,0,620,110,990\n",
+        ),
+    )?;
+    write_indexed_gvcf_from_str(
+        &s3,
+        &make_gvcf(
+            "S3",
+            "chr1\t100\t.\tA\tC,<*>\t48.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:44:28:14,14,0:0.5,0:480,0,460,500,490,990\n",
+            "chr2\t500\t.\tC\tA,<*>\t62.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:34:17,17,0:0.5,0:620,0,590,650,630,990\n",
+            r3,
+        ),
+    )?;
+    write_indexed_gvcf_from_str(
+        &s4,
+        &make_gvcf(
+            "S4",
+            r1,
+            "chr2\t500\t.\tC\tT,<*>\t66.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:55:36:0,36,0:1,0:660,108,0,690,130,990\n",
+            "chr3\t800\t.\tG\tT,<*>\t52.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:46:30:15,15,0:0.5,0:520,0,500,540,520,990\n",
+        ),
+    )?;
+    write_indexed_gvcf_from_str(&s5, &make_gvcf("S5", r1, r2, r3))?;
+
+    let (s1s, s2s, s3s, s4s, s5s) = (p(&s1), p(&s2), p(&s3), p(&s4), p(&s5));
+    let assert_bcf_eq = |a: &std::path::Path, b: &std::path::Path| -> Result<()> {
+        let (ha, ra) = read_bcf_records(a)?;
+        let (hb, rb) = read_bcf_records(b)?;
+        assert_eq!(ha.sample_names(), hb.sample_names());
+        assert_eq!(
+            ra.iter().map(|r| record_signature(&ha, r)).collect::<Vec<_>>(),
+            rb.iter().map(|r| record_signature(&hb, r)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ra.iter().map(|r| record_gts(&ha, r)).collect::<Vec<_>>(),
+            rb.iter().map(|r| record_gts(&hb, r)).collect::<Vec<_>>()
+        );
+        Ok(())
+    };
+    let store_contigs = |path: &std::path::Path| -> Result<Vec<String>> {
+        Ok(globster::store::StoreReader::open(path)?
+            .contigs()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect())
+    };
+
+    // 1. Fresh `-r chr2 --write-store` (and full-contig `-R` BED), re-merge, `--write-gvcfs`
+    //    round-trip, and 0-new-sample copy-append.
+    let fresh2_chr2 = dir.path().join("fresh2_chr2.bcf");
+    let chr2_store = dir.path().join("chr2.glst");
+    let chr2_bcf = dir.path().join("chr2_from_write.bcf");
+    run_globster(&[&s1s, &s2s, "-r", "chr2", "-o", &p(&fresh2_chr2)]);
+    run_globster(&[
+        &s1s, &s2s, "-r", "chr2", "--store-batch-size", "2", "--write-store", &p(&chr2_store), "-o", &p(&chr2_bcf),
+    ]);
+    assert_bcf_eq(&fresh2_chr2, &chr2_bcf)?;
+
+    let reader2 = globster::store::StoreReader::open(&chr2_store)?;
+    assert_eq!(
+        reader2.contigs().iter().map(|c| (c.id, c.name.as_str(), c.length)).collect::<Vec<_>>(),
+        vec![(0, "chr2", Some(2000))]
+    );
+    assert!(reader2.has_contig_data("chr2") && !reader2.has_contig_data("chr1"));
+    drop(reader2);
+
+    let remerge2 = dir.path().join("remerge2_chr2.bcf");
+    run_globster(&["--store", &p(&chr2_store), "-o", &p(&remerge2)]);
+    assert_bcf_eq(&fresh2_chr2, &remerge2)?;
+
+    let exported_dir = dir.path().join("exported_chr2");
+    let exported_remerge = dir.path().join("exported_remerge2.bcf");
+    run_globster(&["--store", &p(&chr2_store), "--write-gvcfs", &p(&exported_dir)]);
+    run_globster(&[
+        &p(&exported_dir.join("S1.g.vcf.gz")),
+        &p(&exported_dir.join("S2.g.vcf.gz")),
+        "-o",
+        &p(&exported_remerge),
+    ]);
+    assert_bcf_eq(&fresh2_chr2, &exported_remerge)?;
+
+    let chr2_copy0 = dir.path().join("chr2_copy0.glst");
+    let chr2_copy0_bcf = dir.path().join("chr2_copy0.bcf");
+    run_globster(&[
+        "--store", &p(&chr2_store), "--write-store", &p(&chr2_copy0), "-r", "chr2", "-o", &p(&chr2_copy0_bcf),
+    ]);
+    assert_bcf_eq(&fresh2_chr2, &chr2_copy0_bcf)?;
+    assert_eq!(globster::store::StoreReader::open(&chr2_copy0)?.num_samples(), 2);
+
+    let bed_path = dir.path().join("chr2.bed");
+    fs::write(&bed_path, "chr2\t0\t2000\n")?;
+    let bed_bcf = dir.path().join("chr2_bed.bcf");
+    run_globster(&[
+        &s1s, &s2s, "-R", &p(&bed_path), "--write-store", &p(&dir.path().join("chr2_bed.glst")), "-o", &p(&bed_bcf),
+    ]);
+    assert_bcf_eq(&fresh2_chr2, &bed_bcf)?;
+
+    // 2. Append S3/S4 (whole-genome gVCFs) via `--store` (copy + in-place) and `--pvcf`
+    //    (copy, in-place, and standalone) with `-r chr2`.
+    let fresh4_chr2 = dir.path().join("fresh4_chr2.bcf");
+    run_globster(&[&s1s, &s2s, &s3s, &s4s, "-r", "chr2", "-o", &p(&fresh4_chr2)]);
+
+    let chr2_v3_copy = dir.path().join("chr2_v3_copy.glst");
+    let chr2_v3_bcf = dir.path().join("chr2_v3.bcf");
+    let chr2_v4_bcf = dir.path().join("chr2_v4_pvcf.bcf");
+    let chr2_v4_copy = dir.path().join("chr2_v4_copy.glst");
+    run_globster(&[
+        "--store", &p(&chr2_store), "--write-store", &p(&chr2_v3_copy), "-r", "chr2", &s3s, "-o", &p(&chr2_v3_bcf),
+    ]);
+    run_globster(&[
+        "--store", &p(&chr2_store), "--write-store", &p(&chr2_store), "-r", "chr2", &s3s, "-o", &p(&dir.path().join("chr2_v3_inplace.bcf")),
+    ]);
+    run_globster(&[
+        "--pvcf", &p(&chr2_v3_bcf), "--store", &p(&chr2_v3_copy), "--write-store", &p(&chr2_v4_copy), "-r", "chr2", &s4s, "-o", &p(&chr2_v4_bcf),
+    ]);
+    run_globster(&[
+        "--pvcf", &p(&chr2_v3_bcf), "--store", &p(&chr2_store), "--write-store", &p(&chr2_store), "-r", "chr2", &s4s, "-o", &p(&dir.path().join("chr2_v4_inplace.bcf")),
+    ]);
+    assert_bcf_eq(&fresh4_chr2, &chr2_v4_bcf)?;
+    for (idx, st) in [&chr2_store, &chr2_v4_copy].iter().enumerate() {
+        let out = dir.path().join(format!("remerge4_{idx}.bcf"));
+        run_globster(&["--store", &p(st), "-o", &p(&out)]);
+        assert_bcf_eq(&fresh4_chr2, &out)?;
+    }
+
+    let standalone_store = dir.path().join("pvcf_standalone_chr2.glst");
+    let standalone3 = dir.path().join("pvcf_standalone3.bcf");
+    run_globster(&[
+        "--pvcf", &p(&fresh2_chr2), "--write-store", &p(&standalone_store), "-r", "chr2", &s3s, "-o", &p(&standalone3),
+    ]);
+    run_globster(&[
+        "--pvcf", &p(&standalone3), "--write-store", &p(&standalone_store), "-r", "chr2", &s4s, "-o", &p(&dir.path().join("pvcf_standalone4.bcf")),
+    ]);
+    let standalone_reader = globster::store::StoreReader::open(&standalone_store)?;
+    assert_eq!(standalone_reader.sample_names(), &["S3", "S4"]);
+    assert_eq!(store_contigs(&standalone_store)?, vec!["chr2"]);
+    drop(standalone_reader);
+
+    // 3. Whole-genome `.glst` subsetted to a per-contig `.glst` (0 new samples and +S3/S4 with
+    //    `--store-external-index`), multi-contig reversed-order `-r chr3,chr1` -> `-r chr1,chr3`,
+    //    and empty declared contig (`chrY`) -> append with larger contig length (3000 > 1000).
+    let wg_store = dir.path().join("wg.glst");
+    run_globster(&[&s1s, &s2s, "--write-store", &p(&wg_store), "-o", &p(&dir.path().join("wg.bcf"))]);
+
+    let sub_chr2_0 = dir.path().join("wg_sub_chr2_0new.glst");
+    let sub_chr2_0_bcf = dir.path().join("wg_sub_chr2_0new.bcf");
+    run_globster(&[
+        "--store", &p(&wg_store), "--write-store", &p(&sub_chr2_0), "-r", "chr2", "-o", &p(&sub_chr2_0_bcf),
+    ]);
+    assert_bcf_eq(&fresh2_chr2, &sub_chr2_0_bcf)?;
+    assert_eq!(store_contigs(&sub_chr2_0)?, vec!["chr2"]);
+
+    let sub_chr2_store = dir.path().join("wg_sub_chr2.glst");
+    let sub_chr2_bcf = dir.path().join("wg_sub_chr2.bcf");
+    run_globster(&[
+        "--store", &p(&wg_store), "--write-store", &p(&sub_chr2_store), "-r", "chr2", "--store-external-index", &s3s, &s4s, "-o", &p(&sub_chr2_bcf),
+    ]);
+    assert_bcf_eq(&fresh4_chr2, &sub_chr2_bcf)?;
+    assert!(globster::store::external_index_path(&sub_chr2_store).is_file());
+    assert_eq!(store_contigs(&sub_chr2_store)?, vec!["chr2"]);
+    assert_eq!(globster::store::StoreReader::open(&sub_chr2_store)?.num_samples(), 4);
+
+    let multi_store = dir.path().join("chr1_chr3.glst");
+    let multi3_bcf = dir.path().join("multi3.bcf");
+    let fresh3_multi = dir.path().join("fresh3_multi.bcf");
+    run_globster(&[&s1s, &s2s, "-r", "chr3,chr1", "--write-store", &p(&multi_store), "-o", &p(&dir.path().join("multi2.bcf"))]);
+    run_globster(&["--store", &p(&multi_store), "--write-store", &p(&multi_store), "-r", "chr1,chr3", &s3s, "-o", &p(&multi3_bcf)]);
+    run_globster(&[&s1s, &s2s, &s3s, "-r", "chr1,chr3", "-o", &p(&fresh3_multi)]);
+    assert_bcf_eq(&fresh3_multi, &multi3_bcf)?;
+
+    let s_empty_y = dir.path().join("S_empty_y.g.vcf.gz");
+    let s_with_y_long = dir.path().join("S_with_y_long.g.vcf.gz");
+    write_indexed_gvcf_from_str(
+        &s_empty_y,
+        "##fileformat=VCFv4.2\n##contig=<ID=chr2,length=2000>\n##contig=<ID=chrY,length=1000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS_empty_y\nchr2\t1\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:25:28:0,40,600\n",
+    )?;
+    write_indexed_gvcf_from_str(
+        &s_with_y_long,
+        "##fileformat=VCFv4.2\n##contig=<ID=chr2,length=2000>\n##contig=<ID=chrY,length=3000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS_with_y_long\nchr2\t1\t.\tA\t<*>\t0\t.\tEND=2000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:25:28:0,40,600\nchrY\t1\t.\tA\t<*>\t0\t.\tEND=2499\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:25:28:0,40,600\nchrY\t2500\t.\tG\tT,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:50:30:0,30,0:1,0:600,90,0,620,110,990\nchrY\t2501\t.\tC\t<*>\t0\t.\tEND=3000\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:40:25:28:0,40,600\n",
+    )?;
+    let chry_store = dir.path().join("chrY.glst");
+    let chry_remerge = dir.path().join("chrY_remerge.bcf");
+    run_globster(&[&p(&s_empty_y), "-r", "chrY", "--write-store", &p(&chry_store), "-o", &p(&dir.path().join("chrY_empty.bcf"))]);
+    run_globster(&["--store", &p(&chry_store), "--write-store", &p(&chry_store), "-r", "chrY", &p(&s_with_y_long), "-o", &p(&dir.path().join("chrY_appended.bcf"))]);
+    assert_eq!(globster::store::StoreReader::open(&chry_store)?.contigs()[0].length, Some(3000));
+    run_globster(&["--store", &p(&chry_store), "-o", &p(&chry_remerge)]);
+    let (_, chry_recs) = read_bcf_records(&chry_remerge)?;
+    assert_eq!(chry_recs.len(), 1);
+    assert_eq!(usize::from(chry_recs[0].variant_start().unwrap()), 2500);
+
+    // 4. Safety rejections: none may create `-o` or a new store file, and chr2.glst stays intact.
+    let (chr2_s, wg_s, v3_s, stand_s) = (p(&chr2_store), p(&wg_store), p(&chr2_v3_bcf), p(&standalone_store));
+    let rejection_cases: Vec<(&str, &str, Vec<&str>, bool)> = vec![
+        ("partial-contig fresh", "partial-contig", vec![&s5s, "-r", "chr2:1-1000", "--write-store", "{STORE}", "-o", "{OUT}"], true),
+        ("unknown contig fresh", "not found in input contig headers", vec![&s5s, "-r", "chr99", "--write-store", "{STORE}", "-o", "{OUT}"], true),
+        ("mismatched in-place append (chr1 into chr2)", "mismatched --regions", vec!["--store", &chr2_s, "--write-store", &chr2_s, "-r", "chr1", &s5s, "-o", "{OUT}"], false),
+        ("mismatched in-place append (chr2 into wg)", "mismatched --regions", vec!["--store", &wg_s, "--write-store", &wg_s, "-r", "chr2", &s5s, "-o", "{OUT}"], false),
+        ("forgot -r appending wg gVCF into chr2 (in-place)", "additional contig(s)", vec!["--store", &chr2_s, "--write-store", &chr2_s, &s5s, "-o", "{OUT}"], false),
+        ("forgot -r appending wg gVCF into chr2 (copy)", "additional contig(s)", vec!["--store", &chr2_s, "--write-store", "{STORE}", &s5s, "-o", "{OUT}"], true),
+        ("subset rebuild contig absent from store", "not present in", vec!["--store", &chr2_s, "--write-store", "{STORE}", "-r", "chr1", &s5s, "-o", "{OUT}"], true),
+        ("pvcf copy-append mismatched -r vs wg store", "cannot write a new combined .glst store in --pvcf mode", vec!["--pvcf", &v3_s, "--store", &wg_s, "--write-store", "{STORE}", "-r", "chr2", &s5s, "-o", "{OUT}"], true),
+        ("pvcf standalone append mismatched -r", "mismatched --regions", vec!["--pvcf", &v3_s, "--write-store", &stand_s, "-r", "chr1", &s5s, "-o", "{OUT}"], false),
+        ("pvcf standalone append forgetting -r", "additional contig(s)", vec!["--pvcf", &v3_s, "--write-store", &stand_s, &s5s, "-o", "{OUT}"], false),
+        ("in-place append mismatched --window-size", "tile_size=", vec!["--store", &chr2_s, "--write-store", &chr2_s, "-r", "chr2", "--window-size", "50000", &s5s, "-o", "{OUT}"], false),
+    ];
+    for (idx, (label, expected_err, raw_args, expects_no_store)) in rejection_cases.into_iter().enumerate() {
+        let case_out = dir.path().join(format!("rejected_{idx}.bcf"));
+        let case_store = dir.path().join(format!("rejected_{idx}.glst"));
+        let (out_s, store_s) = (p(&case_out), p(&case_store));
+        let args: Vec<&str> = raw_args
+            .into_iter()
+            .map(|a| match a {
+                "{OUT}" => out_s.as_str(),
+                "{STORE}" => store_s.as_str(),
+                other => other,
+            })
+            .collect();
+        let out = Command::new(env!("CARGO_BIN_EXE_globster")).args(&args).output()?;
+        assert!(!out.status.success(), "expected failure for '{label}', exited 0");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected_err), "'{label}' stderr missing '{expected_err}': {stderr}");
+        assert!(!case_out.exists(), "'{label}' created {}", case_out.display());
+        if expects_no_store {
+            assert!(!case_store.exists(), "'{label}' created {}", case_store.display());
+        }
+    }
+    assert_eq!(globster::store::StoreReader::open(&chr2_store)?.num_samples(), 4);
+    assert_eq!(store_contigs(&chr2_store)?, vec!["chr2"]);
+
+    Ok(())
+}
