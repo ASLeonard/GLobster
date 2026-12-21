@@ -11,7 +11,7 @@ pub mod unifier;
 pub mod writer;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -2369,15 +2369,274 @@ fn finalize_cohort_and_store(
     Ok((output_index_path, t_finish.elapsed().as_secs_f64()))
 }
 
+/// Resolved contig table and pipeline-to-store contig ID mapping for `--write-store`.
+struct StoreContigPlan {
+    /// Contigs written to the `.glst` store header and batch headers (dense IDs `0..k`).
+    contigs: Vec<ContigInfo>,
+    /// Maps a pipeline `contig_id` (from the full cohort contig table) to its store `contig_id`.
+    pipeline_to_store_id: Vec<Option<u16>>,
+}
+
+impl StoreContigPlan {
+    #[inline]
+    fn lookup_contig_id(&self, pipeline_cid: u16) -> Option<u16> {
+        self.pipeline_to_store_id
+            .get(pipeline_cid as usize)
+            .copied()
+            .flatten()
+    }
+
+    #[inline]
+    fn map_contig_id(&self, pipeline_cid: u16) -> Result<u16> {
+        self.lookup_contig_id(pipeline_cid).ok_or_else(|| {
+            anyhow::anyhow!(
+                "internal error: pipeline contig_id {} is absent from .glst store contig plan",
+                pipeline_cid
+            )
+        })
+    }
+}
+
+/// Builds a `StoreContigPlan` whose store header contains `target_contigs` (re-indexed `0..k`,
+/// taking the max contig `length` when `pipeline_contigs` has a larger or backfilled length) and
+/// maps `pipeline_contigs` IDs to their corresponding store IDs.
+fn build_store_contig_plan(
+    pipeline_contigs: &[ContigInfo],
+    target_contigs: &[ContigInfo],
+) -> StoreContigPlan {
+    let pipeline_len_by_name: HashMap<&str, Option<u32>> = pipeline_contigs
+        .iter()
+        .map(|c| (c.name.as_str(), c.length))
+        .collect();
+    let mut store_contigs = Vec::with_capacity(target_contigs.len());
+    let mut store_id_by_name: HashMap<&str, u16> = HashMap::with_capacity(target_contigs.len());
+    for (idx, c) in target_contigs.iter().enumerate() {
+        let store_id = idx as u16;
+        let pipeline_len = pipeline_len_by_name
+            .get(c.name.as_str())
+            .copied()
+            .flatten();
+        let length = match (c.length, pipeline_len) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        store_contigs.push(ContigInfo {
+            id: store_id,
+            name: c.name.clone(),
+            length,
+        });
+        store_id_by_name.insert(c.name.as_str(), store_id);
+    }
+    let max_pipeline_id = pipeline_contigs
+        .iter()
+        .map(|c| c.id as usize)
+        .max()
+        .unwrap_or(0);
+    let mut pipeline_to_store_id = vec![None; pipeline_contigs.len().max(max_pipeline_id + 1)];
+    for c in pipeline_contigs {
+        if let Some(&store_id) = store_id_by_name.get(c.name.as_str()) {
+            pipeline_to_store_id[c.id as usize] = Some(store_id);
+        }
+    }
+    StoreContigPlan {
+        contigs: store_contigs,
+        pipeline_to_store_id,
+    }
+}
+
+/// Validates `target_regions` (when present) for `--write-store` at `write_path` and returns the
+/// filtered `StoreContigPlan` covering only the requested whole contigs (or all `pipeline_contigs`
+/// when `target_regions` is `None`).
+fn plan_write_store_contigs(
+    write_path: &Path,
+    pipeline_contigs: &[ContigInfo],
+    target_regions: Option<&TargetRegions>,
+) -> Result<StoreContigPlan> {
+    if let Some(tr) = target_regions {
+        tr.validate_whole_contigs(pipeline_contigs)
+            .with_context(|| {
+                format!(
+                    "cannot use --write-store ({}) with --regions/-r/-R",
+                    write_path.display()
+                )
+            })?;
+        let filtered: Vec<ContigInfo> = pipeline_contigs
+            .iter()
+            .filter(|c| tr.contains_contig(&c.name))
+            .cloned()
+            .collect();
+        Ok(build_store_contig_plan(pipeline_contigs, &filtered))
+    } else {
+        Ok(build_store_contig_plan(pipeline_contigs, pipeline_contigs))
+    }
+}
+
+/// Returns `true` when `a` and `b` contain the exact same set of contig names (ignoring order).
+fn store_contig_sets_match(a: &[ContigInfo], b: &[ContigInfo]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let set_a: HashSet<&str> = a.iter().map(|c| c.name.as_str()).collect();
+    let set_b: HashSet<&str> = b.iter().map(|c| c.name.as_str()).collect();
+    set_a == set_b
+}
+
+/// Formats up to 6 contig names from `contigs` for concise error messages.
+fn format_contig_names(contigs: &[ContigInfo]) -> String {
+    const MAX_SHOWN: usize = 6;
+    if contigs.len() <= MAX_SHOWN {
+        contigs
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        let head = contigs
+            .iter()
+            .take(MAX_SHOWN)
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{head}, ... (+{} more)", contigs.len() - MAX_SHOWN)
+    }
+}
+
+/// Verifies that appending `new_samples` (with optional `target_regions`) into an existing store
+/// at `existing_path` whose contig table is `existing_contigs` will not create an asymmetric
+/// store, returning the append `StoreContigPlan` preserving `existing_contigs` order.
+fn resolve_append_store_plan(
+    existing_path: &Path,
+    existing_contigs: &[ContigInfo],
+    pipeline_contigs: &[ContigInfo],
+    requested_plan: &StoreContigPlan,
+    target_regions: Option<&TargetRegions>,
+    new_samples: &[SampleDataset],
+) -> Result<StoreContigPlan> {
+    if target_regions.is_some() {
+        if !store_contig_sets_match(existing_contigs, &requested_plan.contigs) {
+            bail!(
+                "cannot append to .glst store {} (contigs: [{}]) with mismatched --regions/-r/-R contigs [{}]; pass matching whole-contig --regions or write to a new --write-store path",
+                existing_path.display(),
+                format_contig_names(existing_contigs),
+                format_contig_names(&requested_plan.contigs)
+            );
+        }
+        return Ok(build_store_contig_plan(pipeline_contigs, existing_contigs));
+    }
+
+    let existing_set: HashSet<&str> = existing_contigs.iter().map(|c| c.name.as_str()).collect();
+    let extra_active: Vec<&ContigInfo> = pipeline_contigs
+        .iter()
+        .filter(|c| {
+            !existing_set.contains(c.name.as_str())
+                && new_samples.iter().any(|s| s.index.has_contig_data(&c.name))
+        })
+        .collect();
+    if !extra_active.is_empty() {
+        let extra_names: Vec<ContigInfo> = extra_active.into_iter().cloned().collect();
+        let region_hint = if existing_contigs.len() <= 6 {
+            let list: String = existing_contigs
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("pass matching --regions/-r/-R (e.g. -r {list})")
+        } else {
+            format!(
+                "pass matching --regions/-R covering all {} store contigs",
+                existing_contigs.len()
+            )
+        };
+        bail!(
+            "cannot append to .glst store {} (contigs: [{}]) because new input gVCFs contain data on additional contig(s) [{}]; {} or rebuild from raw gVCFs",
+            existing_path.display(),
+            format_contig_names(existing_contigs),
+            format_contig_names(&extra_names),
+            region_hint
+        );
+    }
+    Ok(build_store_contig_plan(pipeline_contigs, existing_contigs))
+}
+
+/// Validates store options, `tile_size`, and sample-name uniqueness before creating output VCF/BCF
+/// files when appending `new_samples` to an existing store opened as `existing`.
+fn validate_append_target_preconditions(
+    existing: &StoreReader,
+    new_samples: &[SampleDataset],
+    window_size: u32,
+    options: StoreOptions,
+) -> Result<()> {
+    options.validate()?;
+    if new_samples.is_empty() {
+        return Ok(());
+    }
+    if existing.tile_size() != window_size {
+        bail!(
+            "cannot append to store {} with tile_size={} (requested tile_size={})",
+            existing.path().display(),
+            existing.tile_size(),
+            window_size
+        );
+    }
+    for s in new_samples {
+        if existing.sample_index(&s.sample_name).is_some() {
+            bail!(
+                "cannot append duplicate sample '{}' to store {}",
+                s.sample_name,
+                existing.path().display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Converts `samples` into `StoreSampleInput`s, taking their buffered raw header lines.
+fn take_store_sample_inputs(samples: &mut [SampleDataset]) -> Vec<StoreSampleInput> {
+    samples
+        .iter_mut()
+        .map(|s| StoreSampleInput {
+            sample_name: s.sample_name.clone(),
+            provenance: s.provenance.clone(),
+            raw_header_lines: s.raw_header_lines.take(),
+        })
+        .collect()
+}
+
+/// Verifies that every contig in `requested_contigs` exists in `existing_contigs` when building a
+/// new subset `.glst` store at `write_path` from an existing `--store` at `existing_path`.
+fn validate_subset_rebuild_contigs(
+    existing_path: &Path,
+    existing_contigs: &[ContigInfo],
+    write_path: &Path,
+    requested_contigs: &[ContigInfo],
+) -> Result<()> {
+    let existing_set: HashSet<&str> = existing_contigs.iter().map(|c| c.name.as_str()).collect();
+    for c in requested_contigs {
+        if !existing_set.contains(c.name.as_str()) {
+            bail!(
+                "cannot write .glst store {} from --store {} for --regions/-r/-R contig '{}', which is not present in {} (contigs: [{}])",
+                write_path.display(),
+                existing_path.display(),
+                c.name,
+                existing_path.display(),
+                format_contig_names(existing_contigs)
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Executes the end-to-end `GLobster` parallel Macro-Region gVCF merge pipeline.
 pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     if let Some(ref write_path) = config.write_store
-        && config.target_regions.is_some()
+        && let Some(ref tr) = config.target_regions
     {
-        bail!(
-            "cannot use --write-store ({}) together with --regions/-r/-R; .glst stores do not record region filters and must be built or updated over full inputs",
-            write_path.display()
-        );
+        tr.preflight_whole_contigs().with_context(|| {
+            format!(
+                "cannot use --write-store ({}) with --regions/-r/-R",
+                write_path.display()
+            )
+        })?;
     }
     if let Some(pvcf_path) = &config.base_pvcf {
         return run_pvcf_update_pipeline(config, pvcf_path);
@@ -2454,6 +2713,18 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let buf_cap = io_params.buf_cap;
     let read_ahead_blocks = io_params.read_ahead_blocks;
 
+    let store_contig_plan: Option<StoreContigPlan> = if let Some(ref write_dir) = config.write_store
+    {
+        config.store_options.validate()?;
+        Some(plan_write_store_contigs(
+            write_dir,
+            &cohort.contigs,
+            config.target_regions.as_ref(),
+        )?)
+    } else {
+        None
+    };
+
     let active_contigs = cohort.active_contigs();
     let macro_regions = plan_macro_regions_with_targets(
         &active_contigs,
@@ -2501,18 +2772,13 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         &header_metadata,
     )?;
     let store_writer: Option<StoreWriter> = if let Some(ref write_dir) = config.write_store {
-        let store_inputs: Vec<StoreSampleInput> = cohort
-            .samples
-            .iter_mut()
-            .map(|s| StoreSampleInput {
-                sample_name: s.sample_name.clone(),
-                provenance: s.provenance.clone(),
-                raw_header_lines: s.raw_header_lines.take(),
-            })
-            .collect();
+        let store_plan = store_contig_plan
+            .as_ref()
+            .expect("store_contig_plan populated when write_store is Some");
+        let store_inputs = take_store_sample_inputs(&mut cohort.samples);
         Some(StoreWriter::create(
             write_dir,
-            &cohort.contigs,
+            &store_plan.contigs,
             &store_inputs,
             config.window_size,
             config.store_options,
@@ -2698,6 +2964,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         let mut mem_log = MemLogCache::new();
         let mut verbose_gate = VerboseLogGate::new();
         let async_store_ref = async_store_writer.as_ref();
+        let store_plan_ref = store_contig_plan.as_ref();
         let process_in_memory_batch = |ingested: IngestedBatch,
                                        ingest_wait_secs: f64,
                                        batch_writer: &mut BatchWriter<'_, '_>,
@@ -2762,17 +3029,20 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                             return (None, 0.0);
                         };
                         let t_store = Instant::now();
-                        let slot_meta: Vec<(u16, u32, u32)> = slots
+                        let store_plan = store_plan_ref
+                            .expect("store_contig_plan populated when async_store_writer is Some");
+                        let slot_meta_res: Result<Vec<(u16, u32, u32)>> = slots
                             .iter()
                             .map(|s| {
-                                (
-                                    s.contig_id,
+                                Ok((
+                                    store_plan.map_contig_id(s.contig_id)?,
                                     (s.win_start - 1) / config.window_size,
                                     s.win_start,
-                                )
+                                ))
                             })
                             .collect();
-                        let encoded = st.encoder().encode_window_tiles(&slot_meta, &table);
+                        let encoded =
+                            slot_meta_res.and_then(|meta| st.encoder().encode_window_tiles(&meta, &table));
                         (Some(encoded), t_store.elapsed().as_secs_f64())
                     },
                     || -> (Result<Phase2Output>, u64, f64) {
@@ -3397,22 +3667,9 @@ fn run_store_merge_pipeline(
         )?)
     };
 
-    let mut new_samples: Vec<SampleDataset> = Vec::new();
-    let new_contigs: Vec<ContigInfo> = if let Some(nc) = new_cohort {
-        for mut s in nc.samples {
-            if store_reader.sample_index(&s.sample_name).is_some() {
-                bail!(
-                    "sample '{}' in input gVCFs already exists in store {}",
-                    s.sample_name,
-                    store_dir.display()
-                );
-            }
-            s.sample_id = (store_reader.num_samples() + new_samples.len()) as u32;
-            new_samples.push(s);
-        }
-        nc.contigs
-    } else {
-        Vec::new()
+    let (raw_new_samples, new_contigs) = match new_cohort {
+        Some(nc) => (nc.samples, nc.contigs),
+        None => (Vec::new(), Vec::new()),
     };
 
     let contigs = if new_contigs.is_empty() {
@@ -3420,6 +3677,40 @@ fn run_store_merge_pipeline(
     } else {
         unify_contigs_for_update(store_reader.contigs(), &new_contigs)
     };
+    let requested_store_plan: Option<StoreContigPlan> =
+        if let Some(ref write_path) = config.write_store {
+            let plan = plan_write_store_contigs(
+                write_path,
+                &contigs,
+                config.target_regions.as_ref(),
+            )?;
+            if !raw_new_samples.is_empty()
+                && let Some(ref tr) = config.target_regions
+            {
+                tr.validate_whole_contigs(&new_contigs).with_context(|| {
+                    format!(
+                        "cannot append incoming gVCFs to --write-store ({}) with --regions/-r/-R",
+                        write_path.display()
+                    )
+                })?;
+            }
+            Some(plan)
+        } else {
+            None
+        };
+
+    let mut new_samples: Vec<SampleDataset> = Vec::with_capacity(raw_new_samples.len());
+    for mut s in raw_new_samples {
+        if store_reader.sample_index(&s.sample_name).is_some() {
+            bail!(
+                "sample '{}' in input gVCFs already exists in store {}",
+                s.sample_name,
+                store_dir.display()
+            );
+        }
+        s.sample_id = (store_reader.num_samples() + new_samples.len()) as u32;
+        new_samples.push(s);
+    }
     let active_contigs: Vec<ContigInfo> = contigs
         .iter()
         .filter(|c| {
@@ -3467,6 +3758,70 @@ fn run_store_merge_pipeline(
         emit_rnc: config.filter_config.emit_rnc,
         local_alleles: config.filter_config.local_alleles,
     };
+    // Validate store write/append contig compatibility before creating the output VCF/BCF.
+    enum StoreWriteMode {
+        InPlaceAppend(StoreContigPlan),
+        CloneAppend(StoreContigPlan),
+        RebuildCreate(StoreContigPlan),
+    }
+    let store_write_mode: Option<StoreWriteMode> = if let Some(ref write_path) = config.write_store
+    {
+        config.store_options.validate()?;
+        let req_plan = requested_store_plan
+            .expect("requested_store_plan populated when write_store is Some");
+        if same_file_path(store_dir, write_path) {
+            let append_plan = resolve_append_store_plan(
+                store_dir,
+                store_reader.contigs(),
+                &contigs,
+                &req_plan,
+                config.target_regions.as_ref(),
+                &new_samples,
+            )?;
+            validate_append_target_preconditions(
+                &store_reader,
+                &new_samples,
+                config.window_size,
+                config.store_options,
+            )?;
+            Some(StoreWriteMode::InPlaceAppend(append_plan))
+        } else if config.target_regions.is_none() {
+            let append_plan = resolve_append_store_plan(
+                store_dir,
+                store_reader.contigs(),
+                &contigs,
+                &req_plan,
+                None,
+                &new_samples,
+            )?;
+            if config.window_size == store_reader.tile_size()
+                && config.store_options.external_index == store_reader.external_index()
+            {
+                Some(StoreWriteMode::CloneAppend(append_plan))
+            } else {
+                Some(StoreWriteMode::RebuildCreate(append_plan))
+            }
+        } else {
+            validate_subset_rebuild_contigs(
+                store_dir,
+                store_reader.contigs(),
+                write_path,
+                &req_plan.contigs,
+            )?;
+            if store_contig_sets_match(store_reader.contigs(), &req_plan.contigs)
+                && config.window_size == store_reader.tile_size()
+                && config.store_options.external_index == store_reader.external_index()
+            {
+                let append_plan = build_store_contig_plan(&contigs, store_reader.contigs());
+                Some(StoreWriteMode::CloneAppend(append_plan))
+            } else {
+                Some(StoreWriteMode::RebuildCreate(req_plan))
+            }
+        }
+    } else {
+        None
+    };
+
     let mut vcf_writer = CohortVcfWriter::create_with_metadata(
         &config.output_vcf,
         &contigs,
@@ -3478,84 +3833,64 @@ fn run_store_merge_pipeline(
     let output_format = vcf_writer.output_format();
     let aggregator = DefaultDeepVariantAggregator;
 
-    let store_writer: Option<(StoreWriter, bool)> = if let Some(ref write_path) = config.write_store
+    let mut active_store_plan: Option<StoreContigPlan> = None;
+    let store_writer: Option<(StoreWriter, bool)> = if let (Some(write_path), Some(mode)) =
+        (config.write_store.as_ref(), store_write_mode)
     {
-        if same_file_path(store_dir, write_path) {
-            if new_samples.is_empty() {
-                None
-            } else {
-                let new_inputs: Vec<StoreSampleInput> = new_samples
-                    .iter_mut()
-                    .map(|s| StoreSampleInput {
-                        sample_name: s.sample_name.clone(),
-                        provenance: s.provenance.clone(),
-                        raw_header_lines: s.raw_header_lines.take(),
-                    })
-                    .collect();
-                Some((
-                    StoreWriter::open_for_append(
+        match mode {
+            StoreWriteMode::InPlaceAppend(plan) => {
+                if new_samples.is_empty() {
+                    None
+                } else {
+                    let new_inputs = take_store_sample_inputs(&mut new_samples);
+                    let sw = StoreWriter::open_for_append(
                         write_path,
-                        &contigs,
+                        &plan.contigs,
                         &new_inputs,
                         config.window_size,
                         config.store_options,
-                    )?,
-                    true,
-                ))
+                    )?;
+                    active_store_plan = Some(plan);
+                    Some((sw, true))
+                }
             }
-        } else if config.target_regions.is_none()
-            && config.window_size == store_reader.tile_size()
-            && config.store_options.external_index == store_reader.external_index()
-        {
-            if new_samples.is_empty() {
-                StoreWriter::copy_store(store_dir, write_path)?;
-                None
-            } else {
-                let new_inputs: Vec<StoreSampleInput> = new_samples
-                    .iter_mut()
-                    .map(|s| StoreSampleInput {
-                        sample_name: s.sample_name.clone(),
-                        provenance: s.provenance.clone(),
-                        raw_header_lines: s.raw_header_lines.take(),
-                    })
-                    .collect();
-                Some((
-                    StoreWriter::clone_and_open_for_append(
+            StoreWriteMode::CloneAppend(plan) => {
+                if new_samples.is_empty() {
+                    StoreWriter::copy_store(store_dir, write_path)?;
+                    None
+                } else {
+                    let new_inputs = take_store_sample_inputs(&mut new_samples);
+                    let sw = StoreWriter::clone_and_open_for_append(
                         store_dir,
                         write_path,
-                        &contigs,
+                        &plan.contigs,
                         &new_inputs,
                         config.window_size,
                         config.store_options,
-                    )?,
-                    true,
-                ))
+                    )?;
+                    active_store_plan = Some(plan);
+                    Some((sw, true))
+                }
             }
-        } else {
-            let mut all_inputs: Vec<StoreSampleInput> = (0..num_store)
-                .map(|i| StoreSampleInput {
-                    sample_name: store_reader.sample_names()[i].clone(),
-                    provenance: store_reader.sample_provenance()[i].clone(),
-                    raw_header_lines: store_reader.export_sample_raw_header(i),
-                })
-                .collect();
-            for s in &mut new_samples {
-                all_inputs.push(StoreSampleInput {
-                    sample_name: s.sample_name.clone(),
-                    provenance: s.provenance.clone(),
-                    raw_header_lines: s.raw_header_lines.take(),
-                });
-            }
-            Some((
-                StoreWriter::create(
+            StoreWriteMode::RebuildCreate(plan) => {
+                let mut all_inputs: Vec<StoreSampleInput> = (0..num_store)
+                    .map(|i| StoreSampleInput {
+                        sample_name: store_reader.sample_names()[i].clone(),
+                        provenance: store_reader.sample_provenance()[i].clone(),
+                        raw_header_lines: store_reader.export_sample_raw_header(i),
+                    })
+                    .collect();
+                all_inputs.extend(take_store_sample_inputs(&mut new_samples));
+                let sw = StoreWriter::create(
                     write_path,
-                    &contigs,
+                    &plan.contigs,
                     &all_inputs,
                     config.window_size,
                     config.store_options,
-                )?,
-                false,
-            ))
+                )?;
+                active_store_plan = Some(plan);
+                Some((sw, false))
+            }
         }
     } else {
         None
@@ -3986,6 +4321,7 @@ fn run_store_merge_pipeline(
             .context("failed spawning background store ingest thread")?;
 
         let async_store_ref = async_store_writer.as_ref();
+        let store_plan_ref = active_store_plan.as_ref();
         let mut mem_log = MemLogCache::new();
         let mut verbose_gate = VerboseLogGate::new();
         let mut loop_res: Result<()> = Ok(());
@@ -4025,21 +4361,22 @@ fn run_store_merge_pipeline(
                             return (None, 0.0);
                         };
                         let t_st = Instant::now();
-                        let slot_meta: Vec<(u16, u32, u32)> = slots
+                        let store_plan = store_plan_ref
+                            .expect("active_store_plan populated when async_store_writer is Some");
+                        let slot_meta_res: Result<Vec<(u16, u32, u32)>> = slots
                             .iter()
                             .map(|s| {
-                                (
-                                    s.contig_id,
+                                Ok((
+                                    store_plan.map_contig_id(s.contig_id)?,
                                     (s.win_start - 1) / window_size,
                                     s.win_start,
-                                )
+                                ))
                             })
                             .collect();
-                        let encoded = st.encoder().encode_window_tiles_slice(
-                            &slot_meta,
-                            &table,
-                            *sample_start,
-                        );
+                        let encoded = slot_meta_res.and_then(|meta| {
+                            st.encoder()
+                                .encode_window_tiles_slice(&meta, &table, *sample_start)
+                        });
                         (Some(encoded), t_st.elapsed().as_secs_f64())
                     },
                     || -> (Result<Vec<Vec<(usize, EncodedWindowChunk)>>>, u64, f64) {
@@ -4428,17 +4765,17 @@ fn run_pvcf_update_pipeline(
     }
 
     let mut store_existing_map: Vec<(usize, usize)> = Vec::new();
-    let mut existing_has_backing: Vec<bool> =
-        existing_gvcfs.iter().map(|g| g.is_some()).collect();
+    let existing_has_gvcf: Vec<bool> = existing_gvcfs.iter().map(|g| g.is_some()).collect();
+    let mut existing_in_store: Vec<bool> = vec![false; num_existing];
     let mut store_prov_by_pvcf_idx: Vec<Option<&crate::index::SampleCallerProvenance>> =
         vec![None; num_existing];
     if let Some(ref sr) = store_reader {
         for (pvcf_idx, name) in pvcf.sample_names.iter().enumerate() {
-            if !existing_has_backing[pvcf_idx]
+            if !existing_has_gvcf[pvcf_idx]
                 && let Some(store_idx) = sr.sample_index(name)
             {
                 store_existing_map.push((store_idx, pvcf_idx));
-                existing_has_backing[pvcf_idx] = true;
+                existing_in_store[pvcf_idx] = true;
                 store_prov_by_pvcf_idx[pvcf_idx] = Some(&sr.sample_provenance()[store_idx]);
             }
         }
@@ -4523,6 +4860,107 @@ fn run_pvcf_update_pipeline(
         emit_rnc: config.filter_config.emit_rnc,
         local_alleles: config.filter_config.local_alleles,
     };
+    // Validate store write/append contig compatibility before creating the output VCF/BCF.
+    enum PvcfStoreWriteMode {
+        InPlaceAppend(StoreContigPlan),
+        CloneAppend(StoreContigPlan),
+        AppendStandalone(StoreContigPlan),
+        CreateNew(StoreContigPlan),
+    }
+    let pvcf_store_write_mode: Option<PvcfStoreWriteMode> =
+        if let Some(ref write_path) = config.write_store {
+            config.store_options.validate()?;
+            let req_plan = plan_write_store_contigs(
+                write_path,
+                &contigs,
+                config.target_regions.as_ref(),
+            )?;
+            if !new_samples.is_empty()
+                && let Some(ref tr) = config.target_regions
+            {
+                tr.validate_whole_contigs(&cohort_contigs)
+                    .with_context(|| {
+                        format!(
+                            "cannot append incoming gVCFs to --write-store ({}) with --regions/-r/-R",
+                            write_path.display()
+                        )
+                    })?;
+            }
+            if let Some(ref store_path) = config.input_store
+                && let Some(ref sr) = store_reader
+            {
+                if same_file_path(store_path, write_path) {
+                    let append_plan = resolve_append_store_plan(
+                        store_path,
+                        sr.contigs(),
+                        &contigs,
+                        &req_plan,
+                        config.target_regions.as_ref(),
+                        &new_samples,
+                    )?;
+                    validate_append_target_preconditions(
+                        sr,
+                        &new_samples,
+                        config.window_size,
+                        config.store_options,
+                    )?;
+                    Some(PvcfStoreWriteMode::InPlaceAppend(append_plan))
+                } else {
+                    let contigs_match = if config.target_regions.is_some() {
+                        store_contig_sets_match(sr.contigs(), &req_plan.contigs)
+                    } else {
+                        true
+                    };
+                    if contigs_match
+                        && config.window_size == sr.tile_size()
+                        && config.store_options.external_index == sr.external_index()
+                    {
+                        let append_plan = resolve_append_store_plan(
+                            store_path,
+                            sr.contigs(),
+                            &contigs,
+                            &req_plan,
+                            config.target_regions.as_ref(),
+                            &new_samples,
+                        )?;
+                        validate_append_target_preconditions(
+                            sr,
+                            &new_samples,
+                            config.window_size,
+                            config.store_options,
+                        )?;
+                        Some(PvcfStoreWriteMode::CloneAppend(append_plan))
+                    } else {
+                        bail!(
+                            "cannot write a new combined .glst store in --pvcf mode when --regions, --window-size, or --store-external-index differs from {}; use --store without --pvcf to rebuild or match existing store settings",
+                            store_path.display()
+                        );
+                    }
+                }
+            } else if write_path.is_file() {
+                let existing = StoreReader::open(write_path)?;
+                let append_plan = resolve_append_store_plan(
+                    write_path,
+                    existing.contigs(),
+                    &contigs,
+                    &req_plan,
+                    config.target_regions.as_ref(),
+                    &new_samples,
+                )?;
+                validate_append_target_preconditions(
+                    &existing,
+                    &new_samples,
+                    config.window_size,
+                    config.store_options,
+                )?;
+                Some(PvcfStoreWriteMode::AppendStandalone(append_plan))
+            } else {
+                Some(PvcfStoreWriteMode::CreateNew(req_plan))
+            }
+        } else {
+            None
+        };
+
     let mut vcf_writer = CohortVcfWriter::create_with_metadata(
         &config.output_vcf,
         &contigs,
@@ -4534,75 +4972,64 @@ fn run_pvcf_update_pipeline(
     let output_format = vcf_writer.output_format();
     let aggregator = DefaultDeepVariantAggregator;
 
-    let store_writer: Option<StoreWriter> = if let Some(ref write_path) = config.write_store {
-        let new_inputs: Vec<StoreSampleInput> = new_samples
-            .iter_mut()
-            .map(|s| StoreSampleInput {
-                sample_name: s.sample_name.clone(),
-                provenance: s.provenance.clone(),
-                raw_header_lines: s.raw_header_lines.take(),
-            })
-            .collect();
-        if let Some(ref store_path) = config.input_store
-            && let Some(ref sr) = store_reader
-        {
-            if same_file_path(store_path, write_path) {
+    let mut active_store_plan: Option<StoreContigPlan> = None;
+    let store_writer: Option<StoreWriter> = if let (Some(write_path), Some(mode)) =
+        (config.write_store.as_ref(), pvcf_store_write_mode)
+    {
+        let new_inputs = take_store_sample_inputs(&mut new_samples);
+        match mode {
+            PvcfStoreWriteMode::InPlaceAppend(plan)
+            | PvcfStoreWriteMode::AppendStandalone(plan) => {
                 if new_inputs.is_empty() {
                     None
                 } else {
-                    Some(StoreWriter::open_for_append(
+                    let sw = StoreWriter::open_for_append(
                         write_path,
-                        &contigs,
+                        &plan.contigs,
                         &new_inputs,
                         config.window_size,
                         config.store_options,
-                    )?)
+                    )?;
+                    active_store_plan = Some(plan);
+                    Some(sw)
                 }
-            } else if config.target_regions.is_none()
-                && config.window_size == sr.tile_size()
-                && config.store_options.external_index == sr.external_index()
-            {
+            }
+            PvcfStoreWriteMode::CloneAppend(plan) => {
+                let store_path = config
+                    .input_store
+                    .as_ref()
+                    .expect("input_store populated for CloneAppend");
                 if new_inputs.is_empty() {
                     StoreWriter::copy_store(store_path, write_path)?;
                     None
                 } else {
-                    Some(StoreWriter::clone_and_open_for_append(
+                    let sw = StoreWriter::clone_and_open_for_append(
                         store_path,
                         write_path,
-                        &contigs,
+                        &plan.contigs,
                         &new_inputs,
                         config.window_size,
                         config.store_options,
-                    )?)
+                    )?;
+                    active_store_plan = Some(plan);
+                    Some(sw)
                 }
-            } else {
-                bail!(
-                    "cannot write a new combined .glst store in --pvcf mode when --regions, --window-size, or --store-external-index differs from {}; use --store without --pvcf to rebuild or match existing store settings",
-                    store_path.display()
-                );
             }
-        } else if write_path.is_file() {
-            if new_inputs.is_empty() {
-                None
-            } else {
-                Some(StoreWriter::open_for_append(
-                    write_path,
-                    &contigs,
-                    &new_inputs,
-                    config.window_size,
-                    config.store_options,
-                )?)
+            PvcfStoreWriteMode::CreateNew(plan) => {
+                if new_inputs.is_empty() {
+                    None
+                } else {
+                    let sw = StoreWriter::create(
+                        write_path,
+                        &plan.contigs,
+                        &new_inputs,
+                        config.window_size,
+                        config.store_options,
+                    )?;
+                    active_store_plan = Some(plan);
+                    Some(sw)
+                }
             }
-        } else if new_inputs.is_empty() {
-            None
-        } else {
-            Some(StoreWriter::create(
-                write_path,
-                &contigs,
-                &new_inputs,
-                config.window_size,
-                config.store_options,
-            )?)
         }
     } else {
         None
@@ -4800,20 +5227,33 @@ fn run_pvcf_update_pipeline(
             }
         }
         if let Some(ref st) = async_store_writer {
-            let slot_meta: Vec<(u16, u32, u32)> = (0..num_windows)
-                .map(|w_idx| {
-                    let win_id = start_win + (w_idx as u32);
-                    let (ws, _) = region.window_bounds(win_id);
-                    (region.contig_id, win_id, ws)
-                })
-                .collect();
-            let batch_blob = st
-                .encoder()
-                .encode_window_tiles(&slot_meta, &new_window_buffers)?;
-            let (ok, _, _, _) = st.send(batch_blob)?;
-            if !ok {
-                store_aborted = true;
-                break;
+            let store_plan = active_store_plan
+                .as_ref()
+                .expect("active_store_plan populated when async_store_writer is Some");
+            if let Some(store_cid) = store_plan.lookup_contig_id(region.contig_id) {
+                let slot_meta: Vec<(u16, u32, u32)> = (0..num_windows)
+                    .map(|w_idx| {
+                        let win_id = start_win + (w_idx as u32);
+                        let (ws, _) = region.window_bounds(win_id);
+                        (store_cid, win_id, ws)
+                    })
+                    .collect();
+                let batch_blob = st
+                    .encoder()
+                    .encode_window_tiles(&slot_meta, &new_window_buffers)?;
+                let (ok, _, _, _) = st.send(batch_blob)?;
+                if !ok {
+                    store_aborted = true;
+                    break;
+                }
+            } else if new_window_buffers
+                .iter()
+                .any(|row| row.iter().any(|buf| !buf.is_empty()))
+            {
+                bail!(
+                    "internal error: new samples produced non-empty buffers on contig '{}' absent from .glst store contig plan",
+                    region.contig_name
+                );
             }
         }
         ingest_parse_secs += t_ingest.elapsed().as_secs_f64();
@@ -4851,10 +5291,17 @@ fn run_pvcf_update_pipeline(
         TargetRegions::coalesce_in_place(&mut macro_dirty_intervals);
         genotype_encode_secs += t_classify.elapsed().as_secs_f64();
 
-        // Phase 3: Sparse on-demand lookup on existing store / gVCFs (only if dirty intervals exist)
+        // Phase 3: Sparse on-demand lookup on existing store / gVCFs (only if dirty intervals exist).
+        // Only treat the store as backing `region.contig_name` when it actually has data on that
+        // contig; otherwise fall back to pVCF-synthesized buffers so per-chromosome stores do not
+        // overwrite existing genotypes on other chromosomes with `./.`.
+        let store_backs_contig = store_reader
+            .as_ref()
+            .is_some_and(|sr| sr.has_contig_data(&region.contig_name));
         let t_sparse = Instant::now();
         let mut dirty_existing: Vec<Vec<PackedWindowBuffer>> = if !macro_dirty_intervals.is_empty()
             && has_any_existing_source
+            && store_backs_contig
             && let Some(ref sr) = store_reader
             && !store_existing_map.is_empty()
         {
@@ -4984,7 +5431,9 @@ fn run_pvcf_update_pipeline(
             } else {
                 let mut sample_buffers = dirty_existing[w_idx].clone();
                 let mut any_synthesized_existing = false;
-                for (s_idx, &has_backing) in existing_has_backing.iter().enumerate() {
+                for s_idx in 0..num_existing {
+                    let has_backing = existing_has_gvcf[s_idx]
+                        || (store_backs_contig && existing_in_store[s_idx]);
                     if !has_backing {
                         any_synthesized_existing = true;
                         sample_buffers[s_idx] = synthesize_existing_sample_window_buffer(

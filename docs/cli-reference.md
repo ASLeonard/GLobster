@@ -18,7 +18,7 @@
 | Flag | Description | Default |
 | :--- | :--- | :--- |
 | `--store <FILE>` | Existing `.glst` binary gVCF store file to read samples from | — |
-| `--write-store <FILE>` | Output `.glst` binary gVCF store file to create or append during merge/update (cannot be combined with `-r`/`-R`) | — |
+| `--write-store <FILE>` | Output `.glst` binary gVCF store file to create or append during merge/update (supports whole-contig `-r`/`-R`, e.g. `-r chr20`; partial-contig ranges are rejected) | — |
 | `--store-batch-size <N>` | Number of samples grouped per `.glst` sample batch | `256` |
 | `--store-compression-level <LEVEL>` | Compression level for `.glst` store payloads (`0` = raw, `1..=9` = DEFLATE) | `2` |
 | `--store-no-raw-headers` | Omit verbatim raw VCF header templates from `.glst` store headers | Off |

@@ -461,6 +461,84 @@ impl TargetRegions {
         self.by_contig.get(contig_name).map(|v| v.as_slice())
     }
 
+    /// Iterates over `(contig_name, coalesced_intervals)` entries in this target set.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[TargetInterval])> {
+        self.by_contig
+            .iter()
+            .map(|(name, ivs)| (name.as_str(), ivs.as_slice()))
+    }
+
+    /// Fast pre-flight check before loading input headers: rejects an empty target set or any
+    /// contig entry that cannot possibly cover a full contig (multiple disjoint intervals or
+    /// `start > 1`).
+    pub fn preflight_whole_contigs(&self) -> Result<()> {
+        let _ = self.sorted_whole_contig_candidates()?;
+        Ok(())
+    }
+
+    fn sorted_whole_contig_candidates(&self) -> Result<Vec<(&str, TargetInterval)>> {
+        if self.by_contig.is_empty() {
+            bail!("--regions/-r/-R cannot be empty when writing a .glst store");
+        }
+        let mut entries: Vec<(&str, &[TargetInterval])> = self.iter().collect();
+        entries.sort_unstable_by_key(|(name, _)| *name);
+        let mut out = Vec::with_capacity(entries.len());
+        for (name, ivs) in entries {
+            match ivs {
+                [iv] if iv.start == 1 => out.push((name, *iv)),
+                [iv] => bail!(
+                    "partial-contig --regions/-r/-R '{}:{}-{}' is not supported; only whole-contig regions (e.g. -r {}) are allowed when writing a .glst store",
+                    name,
+                    iv.start,
+                    iv.end,
+                    name
+                ),
+                _ => bail!(
+                    "partial-contig --regions/-r/-R on '{}' ({} intervals) is not supported; only whole-contig regions (e.g. -r {}) are allowed when writing a .glst store",
+                    name,
+                    ivs.len(),
+                    name
+                ),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Validates that every entry in `self` covers an entire contig present in `contigs` with a
+    /// positive declared length. Accepts unbounded whole-contig specs (`1..=u32::MAX`, e.g.
+    /// `-r chr20` or `-r chr20:1-`) as well as explicit full-length intervals (`1..=len`).
+    pub fn validate_whole_contigs(&self, contigs: &[ContigInfo]) -> Result<()> {
+        let candidates = self.sorted_whole_contig_candidates()?;
+        let contig_lengths: HashMap<&str, Option<u32>> = contigs
+            .iter()
+            .map(|c| (c.name.as_str(), c.length))
+            .collect();
+        for (name, iv) in candidates {
+            let Some(&len_opt) = contig_lengths.get(name) else {
+                bail!(
+                    "--regions/-r/-R contig '{}' was not found in input contig headers",
+                    name
+                );
+            };
+            let Some(len) = len_opt.filter(|&l| l > 0) else {
+                bail!(
+                    "--regions/-r/-R contig '{}' lacks a positive length in input contig headers and cannot be safely written as a whole-contig .glst store",
+                    name
+                );
+            };
+            if iv.end != u32::MAX && iv.end < len {
+                bail!(
+                    "partial-contig --regions/-r/-R '{}:{}-{}' is not supported; only whole-contig regions (e.g. -r {}) are allowed when writing a .glst store",
+                    name,
+                    iv.start,
+                    iv.end,
+                    name
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Inserts a 1-based closed interval `[start, end]` on `contig` and coalesces overlapping
     /// or adjacent intervals on that contig.
     pub fn add_interval(&mut self, contig: impl Into<String>, start: u32, end: u32) -> Result<()> {
@@ -4353,5 +4431,73 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         assert!(
             expand_target_intervals_to_windows(&[TargetInterval::new(0, 0)], 0, 0, 500).is_empty()
         );
+    }
+
+    #[test]
+    fn test_validate_whole_contigs() -> Result<()> {
+        let contigs = vec![
+            ContigInfo {
+                id: 0,
+                name: "chr1".to_string(),
+                length: Some(1_000),
+            },
+            ContigInfo {
+                id: 1,
+                name: "chr2".to_string(),
+                length: Some(2_000),
+            },
+            ContigInfo {
+                id: 2,
+                name: "chrUn".to_string(),
+                length: None,
+            },
+            ContigInfo {
+                id: 3,
+                name: "chrZero".to_string(),
+                length: Some(0),
+            },
+        ];
+
+        // Empty target set is rejected.
+        let empty = TargetRegions::new();
+        assert!(empty.preflight_whole_contigs().is_err());
+        assert!(empty.validate_whole_contigs(&contigs).is_err());
+
+        // Whole-contig names, open-ended `1-`, explicit full length, and coalesced adjacent spans
+        // pass for contigs with positive declared lengths.
+        let mut ok_named = TargetRegions::new();
+        ok_named.add_region_str("chr2,chr1:1-")?;
+        ok_named.validate_whole_contigs(&contigs)?;
+
+        let mut ok_explicit = TargetRegions::new();
+        ok_explicit.add_region_str("chr1:1-500,chr1:501-1000,chr2:1-2000")?;
+        ok_explicit.validate_whole_contigs(&contigs)?;
+
+        let mut ok_bed = TargetRegions::new();
+        ok_bed.add_bed_reader(std::io::Cursor::new("chr2\t0\t2000\n"))?;
+        ok_bed.validate_whole_contigs(&contigs)?;
+
+        // Partial starts, truncated ends, disjoint intervals, missing/zero-length contigs
+        // (even unbounded), and unknown contigs are all rejected.
+        for bad_spec in [
+            "chr1:2-1000",
+            "chr1:1-999",
+            "chr1:1-400,chr1:600-1000",
+            "chrUn",
+            "chrUn:1-1000",
+            "chrZero",
+            "chrZero:1-1",
+            "chr99",
+            "chr99:1-200",
+        ] {
+            let mut tr = TargetRegions::new();
+            tr.add_region_str(bad_spec)?;
+            assert!(
+                tr.validate_whole_contigs(&contigs).is_err(),
+                "expected validate_whole_contigs to reject '{bad_spec}'"
+            );
+        }
+
+        Ok(())
     }
 }

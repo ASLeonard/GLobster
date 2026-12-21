@@ -56,9 +56,12 @@ GLobster can archive all parsed `<*>` reference blocks, variant calls, caller pr
 
 ```bash
 # Build a .glst store alongside an initial whole-genome merge
-# (defaults: --store-batch-size 256, --store-compression-level 2, embedded EOF index;
-#  cannot be combined with -r / -R)
+# (defaults: --store-batch-size 256, --store-compression-level 2, embedded EOF index)
 globster -L gvcfs.txt -t 32 --write-store cohort.glst -o cohort.bcf
+
+# Or build a per-chromosome .glst store directly from whole-genome gVCFs
+# (whole-contig -r / -R only; partial-contig ranges are rejected)
+globster -L gvcfs.txt -r chr20 -t 32 --write-store chr20.glst -o chr20.bcf
 
 # Re-merge, re-filter, or extract a target region from --store without raw .g.vcf.gz files
 globster --store cohort.glst -r chr20 --local-alleles --min-aq 10 -t 32 -o chr20.bcf
@@ -68,7 +71,7 @@ globster --store cohort.glst -L new_M_gvcfs.txt --write-store cohort.glst -t 32 
 globster --store cohort_N.glst -L new_M_gvcfs.txt --write-store cohort_N_plus_M.glst -t 32 -o cohort_N_plus_M.bcf
 ```
 
-> **Store options & tile sizing:** By default, `.glst` stores group 256 samples per tile batch (`--store-batch-size`), compress payloads at DEFLATE level `2` (`--store-compression-level`), embed the master tile directory at EOF (pass `--store-external-index` to write a `<store>.glidx` sidecar instead), and preserve raw per-sample VCF headers (pass `--store-no-raw-headers` to omit them). When appending to an existing store via `--write-store` with `--window-size` omitted, GLobster automatically pins the Micro-Window size to the existing store's native tile size.
+> **Store options & tile sizing:** By default, `.glst` stores group 256 samples per tile batch (`--store-batch-size`), compress payloads at DEFLATE level `2` (`--store-compression-level`), embed the master tile directory at EOF (pass `--store-external-index` to write a `<store>.glidx` sidecar instead), and preserve raw per-sample VCF headers (pass `--store-no-raw-headers` to omit them). When appending to an existing store via `--write-store` with `--window-size` omitted, GLobster automatically pins the Micro-Window size to the existing store's native tile size. Stores created with whole-contig `-r`/`-R` record only the requested contig(s), and later appends require matching `-r`/`-R` (new inputs cannot introduce active data on contigs absent from the existing store).
 
 ### Exporting Per-Sample gVCFs from a `.glst` Store (`--write-gvcfs`)
 
