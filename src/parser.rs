@@ -38,6 +38,17 @@ pub enum RefFormatSchema {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SampleParserState {
     pub ref_format_hint: RefFormatSchema,
+    pub allow_vcf: bool,
+}
+
+impl SampleParserState {
+    #[inline]
+    pub const fn with_allow_vcf(allow_vcf: bool) -> Self {
+        Self {
+            ref_format_hint: RefFormatSchema::MedDp,
+            allow_vcf,
+        }
+    }
 }
 
 /// Compact `Copy` result returned by the inline streaming hot-path parser (`parse_fast_after_chrom_eol`).
@@ -558,7 +569,11 @@ enum ParsedPayload {
 }
 
 #[inline]
-fn parse_non_canonical_after_pos(pos: u32, mut rem: &[u8]) -> Result<ParsedPayload> {
+fn parse_non_canonical_after_pos(
+    pos: u32,
+    mut rem: &[u8],
+    allow_vcf: bool,
+) -> Result<ParsedPayload> {
     let _id = next_tab_col(&mut rem).ok_or_else(|| anyhow::anyhow!("Missing ID"))?;
     let ref_allele = next_tab_col(&mut rem).ok_or_else(|| anyhow::anyhow!("Missing REF"))?;
     let alt_col = next_tab_col(&mut rem).ok_or_else(|| anyhow::anyhow!("Missing ALT"))?;
@@ -573,8 +588,46 @@ fn parse_non_canonical_after_pos(pos: u32, mut rem: &[u8]) -> Result<ParsedPaylo
         return Ok(ParsedPayload::RefBlock(block));
     }
 
+    if alt_col == b"." {
+        if !allow_vcf {
+            bail!(
+                "non-gVCF record at pos {}: ALT is '.' without '<*>' or '<NON_REF>' (input appears to be a regular/all-sites VCF rather than a single-sample gVCF; pass gVCF inputs, use --pvcf for multi-sample population VCFs, or pass --allow-vcf to force merging non-gVCF inputs)",
+                pos
+            );
+        }
+        let mut block = parse_ref_block(pos, filter_col, info_col, format_col, sample_col);
+        if ref_allele.len() > 1 {
+            let ref_end = pos.saturating_add((ref_allele.len() - 1) as u32);
+            if block.end == pos && !info_col.windows(4).any(|w| w == b"END=") {
+                block.end = ref_end;
+            }
+        }
+        if !block.is_missing()
+            && block.pl_00 == 0
+            && block.pl_01 == 0
+            && block.pl_11 == 0
+            && block.gq > 0
+        {
+            let gq_u16 = u16::from(block.gq);
+            block.pl_01 = gq_u16;
+            block.pl_11 = if block.is_haploid() {
+                gq_u16
+            } else {
+                gq_u16.saturating_mul(10).min(990)
+            };
+        }
+        return Ok(ParsedPayload::RefBlock(block));
+    }
+
     let record = parse_variant_record(
-        pos, ref_allele, alt_col, qual_col, filter_col, format_col, sample_col,
+        pos,
+        ref_allele,
+        alt_col,
+        qual_col,
+        filter_col,
+        format_col,
+        sample_col,
+        allow_vcf,
     )?;
     Ok(ParsedPayload::Variant(record))
 }
@@ -586,6 +639,17 @@ pub fn parse_gvcf_line_after_chrom<'a>(
     chrom: &'a [u8],
     after_chrom: &'a [u8],
 ) -> Result<Option<ParsedGvcfRecord<'a>>> {
+    parse_gvcf_line_after_chrom_with_options(chrom, after_chrom, false)
+}
+
+/// Parses a gVCF (or, when `allow_vcf` is true, regular VCF) line when `CHROM\t`
+/// has already been stripped.
+#[inline]
+pub fn parse_gvcf_line_after_chrom_with_options<'a>(
+    chrom: &'a [u8],
+    after_chrom: &'a [u8],
+    allow_vcf: bool,
+) -> Result<Option<ParsedGvcfRecord<'a>>> {
     let mut rem = strip_cr(after_chrom);
     let pos = parse_u32_tab_fast(&mut rem)
         .or_else(|| parse_u32_delim(&mut rem, b'\t').1)
@@ -596,7 +660,7 @@ pub fn parse_gvcf_line_after_chrom<'a>(
         return Ok(Some(ParsedGvcfRecord::RefBlock { chrom, block }));
     }
 
-    match parse_non_canonical_after_pos(pos, rem)? {
+    match parse_non_canonical_after_pos(pos, rem, allow_vcf)? {
         ParsedPayload::RefBlock(block) => Ok(Some(ParsedGvcfRecord::RefBlock { chrom, block })),
         ParsedPayload::Variant(record) => Ok(Some(ParsedGvcfRecord::Variant { chrom, record })),
     }
@@ -679,7 +743,7 @@ pub fn parse_slow_after_pos_eol(
         return Ok(StreamRecord::RefBlock(block, consumed));
     }
 
-    match parse_non_canonical_after_pos(pos, after_pos)? {
+    match parse_non_canonical_after_pos(pos, after_pos, state.allow_vcf)? {
         ParsedPayload::RefBlock(block) => Ok(StreamRecord::RefBlock(block, consumed)),
         ParsedPayload::Variant(record) => Ok(StreamRecord::Variant(record, consumed)),
     }
@@ -1116,21 +1180,88 @@ fn consume_gt_colon(rem: &mut &[u8]) -> ([GenotypeAllele; 2], bool) {
 }
 
 #[inline]
-fn parse_alt_alleles(mut alt_col: &[u8]) -> SmallVec<[AlleleBytes; 1]> {
+fn parse_alt_alleles(mut alt_col: &[u8]) -> (SmallVec<[AlleleBytes; 1]>, bool) {
     let mut alt_alleles: SmallVec<[AlleleBytes; 1]> = SmallVec::new();
-    if alt_col.len() == 5 && alt_col[1..5] == *b",<*>" && alt_col[0] != b',' {
+    if alt_col.len() == 5
+        && alt_col[1..5] == *b",<*>"
+        && alt_col[0] != b','
+        && alt_col[0] != b'.'
+    {
         alt_alleles.push(AlleleBytes::from_slice(&alt_col[..1]));
-        return alt_alleles;
+        return (alt_alleles, true);
     }
+    let mut saw_symbolic_non_ref = false;
     while let Some(alt) = next_delim_field(&mut alt_col, b',') {
         if alt == b"<*>" || alt == b"<NON_REF>" {
+            saw_symbolic_non_ref = true;
+            continue;
+        }
+        if alt == b"." || alt.is_empty() {
             continue;
         }
         alt_alleles.push(AlleleBytes::from_slice(alt));
     }
-    alt_alleles
+    (alt_alleles, saw_symbolic_non_ref)
 }
 
+#[cold]
+#[inline(never)]
+fn pad_vcf_variant_non_ref_fields(
+    k: usize,
+    gt: [GenotypeAllele; 2],
+    gq: u8,
+    ad: &mut SmallVec<[u16; 3]>,
+    vaf: &mut SmallVec<[f32; 2]>,
+    pl: &mut SmallVec<[u16; 6]>,
+) {
+    if ad.len() == 1 + k {
+        ad.push(0);
+    }
+    if k > 0 && vaf.len() == k {
+        vaf.push(0.0);
+    }
+    let gq_u16 = u16::from(gq);
+    let fallback_high = pl.iter().copied().max().unwrap_or(990).max(990);
+    if gt[1].is_none() {
+        if pl.len() == 1 + k {
+            let proxy_idx = (1..=k).find(|&u| {
+                gt[0].index() != Some(u) && ad.get(u).copied().unwrap_or(0) == 0
+            });
+            let non_ref_pl = if let Some(u) = proxy_idx {
+                pl[u]
+            } else if gt[0].index() == Some(0) {
+                gq_u16
+            } else {
+                fallback_high
+            };
+            pl.push(non_ref_pl);
+        }
+    } else {
+        let expected_diploid = ((k + 1) * (k + 2)) / 2;
+        if pl.len() == expected_diploid {
+            let proxy_idx = (1..=k).find(|&u| {
+                gt[0].index() != Some(u)
+                    && gt[1].index() != Some(u)
+                    && ad.get(u).copied().unwrap_or(0) == 0
+            });
+            if let Some(u) = proxy_idx {
+                for j in 0..=k {
+                    pl.push(pl[crate::pl::diploid_pl_index(j, u)]);
+                }
+                pl.push(pl[crate::pl::diploid_pl_index(u, u)]);
+            } else {
+                let is_hom_ref = gt[0].index() == Some(0) && gt[1].index() == Some(0);
+                pl.push(if is_hom_ref { gq_u16 } else { fallback_high });
+                for _ in 1..=k {
+                    pl.push(fallback_high);
+                }
+                pl.push(fallback_high);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_variant_record(
     pos: u32,
     ref_allele_col: &[u8],
@@ -1139,12 +1270,24 @@ fn parse_variant_record(
     filter_col: &[u8],
     format_col: &[u8],
     sample_col: &[u8],
+    allow_vcf: bool,
 ) -> Result<VariantRecord> {
     let qual = parse_f32_fast(qual_col).unwrap_or(0.0);
     let filter = parse_filter_status(filter_col);
 
     let ref_allele = AlleleBytes::from_slice(ref_allele_col);
-    let alt_alleles = parse_alt_alleles(alt_col);
+    let (alt_alleles, saw_symbolic_non_ref) = parse_alt_alleles(alt_col);
+
+    if alt_alleles.is_empty() {
+        bail!("VariantRecord at pos {} has no concrete ALT alleles", pos);
+    }
+    if !saw_symbolic_non_ref && !allow_vcf {
+        bail!(
+            "non-gVCF variant record at pos {} (ALT='{}') is missing symbolic '<*>' or '<NON_REF>' allele (input appears to be a regular VCF rather than a single-sample gVCF; pass gVCF inputs, use --pvcf for multi-sample population VCFs, or pass --allow-vcf to force merging non-gVCF inputs)",
+            pos,
+            String::from_utf8_lossy(alt_col)
+        );
+    }
 
     let mut gt = [GenotypeAllele::MISSING, GenotypeAllele::MISSING];
     let mut phased = false;
@@ -1194,8 +1337,8 @@ fn parse_variant_record(
         }
     }
 
-    if alt_alleles.is_empty() {
-        bail!("VariantRecord at pos {} has no concrete ALT alleles", pos);
+    if !saw_symbolic_non_ref {
+        pad_vcf_variant_non_ref_fields(alt_alleles.len(), gt, gq, &mut ad, &mut vaf, &mut pl);
     }
 
     let dp = dp_opt.or(min_dp).unwrap_or(0);
@@ -2122,5 +2265,92 @@ mod tests {
         assert_eq!(v_nc.filter, FilterStatus::NoCall);
         assert_eq!(v_nc.gt, [GenotypeAllele::MISSING, GenotypeAllele::MISSING]);
         assert_eq!(v_nc.dp, 0);
+    }
+
+    #[test]
+    fn test_reject_non_gvcf_records_by_default() {
+        let cases: &[&[u8]] = &[
+            b"chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15:0.5:550,0,520\n",
+            b"chr1\t101\t.\tA\tC,T\t50\tPASS\t.\tGT:GQ:DP:AD:PL\t0/1:48:30:15,15,0:550,0,520,550,580,990\n",
+            b"chr1\t102\t.\tA\t.\t0\tPASS\t.\tGT:GQ:DP\t0/0:45:20\n",
+        ];
+        for line in cases {
+            let err_stream = parse_record_after_chrom_eol(
+                &line[5..],
+                &mut SampleParserState::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err_stream.to_string().contains("--allow-vcf"),
+                "unexpected stream error for {}: {err_stream}",
+                String::from_utf8_lossy(line)
+            );
+            let err_contig = parse_gvcf_line(strip_cr(&line[..line.len() - 1])).unwrap_err();
+            assert!(
+                err_contig.to_string().contains("--allow-vcf"),
+                "unexpected contig error for {}: {err_contig}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn test_allow_vcf_normalization() {
+        let mut state = SampleParserState::with_allow_vcf(true);
+
+        // 1. Diploid biallelic regular VCF pads AD, VAF, and PL with trailing <*> entries.
+        let bi = b"100\t.\tA\tG\t50\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15:0.5:550,0,520\n";
+        let StreamRecord::Variant(v_bi, _) = parse_record_after_chrom_eol(bi, &mut state).unwrap()
+        else {
+            panic!("expected Variant");
+        };
+        assert_eq!(v_bi.ad.as_slice(), &[15, 15, 0]);
+        assert_eq!(v_bi.vaf.as_slice(), &[0.5, 0.0]);
+        assert_eq!(v_bi.pl.as_slice(), &[550, 0, 520, 990, 990, 990]);
+
+        // 2. Diploid multiallelic regular VCF uses uncalled zero-AD allele u=2 as <*> proxy.
+        let multi = b"101\t.\tA\tG,T\t50\tPASS\t.\tGT:GQ:DP:AD:PL\t0/1:48:30:15,15,0:550,0,520,550,580,990\n";
+        let StreamRecord::Variant(v_multi, _) =
+            parse_record_after_chrom_eol(multi, &mut state).unwrap()
+        else {
+            panic!("expected Variant");
+        };
+        assert_eq!(v_multi.ad.as_slice(), &[15, 15, 0, 0]);
+        assert_eq!(
+            v_multi.pl.as_slice(),
+            &[550, 0, 520, 550, 580, 990, 550, 580, 990, 990]
+        );
+
+        // 3. Haploid regular VCF pads PL to length 1 + k + 1.
+        let hap = b"102\t.\tA\tG\t40\tPASS\t.\tGT:GQ:DP:PL\t1:40:20:400,0\n";
+        let StreamRecord::Variant(v_hap, _) = parse_record_after_chrom_eol(hap, &mut state).unwrap()
+        else {
+            panic!("expected Variant");
+        };
+        assert!(v_hap.is_haploid());
+        assert_eq!(v_hap.pl.as_slice(), &[400, 0, 990]);
+
+        // 4. Monomorphic ALT=. becomes a RefBlock with synthesized (pl_01, pl_11) when PL absent.
+        let mono_no_end = b"103\t.\tACGT\t.\t0\tPASS\t.\tGT:GQ:DP\t0/0:45:20\n";
+        let StreamRecord::RefBlock(rb_span, _) =
+            parse_record_after_chrom_eol(mono_no_end, &mut state).unwrap()
+        else {
+            panic!("expected RefBlock");
+        };
+        assert_eq!(rb_span.start, 103);
+        assert_eq!(rb_span.end, 106);
+        assert_eq!((rb_span.pl_00, rb_span.pl_01, rb_span.pl_11), (0, 45, 450));
+
+        let mono_end = b"110\t.\tA\t.\t0\tPASS\tEND=120\tGT:GQ:DP\t0/0:30:18";
+        let ParsedGvcfRecord::RefBlock { block: rb_end, .. } =
+            parse_gvcf_line_after_chrom_with_options(b"chr1", mono_end, true)
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected RefBlock");
+        };
+        assert_eq!(rb_end.start, 110);
+        assert_eq!(rb_end.end, 120);
+        assert_eq!((rb_end.pl_00, rb_end.pl_01, rb_end.pl_11), (0, 30, 300));
     }
 }

@@ -8,6 +8,7 @@
 | `-L`, `--file-list <FILE>` | Text file with one `.g.vcf.gz` path per line (`#` comments allowed; recommended for 1,000+ samples) | — |
 | `-o`, `--output <PATH>` | Output path (`.vcf.gz`/`.bgz` or `.bcf`; `--compression-level 0` writes uncompressed BGZF) | *Required* (unless `--write-gvcfs`) |
 | `--pvcf`, `--pVCF <PATH>` | Existing indexed population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`) for incremental `N+M` updates | — |
+| `--allow-vcf` | Allow non-gVCF single-sample VCF inputs missing `<*>` / `<NON_REF>` symbolic alleles (non-carrier sites without reference blocks become `./.` and inflate `AF`) | Off (rejects non-gVCF records) |
 | `-r`, `--regions <REGIONS>` | Comma-separated target regions (`chr1`, `chr1:1000-2000`, `chr1:1000`, `chr1:1000-`) | All non-empty contigs |
 | `-R`, `--regions-file <FILE>` | 0-based half-open BED file or region list file | — |
 | `--csi` | Write a `.csi` index instead of `.tbi` for `.vcf.gz` output | `.tbi` (auto-promotes `.csi` if any contig `> 512 Mb`) |
