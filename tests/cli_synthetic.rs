@@ -2388,22 +2388,41 @@ chr1\t1\t.\tA\t<*>\t0\t.\tEND=10000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
 ",
     )?;
 
-    // 1. Regular VCF without --allow-vcf fails with sample name, path, and --allow-vcf hint.
-    let out_reject = Command::new(env!("CARGO_BIN_EXE_globster"))
+    // 1a. Regular variant VCF (ALT=G) paired with a valid gVCF fails deterministically with sample name, path, and --allow-vcf hint.
+    let out_reject_var = Command::new(env!("CARGO_BIN_EXE_globster"))
         .args([
             "-o",
-            dir.path().join("reject.vcf.gz").to_str().unwrap(),
+            dir.path().join("reject_var.vcf.gz").to_str().unwrap(),
             reg_vcf1.to_str().unwrap(),
+            full_gvcf.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(!out_reject_var.status.success());
+    let reject_var_stderr = String::from_utf8_lossy(&out_reject_var.stderr);
+    assert!(
+        reject_var_stderr.contains("REG1")
+            && reject_var_stderr.contains(reg_vcf1.to_str().unwrap())
+            && reject_var_stderr.contains("--allow-vcf"),
+        "unexpected reject_var stderr: {reject_var_stderr}"
+    );
+
+    // 1b. Regular monomorphic VCF (ALT=.) paired with a valid gVCF fails deterministically with sample name, path, ALT='.', and --allow-vcf hint.
+    let out_reject_mono = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "-o",
+            dir.path().join("reject_mono.vcf.gz").to_str().unwrap(),
+            full_gvcf.to_str().unwrap(),
             reg_vcf2.to_str().unwrap(),
         ])
         .output()?;
-    assert!(!out_reject.status.success());
-    let reject_stderr = String::from_utf8_lossy(&out_reject.stderr);
+    assert!(!out_reject_mono.status.success());
+    let reject_mono_stderr = String::from_utf8_lossy(&out_reject_mono.stderr);
     assert!(
-        reject_stderr.contains("REG1")
-            && reject_stderr.contains(reg_vcf1.to_str().unwrap())
-            && reject_stderr.contains("--allow-vcf"),
-        "unexpected reject stderr: {reject_stderr}"
+        reject_mono_stderr.contains("REG2")
+            && reject_mono_stderr.contains(reg_vcf2.to_str().unwrap())
+            && reject_mono_stderr.contains("ALT is '.'")
+            && reject_mono_stderr.contains("--allow-vcf"),
+        "unexpected reject_mono stderr: {reject_mono_stderr}"
     );
 
     // 2. Regular VCF with --allow-vcf succeeds, prints warning, and preserves genotypes & PLs.
