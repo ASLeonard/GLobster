@@ -285,9 +285,10 @@ struct Cli {
     write_gvcfs: Option<PathBuf>,
 
     /// Reference FASTA (`.fa`/`.fasta` with `.fai`, or BGZF `.fa.gz` with `.fai` + `.gzi`).
-    /// Strongly recommended for cohort merging (`-o`, `--store`, `--pVCF`, `--write-store`) to
-    /// left-align indels and tandem repeats in memory before site clustering (`.glst` stores always
-    /// archive raw input records), and for `--write-gvcfs` (`REF=N` fallback on `<*>` blocks when omitted).
+    /// Strongly recommended for cohort merging (`-o`, `--store`, `--write-store`) to left-align
+    /// indels and tandem repeats in memory before site clustering (`.glst` stores always archive
+    /// raw input records), and for `--write-gvcfs` (`REF=N` fallback on `<*>` blocks when omitted).
+    /// Incompatible with `--pVCF` (use `--store` + `--write-store` for normalized `N+M` waves).
     #[arg(long = "fasta", value_name = "FILE")]
     fasta: Option<PathBuf>,
 
@@ -409,6 +410,11 @@ fn validate_cli_mode(cli: &Cli) -> Result<()> {
         }
         if cli.samples_file.is_some() {
             bail!("--samples-file is only valid with --write-gvcfs");
+        }
+        if cli.pvcf.is_some() && cli.fasta.is_some() {
+            bail!(
+                "--pvcf / --pVCF cannot be combined with --fasta: incremental pVCF updates cannot reliably left-align raw right-anchored indels across macro-region boundaries or arbitrary repeat tracts; use --store <FILE> --fasta <FILE> (with --write-store <FILE> to append new gVCFs) instead"
+            );
         }
     }
     Ok(())
@@ -594,7 +600,7 @@ fn main() -> Result<()> {
     let stats = run_merge_pipeline(&config)?;
     let elapsed = start.elapsed();
 
-    if cli.fasta.is_none() {
+    if cli.fasta.is_none() && cli.pvcf.is_none() {
         eprintln!(
             "[globster] Note: --fasta <FILE> was not provided; passing an indexed reference FASTA is strongly recommended to left-align indels and tandem repeats across samples (.glst stores always archive raw input records)."
         );
@@ -884,6 +890,21 @@ mod tests {
         ]);
         assert_eq!(cli_alias.pvcf, Some(PathBuf::from("/tmp/cohort_n.bcf")));
         assert!(!cli_alias.verbose);
+
+        let cli_conflict = Cli::parse_from([
+            "globster",
+            "--pVCF",
+            "/tmp/cohort_n.bcf",
+            "--fasta",
+            "/tmp/ref.fa",
+            "/tmp/new_sample.g.vcf.gz",
+            "-o",
+            "/tmp/out.bcf",
+        ]);
+        let err = validate_cli_mode(&cli_conflict)
+            .expect_err("expected --pVCF + --fasta to be rejected");
+        assert!(err.to_string().contains("--pvcf / --pVCF cannot be combined with --fasta"));
+        assert!(err.to_string().contains("--store"));
     }
 
     #[test]

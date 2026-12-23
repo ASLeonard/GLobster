@@ -340,11 +340,27 @@ fn test_cli_glst_purity_and_roundtrip_with_fasta() -> Result<()> {
     Ok(())
 }
 
+fn run_globster_expect_fail(args: &[&str]) -> std::process::Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args(args)
+        .output()
+        .expect("failed to execute globster binary");
+    assert!(
+        !out.status.success(),
+        "expected globster {:?} to fail, but it succeeded\nstderr: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
 #[test]
-fn test_cli_pvcf_store_fasta_incremental_parity() -> Result<()> {
+fn test_cli_broken_combinations_and_store_wave_parity() -> Result<()> {
     let dir = tempdir()?;
-    let ref_len = 200;
-    let seq = build_ref(ref_len, &[(20, b"ATTTTTTTTT"), (100, b"ATTTTTTT")]);
+    let ref_len = 256;
+    let mut long_poly_t = vec![b'A'];
+    long_poly_t.extend(std::iter::repeat_n(b'T', 90)); // 50=A, 51..=140=T
+    let seq = build_ref(ref_len, &[(20, b"ATTTTTTTTT"), (50, &long_poly_t), (180, b"ATTTTTTT")]);
     let fa_path = dir.path().join("ref.fa");
     write_fasta_and_fai(&fa_path, &[("chr1", &seq)])?;
 
@@ -352,21 +368,19 @@ fn test_cli_pvcf_store_fasta_incremental_parity() -> Result<()> {
         dir.path(),
         "S1",
         ref_len,
-        &[ref_line(1, "C", 19), het_line(20, "ATTTTTTTT", "A"), ref_line(29, "T", 99), het_line(100, "A", "AT"), ref_line(101, "T", 200)],
+        &[ref_line(1, "C", 19), het_line(20, "ATTTTTTTT", "A"), ref_line(29, "T", 179), het_line(180, "A", "AT"), ref_line(181, "T", ref_len)],
     )?;
-    // S2 has right-anchored raw deletion at 21 and right-anchored insertion at 107.
     let s2 = write_sample(
         dir.path(),
         "S2",
         ref_len,
-        &[ref_line(1, "C", 20), het_line(21, "TTTTTTTTT", "T"), ref_line(30, "C", 106), het_line(107, "T", "TT"), ref_line(108, "C", 200)],
+        &[ref_line(1, "C", 20), het_line(21, "TTTTTTTTT", "T"), ref_line(30, "C", 186), het_line(187, "T", "TT"), ref_line(188, "C", ref_len)],
     )?;
-    // S3 adds a clean matching deletion (21) and a dirty novel insertion at 107 (T>TTT -> 100: A>ATT).
     let s3 = write_sample(
         dir.path(),
         "S3",
         ref_len,
-        &[ref_line(1, "C", 20), het_line(21, "TTTTTTTTT", "T"), ref_line(30, "C", 106), het_line(107, "T", "TTT"), ref_line(108, "C", 200)],
+        &[ref_line(1, "C", 20), het_line(21, "TTTTTTTTT", "T"), ref_line(30, "C", 186), het_line(187, "T", "TTT"), ref_line(188, "C", ref_len)],
     )?;
 
     let store_path = dir.path().join("wave.glst");
@@ -378,29 +392,84 @@ fn test_cli_pvcf_store_fasta_incremental_parity() -> Result<()> {
         "-o", wave0_bcf.to_str().unwrap(),
     ]);
 
-    let wave1_bcf = dir.path().join("wave1.bcf");
-    run_globster(&[
+    // 1. Explicit --pVCF + --fasta must fail fast and recommend --store.
+    let bad1 = run_globster_expect_fail(&[
         "--pVCF", wave0_bcf.to_str().unwrap(),
         "--store", store_path.to_str().unwrap(),
         "--fasta", fa_path.to_str().unwrap(),
+        s3.to_str().unwrap(),
+        "-o", dir.path().join("bad1.bcf").to_str().unwrap(),
+    ]);
+    let bad1_err = String::from_utf8_lossy(&bad1.stderr);
+    assert!(bad1_err.contains("--pvcf / --pVCF cannot be combined with --fasta"), "unexpected stderr: {bad1_err}");
+    assert!(bad1_err.contains("--store"), "expected --store recommendation: {bad1_err}");
+
+    // 2. Updating a ##GLobster_fasta_norm=true base pVCF without --fasta must also fail fast.
+    let bad2 = run_globster_expect_fail(&[
+        "--pVCF", wave0_bcf.to_str().unwrap(),
+        "--store", store_path.to_str().unwrap(),
+        s3.to_str().unwrap(),
+        "-o", dir.path().join("bad2.bcf").to_str().unwrap(),
+    ]);
+    let bad2_err = String::from_utf8_lossy(&bad2.stderr);
+    assert!(bad2_err.contains("##GLobster_fasta_norm=true"), "unexpected stderr: {bad2_err}");
+    assert!(bad2_err.contains("--store"), "expected --store recommendation: {bad2_err}");
+
+    // 3. Recommended store-backed N+M wave matches from-scratch 3-sample --fasta merge.
+    let wave1_bcf = dir.path().join("wave1.bcf");
+    run_globster(&[
+        "--store", store_path.to_str().unwrap(),
         "--write-store", store_path.to_str().unwrap(),
+        "--fasta", fa_path.to_str().unwrap(),
         s3.to_str().unwrap(),
         "-o", wave1_bcf.to_str().unwrap(),
     ]);
-
     let scratch_bcf = dir.path().join("scratch.bcf");
     run_globster(&[
         "--fasta", fa_path.to_str().unwrap(),
         s1.to_str().unwrap(), s2.to_str().unwrap(), s3.to_str().unwrap(),
         "-o", scratch_bcf.to_str().unwrap(),
     ]);
-
     let w1_recs = read_bcf_records(&wave1_bcf)?;
     assert_eq!(w1_recs, read_bcf_records(&scratch_bcf)?);
     assert_eq!(w1_recs.len(), 2);
-    for rec in &w1_recs {
-        let s2_gt = rec.3[1].as_deref().expect("expected S2 GT");
-        assert!(s2_gt == "0/1" || s2_gt == "0/2", "expected S2 to stay het on {rec:?}, got {s2_gt}");
-    }
+
+    // 4. Partial-contig -r with --fasta emits a Note; whole-contig -r does not.
+    let partial_run = run_globster(&[
+        "--fasta", fa_path.to_str().unwrap(),
+        "-r", "chr1:1-120",
+        s1.to_str().unwrap(),
+        "-o", dir.path().join("partial.vcf.gz").to_str().unwrap(),
+    ]);
+    assert!(String::from_utf8_lossy(&partial_run.stderr).contains("[globster] Note: --fasta is active with partial-contig --regions"));
+
+    let whole_run = run_globster(&[
+        "--fasta", fa_path.to_str().unwrap(),
+        "-r", "chr1",
+        s1.to_str().unwrap(),
+        "-o", dir.path().join("whole.vcf.gz").to_str().unwrap(),
+    ]);
+    assert!(!String::from_utf8_lossy(&whole_run.stderr).contains("partial-contig --regions"));
+
+    // 5. Cross-batch 1-window lookbehind clamp emits an explicit Warning.
+    let s_clamp = write_sample(
+        dir.path(),
+        "S_clamp",
+        ref_len,
+        &[ref_line(1, "C", 131), het_line(132, "TTTTT", "T"), ref_line(137, "T", ref_len)],
+    )?;
+    let clamp_run = run_globster(&[
+        "--fasta", fa_path.to_str().unwrap(),
+        "--window-size", "64",
+        "--macro-region-size", "64",
+        s_clamp.to_str().unwrap(),
+        "-o", dir.path().join("clamped.vcf.gz").to_str().unwrap(),
+    ]);
+    let clamp_err = String::from_utf8_lossy(&clamp_run.stderr);
+    assert!(clamp_err.contains("[globster] Note: --fasta is active with a small --window-size (64 bp)"), "missing small window note: {clamp_err}");
+    assert!(
+        clamp_err.contains("[globster] Warning: 1 variant record(s) reached the 1-window cross-batch lookbehind limit"),
+        "missing seam clamp warning: {clamp_err}"
+    );
     Ok(())
 }

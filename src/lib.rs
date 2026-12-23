@@ -35,10 +35,7 @@ use crate::index::{
     plan_macro_regions_with_targets, read_sample_intervals, read_sample_macro_region,
     read_sample_sub_region_with_options,
 };
-use crate::norm::{
-    NormWindowSpec, expand_window_dirty_right_for_fasta, normalize_macro_region_slice_in_place,
-    normalize_window_table_in_place, open_and_validate_fasta,
-};
+use crate::norm::{NormWindowSpec, normalize_window_table_in_place, open_and_validate_fasta};
 use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, PloidyConfig};
 use crate::pvcf::{
     BasePvcfDataset, classify_window_dirty_intervals, preserve_base_pvcf_uncalled_alts,
@@ -2330,6 +2327,7 @@ struct PipelineAccumulators {
     genotype_encode_secs: f64,
     total_counters: IoCounters,
     completed_windows: usize,
+    fasta_clamped_records: usize,
     store_aborted: bool,
 }
 
@@ -2342,6 +2340,7 @@ impl Default for PipelineAccumulators {
             genotype_encode_secs: 0.0,
             total_counters: IoCounters::default(),
             completed_windows: 0,
+            fasta_clamped_records: 0,
             store_aborted: false,
         }
     }
@@ -2701,7 +2700,7 @@ fn normalize_batch_table(
     table: &mut [Vec<PackedWindowBuffer>],
     fasta: &crate::export::IndexedFasta,
     first_is_cont: bool,
-) -> Result<()> {
+) -> Result<usize> {
     let specs: Vec<NormWindowSpec<'_>> = slots
         .iter()
         .enumerate()
@@ -2715,6 +2714,33 @@ fn normalize_batch_table(
         })
         .collect();
     normalize_window_table_in_place(&specs, slot_has_variants, table, fasta)
+}
+
+fn emit_fasta_config_notes(
+    target_regions: Option<&TargetRegions>,
+    active_contigs: &[ContigInfo],
+    window_size: u32,
+) {
+    if let Some(tr) = target_regions
+        && tr.validate_whole_contigs(active_contigs).is_err()
+    {
+        eprintln!(
+            "[globster] Note: --fasta is active with partial-contig --regions/-r/-R; right-anchored indels or tandem repeats originating outside the fetched target window(s) cannot shift left into the target interval (use whole-contig -r <CONTIG> or pad target intervals for exact boundary parity)."
+        );
+    }
+    if window_size < 1_000 {
+        eprintln!(
+            "[globster] Note: --fasta is active with a small --window-size ({window_size} bp); cross-batch left-alignment lookbehind is bounded to 1 window ({window_size} bp)."
+        );
+    }
+}
+
+fn emit_fasta_seam_clamp_warning(clamped_records: usize, window_size: u32) {
+    if clamped_records > 0 {
+        eprintln!(
+            "[globster] Warning: {clamped_records} variant record(s) reached the 1-window cross-batch lookbehind limit (--window-size {window_size} bp) during --fasta left-alignment and were clamped at a batch seam; increase --window-size or --macro-region-size for full left-alignment across long repeat tracts."
+        );
+    }
 }
 
 type EncodedBatchSlots = (Vec<Vec<(usize, EncodedWindowChunk)>>, usize);
@@ -3069,6 +3095,9 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         .as_deref()
         .map(|p| open_and_validate_fasta(p, &active_contigs))
         .transpose()?;
+    if fasta.is_some() {
+        emit_fasta_config_notes(config.target_regions.as_ref(), &active_contigs, config.window_size);
+    }
     let macro_regions = plan_macro_regions_with_targets(
         &active_contigs,
         config.macro_region_size,
@@ -3418,7 +3447,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         }
                     }
 
-                    normalize_batch_table(
+                    acc.fasta_clamped_records += normalize_batch_table(
                         &slots,
                         &ploidy_contexts,
                         &mut slot_has_variants,
@@ -3696,6 +3725,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         config.target_regions.is_some() || config.verbose,
         config.filter_config.spanning_deletions,
     );
+    emit_fasta_seam_clamp_warning(acc.fasta_clamped_records, config.window_size);
 
     Ok(MergeStats {
         num_samples: cohort.samples.len(),
@@ -3931,6 +3961,13 @@ fn run_store_merge_pipeline(
         .as_deref()
         .map(|p| open_and_validate_fasta(p, &active_contigs))
         .transpose()?;
+    if fasta.is_some() {
+        emit_fasta_config_notes(
+            config.target_regions.as_ref(),
+            &active_contigs,
+            config.window_size,
+        );
+    }
 
     let macro_regions = plan_macro_regions_with_targets(
         &active_contigs,
@@ -4240,8 +4277,8 @@ fn run_store_merge_pipeline(
     let boundary_warnings = BoundaryWarningTracker::default();
     let boundary_warnings_ref = &boundary_warnings;
 
-    let (loop_writer_secs, store_aborted) =
-        std::thread::scope(|scope| -> Result<(f64, bool)> {
+    let (loop_writer_secs, store_aborted, fasta_clamped_records) =
+        std::thread::scope(|scope| -> Result<(f64, bool, usize)> {
             let mut batch_writer = {
                 let writer_ref = &mut vcf_writer;
             let (tx, rx) = std::sync::mpsc::sync_channel::<WriteBatch>(ASYNC_WRITER_QUEUE_DEPTH);
@@ -4541,6 +4578,7 @@ fn run_store_merge_pipeline(
         let mut mem_log = MemLogCache::new();
         let mut verbose_gate = VerboseLogGate::new();
         let mut loop_res: Result<()> = Ok(());
+        let mut fasta_clamped_records = 0usize;
         let mut store_aborted = false;
         loop {
             let t_wait = Instant::now();
@@ -4627,7 +4665,7 @@ fn run_store_merge_pipeline(
                             }
                         }
 
-                        normalize_batch_table(
+                        fasta_clamped_records += normalize_batch_table(
                             &slots,
                             &ploidy_contexts,
                             &mut slot_has_variants,
@@ -4814,7 +4852,7 @@ fn run_store_merge_pipeline(
         loop_res?;
         ingest_res?;
         prefetch_res?;
-        Ok((writer_secs, store_aborted))
+        Ok((writer_secs, store_aborted, fasta_clamped_records))
     })?;
     write_index_secs += loop_writer_secs;
 
@@ -4830,6 +4868,7 @@ fn run_store_merge_pipeline(
         config.target_regions.is_some() || config.verbose,
         config.filter_config.spanning_deletions,
     );
+    emit_fasta_seam_clamp_warning(fasta_clamped_records, config.window_size);
 
     Ok(MergeStats {
         num_samples: total_samples,
@@ -4856,6 +4895,11 @@ fn run_pvcf_update_pipeline(
     config: &MergeConfig,
     pvcf_path: &std::path::Path,
 ) -> Result<MergeStats> {
+    if config.fasta_path.is_some() {
+        bail!(
+            "--pvcf / --pVCF cannot be combined with --fasta: incremental pVCF updates cannot reliably left-align raw right-anchored indels across macro-region boundaries or arbitrary repeat tracts; use --store <FILE> --fasta <FILE> (with --write-store <FILE> to append new gVCFs) instead"
+        );
+    }
     if let (Ok(in_canon), Ok(out_canon)) = (
         std::fs::canonicalize(pvcf_path),
         std::fs::canonicalize(&config.output_vcf),
@@ -4878,6 +4922,12 @@ fn run_pvcf_update_pipeline(
         );
     }
     let pvcf = BasePvcfDataset::load(pvcf_path)?;
+    if pvcf.has_fasta_norm_header {
+        bail!(
+            "--pvcf {} was created with --fasta normalization (##GLobster_fasta_norm=true) and cannot be updated via --pVCF without splitting left-aligned indel/tandem-repeat sites; re-merge from raw .glst tiles using --store <FILE> --fasta <FILE> (and --write-store <FILE> to append new gVCFs) instead",
+            pvcf_path.display()
+        );
+    }
     let store_reader: Option<StoreReader> = match &config.input_store {
         Some(dir) => Some(StoreReader::open(dir)?),
         None => None,
@@ -4951,21 +5001,6 @@ fn run_pvcf_update_pipeline(
         })
         .cloned()
         .collect();
-    let fasta: Option<crate::export::IndexedFasta> = config
-        .fasta_path
-        .as_deref()
-        .map(|p| open_and_validate_fasta(p, &active_contigs))
-        .transpose()?;
-    if pvcf.has_fasta_norm_header && fasta.is_none() {
-        eprintln!(
-            "[globster] Note: base --pvcf was created with --fasta normalization, but --fasta was not provided for this update; pass the same --fasta reference to avoid split indel sites."
-        );
-    } else if !pvcf.has_fasta_norm_header && fasta.is_some() {
-        eprintln!(
-            "[globster] Note: --fasta is active, while base --pvcf does not record ##GLobster_fasta_norm=true; clean sites from the base pVCF retain their existing coordinates."
-        );
-    }
-
     let raw_macro_regions = plan_macro_regions_with_targets(
         &active_contigs,
         config.macro_region_size,
@@ -5016,11 +5051,8 @@ fn run_pvcf_update_pipeline(
         &supplied_existing,
         &new_provenance,
     );
-    let mut extra_header_lines =
+    let extra_header_lines =
         crate::writer::build_cohort_provenance_lines(&provenance_inputs, &config.filter_config);
-    if fasta.is_some() {
-        extra_header_lines.push(String::from("##GLobster_fasta_norm=true"));
-    }
     let header_metadata = crate::writer::HeaderMetadata {
         extra_header_lines,
         extra_info: config.filter_config.extra_info,
@@ -5282,7 +5314,6 @@ fn run_pvcf_update_pipeline(
     }
 
     let mut store_aborted = false;
-    let mut last_pvcf_contig_end: Option<(u16, u32)> = None;
     let boundary_warnings = BoundaryWarningTracker::default();
     for (reg_idx, region) in macro_regions.iter().enumerate() {
         let pct_before = if total_bp > 0 {
@@ -5426,23 +5457,6 @@ fn run_pvcf_update_pipeline(
         }
         ingest_parse_secs += t_ingest.elapsed().as_secs_f64();
 
-        let is_region_cont = last_pvcf_contig_end.is_some_and(|(cid, prev_end)| {
-            cid == region.contig_id && u64::from(prev_end) + 1 == u64::from(region.start)
-        });
-        if let Some(ref fa) = fasta
-            && !new_samples.is_empty()
-        {
-            normalize_macro_region_slice_in_place(
-                region,
-                start_win,
-                0,
-                Some(new_contig_ploidy),
-                is_region_cont,
-                &mut new_window_buffers,
-                fa,
-            )?;
-        }
-
         // Phase 2: Classify Clean vs. Dirty intervals per Micro-Window in parallel
         let t_classify = Instant::now();
         let dirty_by_window: Vec<(Vec<TargetInterval>, Vec<TargetInterval>)> = (0..num_windows)
@@ -5477,26 +5491,6 @@ fn run_pvcf_update_pipeline(
         genotype_encode_secs += t_classify.elapsed().as_secs_f64();
 
         // Phase 3: Sparse on-demand lookup on existing store / gVCFs (only if dirty intervals exist).
-        // When --fasta is active, widen the fetch intervals rightward so raw right-anchored TR
-        // carriers in `.glst` / existing gVCFs are fetched and normalized before re-genotyping.
-        let (fetch_window_dirty, fetch_macro_dirty) =
-            if let Some(ref fa) = fasta
-                && !macro_dirty_intervals.is_empty()
-            {
-                let (fw, fm) = expand_window_dirty_right_for_fasta(
-                    region,
-                    num_windows,
-                    &per_window_dirty,
-                    fa,
-                )?;
-                (Some(fw), Some(fm))
-            } else {
-                (None, None)
-            };
-        let active_window_dirty = fetch_window_dirty.as_deref().unwrap_or(&per_window_dirty);
-        let active_macro_dirty = fetch_macro_dirty
-            .as_deref()
-            .unwrap_or(&macro_dirty_intervals);
         // Only treat the store as backing `region.contig_name` when it actually has data on that
         // contig; otherwise fall back to pVCF-synthesized buffers so per-chromosome stores do not
         // overwrite existing genotypes on other chromosomes with `./.`.
@@ -5504,7 +5498,7 @@ fn run_pvcf_update_pipeline(
             .as_ref()
             .is_some_and(|sr| sr.has_contig_data(&region.contig_name));
         let t_sparse = Instant::now();
-        let mut dirty_existing: Vec<Vec<PackedWindowBuffer>> = if !active_macro_dirty.is_empty()
+        let mut dirty_existing: Vec<Vec<PackedWindowBuffer>> = if !macro_dirty_intervals.is_empty()
             && has_any_existing_source
             && store_backs_contig
             && let Some(ref sr) = store_reader
@@ -5513,14 +5507,14 @@ fn run_pvcf_update_pipeline(
             sr.read_dirty_intervals(
                 region,
                 config.window_size,
-                active_window_dirty,
+                &per_window_dirty,
                 &store_existing_map,
                 num_existing,
             )?
         } else {
             (0..num_windows)
                 .map(|w_idx| {
-                    if active_window_dirty[w_idx].is_empty() {
+                    if per_window_dirty[w_idx].is_empty() {
                         Vec::new()
                     } else {
                         vec![PackedWindowBuffer::new(); num_existing]
@@ -5528,14 +5522,14 @@ fn run_pvcf_update_pipeline(
                 })
                 .collect()
         };
-        if !active_macro_dirty.is_empty() && has_any_existing_gvcf {
+        if !macro_dirty_intervals.is_empty() && has_any_existing_gvcf {
             let loaded: Vec<(usize, Vec<(u32, PackedWindowBuffer)>)> = existing_gvcfs
                 .par_iter()
                 .enumerate()
                 .filter_map(|(s_idx, gvcf_opt)| gvcf_opt.as_ref().map(|sample| (s_idx, sample)))
                 .map(|(s_idx, sample)| -> Result<(usize, Vec<(u32, PackedWindowBuffer)>)> {
                     let sparse_wins =
-                        read_sample_intervals(sample, region, active_macro_dirty)?;
+                        read_sample_intervals(sample, region, &macro_dirty_intervals)?;
                     for (_, buf) in &sparse_wins {
                         config.ploidy_config.validate_sample_window(
                             &region.contig_name,
@@ -5557,32 +5551,6 @@ fn run_pvcf_update_pipeline(
                 }
             }
         }
-        if let Some(ref fa) = fasta
-            && !active_macro_dirty.is_empty()
-        {
-            let mut r_start = 0usize;
-            while r_start < num_windows {
-                if dirty_existing[r_start].is_empty() {
-                    r_start += 1;
-                    continue;
-                }
-                let mut r_end = r_start + 1;
-                while r_end < num_windows && !dirty_existing[r_end].is_empty() {
-                    r_end += 1;
-                }
-                normalize_macro_region_slice_in_place(
-                    region,
-                    start_win,
-                    r_start,
-                    Some(existing_contig_ploidy),
-                    r_start > 0 || is_region_cont,
-                    &mut dirty_existing[r_start..r_end],
-                    fa,
-                )?;
-                r_start = r_end;
-            }
-        }
-        last_pvcf_contig_end = Some((region.contig_id, region.end));
         ingest_parse_secs += t_sparse.elapsed().as_secs_f64();
 
         if config.verbose && (reg_idx == 0 || total_regions <= 20) {

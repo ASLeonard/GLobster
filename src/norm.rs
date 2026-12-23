@@ -1,11 +1,12 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use smallvec::SmallVec;
 
 use crate::export::IndexedFasta;
-use crate::index::{ContigInfo, MacroRegion, TargetInterval, TargetRegions};
+use crate::index::ContigInfo;
 use crate::pl::{
     aggregate_ref_blocks, diploid_pl_count, diploid_pl_index, haploid_pl_count, normalize_allele,
     variant_to_ref_block,
@@ -20,10 +21,6 @@ use crate::unifier::is_local_allele_called;
 const FASTA_BATCH_PAD_BP: u32 = 100_000;
 /// Fallback chunk size (in bp) when an extreme repeat shifts past the pre-fetched padding.
 const FASTA_FALLBACK_CHUNK_BP: u32 = 100_000;
-/// Minimum rightward padding (in bp) when widening dirty intervals for `--pVCF` + `--fasta`.
-const DIRTY_RIGHT_PAD_MIN_BP: u32 = 512;
-/// Maximum repeat unit period scanned when extending dirty intervals across tandem repeats.
-const DIRTY_REPEAT_MAX_PERIOD: usize = 16;
 
 /// Opens an indexed FASTA file and validates every active contig exists with matching length.
 pub fn open_and_validate_fasta(
@@ -205,6 +202,17 @@ pub fn left_align_and_trim_alleles_with_floor(
     alt_alleles: &[AlleleBytes],
     min_pos_floor: u32,
 ) -> Result<Option<NormalizedAlleles>> {
+    left_align_and_trim_alleles_inner(fasta_view, pos, ref_allele, alt_alleles, min_pos_floor, None)
+}
+
+fn left_align_and_trim_alleles_inner(
+    fasta_view: &ContigFastaView<'_>,
+    pos: u32,
+    ref_allele: &[u8],
+    alt_alleles: &[AlleleBytes],
+    min_pos_floor: u32,
+    mut floor_clamped: Option<&mut bool>,
+) -> Result<Option<NormalizedAlleles>> {
     if pos == 0 || ref_allele.is_empty() || alt_alleles.is_empty() {
         return Ok(None);
     }
@@ -299,6 +307,11 @@ pub fn left_align_and_trim_alleles_with_floor(
         }
         if min_len == 1 {
             if cur_pos <= floor {
+                if floor > 1
+                    && let Some(flag) = floor_clamped.as_deref_mut()
+                {
+                    *flag = true;
+                }
                 break;
             }
             right_trimmed += 1;
@@ -560,6 +573,16 @@ pub fn normalize_variant_record(
     fasta_view: &ContigFastaView<'_>,
     min_pos_floor: u32,
 ) -> Result<NormOutcome> {
+    normalize_variant_record_inner(raw_var, eff_ploidy, fasta_view, min_pos_floor, None)
+}
+
+fn normalize_variant_record_inner(
+    raw_var: &VariantRecord,
+    eff_ploidy: EffectivePloidy,
+    fasta_view: &ContigFastaView<'_>,
+    min_pos_floor: u32,
+    mut floor_clamped: Option<&mut bool>,
+) -> Result<NormOutcome> {
     let m = raw_var.alt_alleles.len();
     if m == 0 {
         return Ok(NormOutcome::Unchanged);
@@ -576,37 +599,44 @@ pub fn normalize_variant_record(
     if m == 1 || called_indices.is_empty() {
         return Ok(apply_aligned(
             raw_var,
-            left_align_and_trim_alleles_with_floor(
+            left_align_and_trim_alleles_inner(
                 fasta_view,
                 raw_var.pos,
                 &raw_var.ref_allele,
                 &raw_var.alt_alleles,
                 min_pos_floor,
+                floor_clamped,
             )?,
         ));
     }
 
     let mut indiv_results: SmallVec<[Option<NormalizedAlleles>; 4]> =
         SmallVec::with_capacity(m);
+    let mut indiv_clamped: SmallVec<[bool; 4]> = SmallVec::with_capacity(m);
     for j in 0..m {
-        indiv_results.push(left_align_and_trim_alleles_with_floor(
+        let mut jc = false;
+        indiv_results.push(left_align_and_trim_alleles_inner(
             fasta_view,
             raw_var.pos,
             &raw_var.ref_allele,
             std::slice::from_ref(&raw_var.alt_alleles[j]),
             min_pos_floor,
+            Some(&mut jc),
         )?);
+        indiv_clamped.push(jc);
     }
     let indiv_pos = |j: usize| indiv_results[j].as_ref().map_or(raw_var.pos, |(p, _, _)| *p);
     let target_pos = indiv_pos(called_indices[0]);
 
     if called_indices.iter().all(|&j| indiv_pos(j) == target_pos) {
-        let holistic = left_align_and_trim_alleles_with_floor(
+        let mut holistic_clamped = false;
+        let holistic = left_align_and_trim_alleles_inner(
             fasta_view,
             raw_var.pos,
             &raw_var.ref_allele,
             &raw_var.alt_alleles,
             min_pos_floor,
+            Some(&mut holistic_clamped),
         )?;
         let holistic_pos = holistic.as_ref().map_or(raw_var.pos, |(p, _, _)| *p);
         if holistic_pos != target_pos {
@@ -615,19 +645,31 @@ pub fn normalize_variant_record(
                 .collect();
             if keep_mask.iter().any(|&k| !k) {
                 let mut subset = subset_variant_record_alts(raw_var, &keep_mask);
-                if let Some((new_pos, new_ref, new_alts)) = left_align_and_trim_alleles_with_floor(
+                let mut subset_clamped = false;
+                if let Some((new_pos, new_ref, new_alts)) = left_align_and_trim_alleles_inner(
                     fasta_view,
                     subset.pos,
                     &subset.ref_allele,
                     &subset.alt_alleles,
                     min_pos_floor,
+                    Some(&mut subset_clamped),
                 )? {
                     subset.pos = new_pos;
                     subset.ref_allele = new_ref;
                     subset.alt_alleles = new_alts;
                 }
+                if subset_clamped
+                    && let Some(flag) = floor_clamped.as_deref_mut()
+                {
+                    *flag = true;
+                }
                 return Ok(NormOutcome::Single(subset));
             }
+        }
+        if holistic_clamped
+            && let Some(flag) = floor_clamped.as_deref_mut()
+        {
+            *flag = true;
         }
         return Ok(apply_aligned(raw_var, holistic));
     }
@@ -659,6 +701,11 @@ pub fn normalize_variant_record(
             [GenotypeAllele::REF, GenotypeAllele::allele(1)],
         )
     };
+    if (indiv_clamped[alt0_idx] || indiv_clamped[alt1_idx])
+        && let Some(flag) = floor_clamped
+    {
+        *flag = true;
+    }
 
     let mut build_one = |idx: usize, gt: [GenotypeAllele; 2]| {
         let (np, nr, na) = match indiv_results[idx].take() {
@@ -695,6 +742,73 @@ fn right_pad_allele(orig_ref_len: usize, allele: &[u8], common_ref: &[u8]) -> Al
     normalize_allele(&common_ref[..orig_ref_len], allele, common_ref)
 }
 
+fn edit_span<'a>(ref_b: &[u8], alt_b: &'a [u8]) -> (usize, usize, &'a [u8]) {
+    let min_len = ref_b.len().min(alt_b.len());
+    let mut lcp = 0usize;
+    while lcp < min_len && ref_b[lcp] == alt_b[lcp] {
+        lcp += 1;
+    }
+    let rem_ref = &ref_b[lcp..];
+    let rem_alt = &alt_b[lcp..];
+    let rem_min = rem_ref.len().min(rem_alt.len());
+    let mut lcs = 0usize;
+    while lcs < rem_min && rem_ref[rem_ref.len() - 1 - lcs] == rem_alt[rem_alt.len() - 1 - lcs] {
+        lcs += 1;
+    }
+    (lcp, ref_b.len() - lcs, &rem_alt[..rem_alt.len() - lcs])
+}
+
+/// Composes two cis-phased edits onto `common_ref` when their modified reference spans are disjoint.
+fn compose_disjoint_cis_alleles(
+    common_ref: &[u8],
+    alt_a: &[u8],
+    alt_b: &[u8],
+) -> Option<AlleleBytes> {
+    if is_symbolic_or_breakend(alt_a) || is_symbolic_or_breakend(alt_b) {
+        return None;
+    }
+    let (sa, ea, rep_a) = edit_span(common_ref, alt_a);
+    let (sb, eb, rep_b) = edit_span(common_ref, alt_b);
+    if sa == ea && sb == eb && sa == sb {
+        return None;
+    }
+    let ((s1, e1, r1), (s2, e2, r2)) = if ea <= sb {
+        ((sa, ea, rep_a), (sb, eb, rep_b))
+    } else if eb <= sa {
+        ((sb, eb, rep_b), (sa, ea, rep_a))
+    } else {
+        return None;
+    };
+    let mut out = AlleleBytes::with_capacity(s1 + r1.len() + (s2 - e1) + r2.len() + (common_ref.len() - e2));
+    out.extend_from_slice(&common_ref[..s1]);
+    out.extend_from_slice(r1);
+    out.extend_from_slice(&common_ref[e1..s2]);
+    out.extend_from_slice(r2);
+    out.extend_from_slice(&common_ref[e2..]);
+    if out.is_empty() || out.as_slice() == common_ref {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn intern_padded_alt(
+    merged_alts: &mut SmallVec<[AlleleBytes; 1]>,
+    padded: AlleleBytes,
+    common_ref: &[u8],
+) -> u16 {
+    if padded.as_slice() == common_ref {
+        0
+    } else if let Some(pos) = merged_alts.iter().position(|x| x == &padded) {
+        (pos + 1) as u16
+    } else if merged_alts.len() < (u16::MAX as usize - 2) {
+        merged_alts.push(padded);
+        merged_alts.len() as u16
+    } else {
+        u16::MAX
+    }
+}
+
 /// Merges two called `VariantRecord`s at the exact same `pos` into a single compound record.
 fn merge_two_called_same_pos(
     a: &VariantRecord,
@@ -713,17 +827,7 @@ fn merge_two_called_same_pos(
         map.push(0);
         for alt in &v.alt_alleles {
             let padded = right_pad_allele(v.ref_allele.len(), alt, &common_ref);
-            let mapped = if padded.as_slice() == common_ref.as_slice() {
-                0
-            } else if let Some(pos) = merged_alts.iter().position(|x| x == &padded) {
-                (pos + 1) as u16
-            } else if merged_alts.len() < (u16::MAX as usize - 2) {
-                merged_alts.push(padded);
-                merged_alts.len() as u16
-            } else {
-                u16::MAX
-            };
-            map.push(mapped);
+            map.push(intern_padded_alt(&mut merged_alts, padded, &common_ref));
         }
         map
     };
@@ -748,6 +852,46 @@ fn merge_two_called_same_pos(
 
     let same_ps = a.phased && b.phased && a.ps.is_some() && a.ps == b.ps;
     let is_haploid = a.is_haploid() && b.is_haploid();
+    let mut cis_composed: SmallVec<[(u16, u16, u16); 2]> = SmallVec::new();
+    let phased_resolution = if !is_haploid && same_ps {
+        let hap_at = |v: &VariantRecord, map: &[u16], slot: usize| {
+            v.gt[slot]
+                .index()
+                .filter(|&i| i >= 1 && i < map.len() && map[i] >= 1 && map[i] != u16::MAX)
+                .map(|i| map[i])
+        };
+        let mut resolve_hap = |ha: Option<u16>, hb: Option<u16>| {
+            match (ha, hb) {
+                (Some(x), Some(y)) if x != y => {
+                    let alt_x = merged_alts[x as usize - 1].clone();
+                    let alt_y = merged_alts[y as usize - 1].clone();
+                    let composed = compose_disjoint_cis_alleles(&common_ref, &alt_x, &alt_y)?;
+                    let c = intern_padded_alt(&mut merged_alts, composed, &common_ref);
+                    if c == u16::MAX {
+                        None
+                    } else {
+                        Some((c, Some((c, x, y))))
+                    }
+                }
+                (Some(x), _) | (_, Some(x)) => Some((x, None)),
+                (None, None) => Some((0, None)),
+            }
+        };
+        match (
+            resolve_hap(hap_at(a, &a_map, 0), hap_at(b, &b_map, 0)),
+            resolve_hap(hap_at(a, &a_map, 1), hap_at(b, &b_map, 1)),
+        ) {
+            (Some((h0, c0)), Some((h1, c1))) => {
+                cis_composed.extend(c0);
+                cis_composed.extend(c1);
+                Some(([GenotypeAllele::allele(h0), GenotypeAllele::allele(h1)], true, a.ps))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let (gt, phased, ps) = if is_haploid {
         let first = a_called
             .first()
@@ -755,20 +899,8 @@ fn merge_two_called_same_pos(
             .copied()
             .unwrap_or(0);
         ([GenotypeAllele::allele(first), GenotypeAllele::NONE], false, None)
-    } else if same_ps {
-        let hap_at = |v: &VariantRecord, map: &[u16], slot: usize| {
-            v.gt[slot]
-                .index()
-                .filter(|&i| i >= 1 && i < map.len() && map[i] >= 1 && map[i] != u16::MAX)
-                .map(|i| map[i])
-        };
-        let h0 = hap_at(a, &a_map, 0).or_else(|| hap_at(b, &b_map, 0)).unwrap_or(0);
-        let h1 = hap_at(a, &a_map, 1).or_else(|| hap_at(b, &b_map, 1)).unwrap_or(0);
-        (
-            [GenotypeAllele::allele(h0), GenotypeAllele::allele(h1)],
-            true,
-            a.ps,
-        )
+    } else if let Some(res) = phased_resolution {
+        res
     } else {
         let mut combined: SmallVec<[u16; 2]> = SmallVec::new();
         for x in a_called.into_iter().chain(b_called) {
@@ -810,6 +942,11 @@ fn merge_two_called_same_pos(
             }
             ad[m_new + 1] = ad[m_new + 1].max(rec.ad.get(rec.alt_alleles.len() + 1).copied().unwrap_or(0));
         }
+        for &(c, x, y) in &cis_composed {
+            if c >= 1 && (c as usize) <= m_new && (x as usize) <= m_new && (y as usize) <= m_new {
+                ad[c as usize] = ad[c as usize].max(ad[x as usize].min(ad[y as usize]));
+            }
+        }
     }
     let mut vaf: SmallVec<[f32; 2]> = SmallVec::new();
     if a.vaf.len() >= a.alt_alleles.len() && b.vaf.len() >= b.alt_alleles.len() {
@@ -821,6 +958,11 @@ fn merge_two_called_same_pos(
                 }
             }
             vaf[m_new] = vaf[m_new].max(rec.vaf.get(rec.alt_alleles.len()).copied().unwrap_or(0.0));
+        }
+        for &(c, x, y) in &cis_composed {
+            if c >= 1 && (c as usize) <= m_new && (x as usize) <= m_new && (y as usize) <= m_new {
+                vaf[c as usize - 1] = vaf[c as usize - 1].max(vaf[x as usize - 1].min(vaf[y as usize - 1]));
+            }
         }
     }
 
@@ -1124,17 +1266,21 @@ struct CrossWindowMigration {
 /// - multiallelic unblocking (`#35` Case 3) and divergent compound-het splitting,
 /// - cross-window leftward migration and spanning-copy re-insertion across all slots in a run,
 /// - intra-sample same-`pos` collision reconciliation and gap-free `RefBlock` repair.
+///
+/// Returns the number of variant records whose left-alignment hit the cross-batch
+/// `min_pos_floor` (`floor > 1`).
 pub fn normalize_window_table_in_place(
     specs: &[NormWindowSpec<'_>],
     slot_has_variants: &mut [bool],
     table: &mut [Vec<PackedWindowBuffer>],
     fasta: &IndexedFasta,
-) -> Result<()> {
+) -> Result<usize> {
     let num_slots = specs.len();
     if num_slots == 0 {
-        return Ok(());
+        return Ok(0);
     }
 
+    let mut total_clamped = 0usize;
     let mut run_start = 0usize;
     while run_start < num_slots {
         let cid = specs[run_start].contig_id;
@@ -1179,6 +1325,7 @@ pub fn normalize_window_table_in_place(
             let run_len = run_specs.len();
 
             // Stage 1: normalize each (slot, sample) cell in parallel.
+            let clamped_records = AtomicUsize::new(0);
             let stage1_migrations: Vec<Vec<CrossWindowMigration>> = table[run_start..run_end]
                 .par_iter_mut()
                 .enumerate()
@@ -1210,7 +1357,18 @@ pub fn normalize_window_table_in_place(
                                     )
                                 });
                             let floor = if raw_v.pos < win_start { 1 } else { min_pos_floor };
-                            normalize_variant_record(raw_v, eff_ploidy, &view, floor)
+                            let mut hit_floor = false;
+                            let res = normalize_variant_record_inner(
+                                raw_v,
+                                eff_ploidy,
+                                &view,
+                                floor,
+                                Some(&mut hit_floor),
+                            );
+                            if hit_floor {
+                                clamped_records.fetch_add(1, Ordering::Relaxed);
+                            }
+                            res
                         };
 
                         // Single-pass fast scan: stays allocation-free when no variant changes;
@@ -1404,142 +1562,13 @@ pub fn normalize_window_table_in_place(
                     .iter()
                     .any(|b| !b.variants.is_empty());
             }
+            total_clamped += clamped_records.into_inner();
         }
 
         run_start = run_end;
     }
 
-    Ok(())
-}
-
-/// Expands a dirty interval `[dirty_start, dirty_end]` rightward across `DIRTY_RIGHT_PAD_MIN_BP`
-/// plus any contiguous short-period tandem repeat (`1 <= p <= 16`) in `contig_seq`, clamped to
-/// `max_end`. Used by `--pVCF` + `--fasta` to fetch right-anchored raw TR carriers from `.glst`.
-pub fn expand_dirty_interval_right_for_fasta(
-    dirty_start: u32,
-    dirty_end: u32,
-    contig_seq: &[u8],
-    seq_start_1based: u32,
-    max_end: u32,
-) -> TargetInterval {
-    let clamped_max = max_end.min(
-        seq_start_1based
-            .saturating_sub(1)
-            .saturating_add(contig_seq.len() as u32),
-    );
-    let mut expanded_end = dirty_end
-        .saturating_add(DIRTY_RIGHT_PAD_MIN_BP)
-        .min(clamped_max);
-
-    while expanded_end < clamped_max {
-        let next_pos = expanded_end + 1;
-        if next_pos < seq_start_1based {
-            break;
-        }
-        let idx = (next_pos - seq_start_1based) as usize;
-        if idx >= contig_seq.len() {
-            break;
-        }
-        let base = contig_seq[idx];
-        let max_p = DIRTY_REPEAT_MAX_PERIOD.min(idx);
-        let is_repeat = (1..=max_p).any(|p| contig_seq[idx - p] == base);
-        if !is_repeat {
-            break;
-        }
-        expanded_end = next_pos;
-    }
-
-    TargetInterval::new(dirty_start, expanded_end.max(dirty_end))
-}
-
-/// Normalizes a contiguous slice of windows within `region` starting at `start_win + win_offset`.
-pub fn normalize_macro_region_slice_in_place(
-    region: &MacroRegion,
-    start_win: u32,
-    win_offset: usize,
-    ploidy_ctx: Option<&ContigPloidyContext>,
-    first_is_cont: bool,
-    table_slice: &mut [Vec<PackedWindowBuffer>],
-    fasta: &IndexedFasta,
-) -> Result<()> {
-    let mut has_vars: Vec<bool> = table_slice
-        .iter()
-        .map(|row| row.iter().any(|b| !b.variants.is_empty()))
-        .collect();
-    let specs: Vec<NormWindowSpec<'_>> = (0..table_slice.len())
-        .map(|i| {
-            let (ws, we) = region.window_bounds(start_win + ((win_offset + i) as u32));
-            NormWindowSpec {
-                contig_id: region.contig_id,
-                contig_name: &region.contig_name,
-                win_start: ws,
-                win_end: we,
-                ploidy_ctx,
-                is_emitted_contig_continuation: i == 0 && first_is_cont,
-            }
-        })
-        .collect();
-    normalize_window_table_in_place(&specs, &mut has_vars, table_slice, fasta)
-}
-
-/// Expands every dirty interval in `per_window_dirty` rightward via
-/// [`expand_dirty_interval_right_for_fasta`] and distributes the widened spans back across windows.
-pub fn expand_window_dirty_right_for_fasta(
-    region: &MacroRegion,
-    num_windows: usize,
-    per_window_dirty: &[Vec<TargetInterval>],
-    fasta: &IndexedFasta,
-) -> Result<(Vec<Vec<TargetInterval>>, Vec<TargetInterval>)> {
-    let mut fetch_window_dirty: Vec<Vec<TargetInterval>> = vec![Vec::new(); num_windows];
-    let mut fetch_macro_dirty: Vec<TargetInterval> = Vec::new();
-    let Some(contig_len_u64) = fasta.contig_length(&region.contig_name) else {
-        bail!("contig '{}' is missing from FASTA index", region.contig_name);
-    };
-    let contig_len = u32::try_from(contig_len_u64)?;
-    let fetch_end = region.end.min(contig_len);
-    if region.start > fetch_end {
-        return Ok((fetch_window_dirty, fetch_macro_dirty));
-    }
-    let region_seq = fasta.fetch_region_upper(&region.contig_name, region.start, fetch_end)?;
-    let (start_win, _) = region.window_id_range();
-
-    for (w_idx, win_ivs) in per_window_dirty.iter().enumerate() {
-        for iv in win_ivs {
-            let expanded = expand_dirty_interval_right_for_fasta(
-                iv.start,
-                iv.end,
-                &region_seq,
-                region.start,
-                fetch_end,
-            );
-            fetch_macro_dirty.push(expanded);
-            for (tw_idx, slot_dirty) in fetch_window_dirty
-                .iter_mut()
-                .enumerate()
-                .take(num_windows)
-                .skip(w_idx)
-            {
-                let (tw_start, tw_end) = region.window_bounds(start_win + (tw_idx as u32));
-                if expanded.start > tw_end {
-                    continue;
-                }
-                if expanded.end < tw_start {
-                    break;
-                }
-                slot_dirty.push(TargetInterval::new(
-                    expanded.start.max(tw_start),
-                    expanded.end.min(tw_end),
-                ));
-            }
-        }
-    }
-    for win_ivs in &mut fetch_window_dirty {
-        if win_ivs.len() > 1 {
-            TargetRegions::coalesce_in_place(win_ivs);
-        }
-    }
-    TargetRegions::coalesce_in_place(&mut fetch_macro_dirty);
-    Ok((fetch_window_dirty, fetch_macro_dirty))
+    Ok(total_clamped)
 }
 
 #[cfg(test)]
@@ -1754,12 +1783,37 @@ mod tests {
         assert_eq!((vars.len(), vars[0].ref_allele.as_slice(), vars[0].alt_alleles[0].as_slice()), (1, b"ATTTT".as_slice(), b"A".as_slice()));
 
         // Called SNP + called shifted indel -> 1/2 multiallelic.
-        let mut vars2 = vec![make_var(20, "A", &["G"], HET, false, STD_PL), del];
+        let mut vars2 = vec![make_var(20, "A", &["G"], HET, false, STD_PL), del.clone()];
         reconcile_same_pos_variants(&mut vars2, &mut Vec::new(), None, 0, 1, 80);
         assert_eq!((vars2.len(), vars2[0].ref_allele.as_slice(), vars2[0].alt_alleles.len()), (1, b"ATTTT".as_slice(), 2));
         assert!(vars2[0].alt_alleles.iter().any(|a| a.as_slice() == b"GTTTT"));
         assert!(vars2[0].alt_alleles.iter().any(|a| a.as_slice() == b"A"));
         assert_eq!(vars2[0].gt, [GenotypeAllele::allele(1), GenotypeAllele::allele(2)]);
+
+        // Disjoint cis-phased collision (1|0 + 1|0, same PS) composes both edits onto hap 0.
+        let cis_snp = make_var(20, "A", &["G"], [GenotypeAllele::allele(1), GenotypeAllele::REF], true, STD_PL);
+        let mut cis_del = del;
+        cis_del.gt = [GenotypeAllele::allele(1), GenotypeAllele::REF];
+        cis_del.phased = true;
+        cis_del.ps = Some(100);
+        let mut vars_cis = vec![cis_snp, cis_del];
+        reconcile_same_pos_variants(&mut vars_cis, &mut Vec::new(), None, 0, 1, 80);
+        let cis_rec = &vars_cis[0];
+        let g_idx = cis_rec.alt_alleles.iter().position(|a| a.as_slice() == b"G").expect("expected composed cis allele G") + 1;
+        assert_eq!(
+            (cis_rec.ref_allele.as_slice(), cis_rec.gt, cis_rec.phased, cis_rec.ps),
+            (b"ATTTT".as_slice(), [GenotypeAllele::allele(g_idx as u16), GenotypeAllele::REF], true, Some(100))
+        );
+
+        // Overlapping cis-phased collision (1|0 + 1|0 at pos 20) falls back to unphased 1/2.
+        let ov_a = make_var(20, "A", &["G"], [GenotypeAllele::allele(1), GenotypeAllele::REF], true, STD_PL);
+        let ov_b = make_var(20, "A", &["C"], [GenotypeAllele::allele(1), GenotypeAllele::REF], true, STD_PL);
+        let mut vars_ov = vec![ov_a, ov_b];
+        reconcile_same_pos_variants(&mut vars_ov, &mut Vec::new(), None, 0, 1, 80);
+        let ov_rec = &vars_ov[0];
+        assert_eq!((ov_rec.gt, ov_rec.phased, ov_rec.ps), ([GenotypeAllele::allele(1), GenotypeAllele::allele(2)], false, None));
+        assert!(ov_rec.alt_alleles.iter().any(|a| a.as_slice() == b"G"));
+        assert!(ov_rec.alt_alleles.iter().any(|a| a.as_slice() == b"C"));
         Ok(())
     }
 }
