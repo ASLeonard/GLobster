@@ -153,6 +153,7 @@ pub struct BasePvcfDataset {
     pub sample_names: Vec<String>,
     pub contigs: Vec<ContigInfo>,
     pub sample_provenance: Vec<SampleCallerProvenance>,
+    pub has_fasta_norm_header: bool,
     file: Arc<File>,
     bcf_maps: Option<Arc<BcfDecodeMaps>>,
     #[cfg(test)]
@@ -204,6 +205,7 @@ impl BasePvcfDataset {
             sample_names: meta.sample_names,
             contigs: meta.contigs,
             sample_provenance: meta.sample_provenance,
+            has_fasta_norm_header: meta.has_fasta_norm_header,
             file,
             bcf_maps: meta.bcf_header.as_ref().map(|h| Arc::new(BcfDecodeMaps::from_header(h))),
             #[cfg(test)]
@@ -393,6 +395,7 @@ struct PvcfHeaderMetadata {
     sample_names: Vec<String>,
     contigs: Vec<ContigInfo>,
     sample_provenance: Vec<SampleCallerProvenance>,
+    has_fasta_norm_header: bool,
     bcf_header: Option<noodles::vcf::Header>,
 }
 
@@ -408,6 +411,7 @@ fn inspect_pvcf_bgzf_header(
     let mut raw_contigs: Vec<(String, Option<u32>)> = Vec::new();
     let mut seen_contigs = HashSet::new();
     let mut prov_collector = PvcfHeaderProvenanceCollector::default();
+    let mut has_fasta_norm_header = false;
     let mut sample_names: Option<Vec<String>> = None;
 
     loop {
@@ -419,7 +423,9 @@ fn inspect_pvcf_bgzf_header(
             break;
         }
         let line = line_buf.trim_end_matches(&['\r', '\n'][..]);
-        if line.starts_with("##contig=<") {
+        if line == "##GLobster_fasta_norm=true" {
+            has_fasta_norm_header = true;
+        } else if line.starts_with("##contig=<") {
             if let Some((name, len)) = parse_contig_header_line(line)
                 && seen_contigs.insert(name.clone())
             {
@@ -450,6 +456,7 @@ fn inspect_pvcf_bgzf_header(
         sample_names: samples,
         contigs,
         sample_provenance,
+        has_fasta_norm_header,
         bcf_header: None,
     })
 }
@@ -521,8 +528,13 @@ fn inspect_pvcf_bcf_header(
 
     let sample_names: Vec<String> = header.sample_names().iter().cloned().collect();
     let mut prov_collector = PvcfHeaderProvenanceCollector::default();
+    let mut has_fasta_norm_header = false;
     for line in raw_text.lines() {
-        prov_collector.feed_line(line);
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed == "##GLobster_fasta_norm=true" {
+            has_fasta_norm_header = true;
+        }
+        prov_collector.feed_line(trimmed);
     }
     let sample_provenance = prov_collector.into_sample_provenance(sample_names.len());
 
@@ -541,6 +553,7 @@ fn inspect_pvcf_bcf_header(
         sample_names,
         contigs,
         sample_provenance,
+        has_fasta_norm_header,
         bcf_header: Some(header),
     })
 }

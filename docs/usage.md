@@ -8,13 +8,13 @@ Input files must be block-gzipped single-sample DeepVariant gVCFs (`.g.vcf.gz`) 
 
 ### Basic Cohort Merge
 
-Pass gVCF paths positionally or via a file list (`#` comments and blank lines ignored; recommended for 1,000+ samples):
+Pass gVCF paths positionally or via a file list (`#` comments and blank lines ignored; recommended for 1,000+ samples). Passing an indexed reference FASTA (`--fasta ref.fa`, plain `.fa` + `.fai` or BGZF `.fa.gz` + `.fai` + `.gzi`) is **strongly recommended** so indels and tandem repeats are left-aligned and parsimony-trimmed in memory before site clustering:
 
 ```bash
-globster -o cohort.vcf.gz sample1.g.vcf.gz sample2.g.vcf.gz sample3.g.vcf.gz
+globster --fasta ref.fa -o cohort.vcf.gz sample1.g.vcf.gz sample2.g.vcf.gz sample3.g.vcf.gz
 
 # Large cohort via file list -> binary BCF2 with .csi index
-globster -L gvcfs.txt -o cohort.bcf
+globster -L gvcfs.txt --fasta ref.fa -o cohort.bcf
 ```
 
 ### Incremental `N+M` Cohort Updates (`--pVCF`)
@@ -35,6 +35,8 @@ globster --pVCF cohort_N.bcf --store cohort.glst -L new_M_gvcfs.txt \
 # zero random I/O on old samples; omitted existing samples receive ./. at brand-new sites
 globster --pVCF cohort_N.bcf new1.g.vcf.gz new2.g.vcf.gz -o cohort_N_plus_M.bcf
 ```
+
+> **`--pVCF` and `--fasta`:** `--pVCF` updates only support raw (non-`--fasta`-normalized) base pVCFs. Combining `--pVCF` with `--fasta` or passing a base pVCF stamped with `##GLobster_fasta_norm=true` is rejected, because incremental dirty-interval updates cannot reliably left-align raw right-anchored indels across macro-region boundaries or arbitrary repeat tracts. For `--fasta`-normalized `N+M` waves, append raw gVCFs with `--store cohort.glst --write-store cohort.glst --fasta ref.fa`.
 
 > **Incremental missingness trade-off:** Because population VCFs do not retain `<*>` reference blocks, Fast pVCF-Only Mode leaves omitted existing samples as `./.` at brand-new singleton sites discovered in the new samples. Use Exact Sparse Lookup Mode (passing existing gVCFs or `--store` alongside `--pVCF`) when complete `0/0` fill-in at novel sites is required.
 
@@ -57,18 +59,19 @@ GLobster can archive all parsed `<*>` reference blocks, variant calls, caller pr
 ```bash
 # Build a .glst store alongside an initial whole-genome merge
 # (defaults: --store-batch-size 256, --store-compression-level 2, embedded EOF index)
-globster -L gvcfs.txt -t 32 --write-store cohort.glst -o cohort.bcf
+# Note: .glst stores always archive raw input caller records even when --fasta is passed.
+globster -L gvcfs.txt --fasta ref.fa -t 32 --write-store cohort.glst -o cohort.bcf
 
 # Or build a per-chromosome .glst store directly from whole-genome gVCFs
 # (whole-contig -r / -R only; partial-contig ranges are rejected)
-globster -L gvcfs.txt -r chr20 -t 32 --write-store chr20.glst -o chr20.bcf
+globster -L gvcfs.txt --fasta ref.fa -r chr20 -t 32 --write-store chr20.glst -o chr20.bcf
 
 # Re-merge, re-filter, or extract a target region from --store without raw .g.vcf.gz files
-globster --store cohort.glst -r chr20 --local-alleles --min-aq 10 -t 32 -o chr20.bcf
+globster --store cohort.glst --fasta ref.fa -r chr20 --local-alleles --min-aq 10 -t 32 -o chr20.bcf
 
 # Append new samples in-place (or to a new --write-store path) without re-parsing old gVCFs
-globster --store cohort.glst -L new_M_gvcfs.txt --write-store cohort.glst -t 32 -o cohort_N_plus_M.bcf
-globster --store cohort_N.glst -L new_M_gvcfs.txt --write-store cohort_N_plus_M.glst -t 32 -o cohort_N_plus_M.bcf
+globster --store cohort.glst --fasta ref.fa -L new_M_gvcfs.txt --write-store cohort.glst -t 32 -o cohort_N_plus_M.bcf
+globster --store cohort_N.glst --fasta ref.fa -L new_M_gvcfs.txt --write-store cohort_N_plus_M.glst -t 32 -o cohort_N_plus_M.bcf
 ```
 
 > **Store options & tile sizing:** By default, `.glst` stores group 256 samples per tile batch (`--store-batch-size`), compress payloads at DEFLATE level `2` (`--store-compression-level`), embed the master tile directory at EOF (pass `--store-external-index` to write a `<store>.glidx` sidecar instead), and preserve raw per-sample VCF headers (pass `--store-no-raw-headers` to omit them). When appending to an existing store via `--write-store` with `--window-size` omitted, GLobster automatically pins the Micro-Window size to the existing store's native tile size. Stores created with whole-contig `-r`/`-R` record only the requested contig(s), and later appends require matching `-r`/`-R` (new inputs cannot introduce active data on contigs absent from the existing store).
@@ -112,7 +115,8 @@ globster \
 ## Variant Normalization, `PL` Projection & Output Schema
 
 - **DeepVariant `1.10+` & Legacy gVCFs:** Supports both `GT:GQ:MIN_DP:MED_DP:PL` and `GT:GQ:MIN_DP:PL` reference blocks, mapping `MED_DP` to `FORMAT/DP` on `RefBlock`s when present (while preserving `MIN_DP` in `FORMAT/MIN_DP`), preserving non-zero `PL[0]` and `GQ` on `./.` `<*>` reference blocks, and zeroing `PL` on `./.` variant records whose alleles map solely to `<*>`.
-- **`<*>` `PL` Projection & Normalization:** Projects sample-local diploid and haploid `PL` vectors (`[REF, ALT_1, ..., ALT_m, <*>]`) into the unified cohort allele space `[REF, ALT_1, ..., ALT_K]` via colexicographical indexing (supporting up to 65,533 alternate alleles per site). Uncalled `ALT` alleles are pruned and preserved in `INFO/UNCALLED`, shared right-suffixes are trimmed, mixed SNPs/indels normalize via local `REF` extension without an external FASTA, and spanning deletions (`*`) are projected across overlapping downstream sites and window boundaries (including converting hemizygous `1/1` calls under `0/1` upstream deletions to `1/*`, or masking deletion-overlapped samples without local calls to `./.` / `.` with `RNC` `--` / `-` when `--no-spanning-deletions` is enabled).
+- **In-Memory `--fasta` Left-Alignment & Pure `.glst` Stores:** Passing `--fasta` (plain `.fa` + `.fai` or BGZF `.fa.gz` + `.fai` + `.gzi`) is strongly recommended during merging and `--store` re-merging/appending (incompatible with `--pVCF`). GLobster applies Tan et al. (2015) / `bcftools norm -f` left-alignment and parsimony trimming in memory before site clustering, prunes uncalled candidate `ALT` alleles that block multiallelic TR left-alignment (remapping `AD`/`VAF`/`PL` to the exact submatrix), splits compound-het `1/2` records only when the two called alleles normalize to distinct coordinates, composes disjoint cis-phased same-position collisions (falling back to unphased `1/2` when edits overlap), bridges vacated `RefBlock` intervals to prevent spurious `./.` calls, and migrates shifted alleles across Micro-Window and batch boundaries (with a 1-window cross-batch lookbehind limit that warns if any record is clamped, plus upfront notes for partial-contig `-r`/`-R` or tiny `--window-size`). `.glst` archives (`--write-store`) are **always written from raw, unmodified input caller records**, preserving verbatim `--write-gvcfs` round-trips and original joint `Number=G` `PL` vectors regardless of `--fasta`. Outputs normalized with `--fasta` record `##GLobster_fasta_norm=true` in the VCF/BCF header. When `--fasta` is omitted in non-`--pVCF` merge modes, GLobster prints a `stderr` recommendation and performs FASTA-free right-trimming/local `REF` extension only.
+- **`<*>` `PL` Projection & Normalization:** Projects sample-local diploid and haploid `PL` vectors (`[REF, ALT_1, ..., ALT_m, <*>]`) into the unified cohort allele space `[REF, ALT_1, ..., ALT_K]` via colexicographical indexing (supporting up to 65,533 alternate alleles per site). Uncalled `ALT` alleles are pruned and preserved in `INFO/UNCALLED`, shared right-suffixes are trimmed, mixed SNPs/indels normalize via local `REF` extension, and spanning deletions (`*`) are projected across overlapping downstream sites and window boundaries (including converting hemizygous `1/1` calls under `0/1` upstream deletions to `1/*`, or masking deletion-overlapped samples without local calls to `./.` / `.` with `RNC` `--` / `-` when `--no-spanning-deletions` is enabled).
 - **Output Standards:** By default emits **VCF v4.2** (or **BCF v2.2**) with dense `FORMAT/AD`, `VAF`, and `PL` for broad downstream tool compatibility (`GATK`/`htsjdk`, `vcftools`, `bcftools`, `PLINK2`, evaluators). Passing `--local-alleles` explicitly switches output to **VCF v4.5** (`##fileformat=VCFv4.5`) Local Alleles (`FORMAT/LAA`, `LAD`, `LVAF`, `LPL` with `Number=.`/`LR`/`LA`/`LG`), projecting `LPL` directly per sample without quadratic $O(K^2)$ expansion on high-multiallelic sites (and supporting `--pVCF` reads/updates in both same-mode and dense <-> local cross-mode; requires VCF v4.5-aware downstream tools such as `bcftools 1.20+` (`1.24+` recommended), `htslib`/`pysam`, or `PLINK2`). Explicit first-allele `GT` phasing bits and within-sample `FORMAT/PS` consistency are enforced in both modes.
   - **`ID`:** Configurable via `--id-mode` (`allele` default: right-trimmed `<CHROM>_<POS>_<REF>_<ALT>` joined by `;` on multiallelic sites; `none` for `.`; `hash` for deterministic `v_<20 base36>` IDs; `sequential` for 1-based integers `1, 2, 3, ...`)
   - **`FILTER`:** `PASS`, `RefCall`, `LowQual`, `LowDP`, `LowCallRate`, `Homopolymer`
