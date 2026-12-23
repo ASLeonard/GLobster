@@ -853,6 +853,7 @@ fn merge_two_called_same_pos(
     let same_ps = a.phased && b.phased && a.ps.is_some() && a.ps == b.ps;
     let is_haploid = a.is_haploid() && b.is_haploid();
     let mut cis_composed: SmallVec<[(u16, u16, u16); 2]> = SmallVec::new();
+    let orig_merged_len = merged_alts.len();
     let phased_resolution = if !is_haploid && same_ps {
         let hap_at = |v: &VariantRecord, map: &[u16], slot: usize| {
             v.gt[slot]
@@ -886,7 +887,10 @@ fn merge_two_called_same_pos(
                 cis_composed.extend(c1);
                 Some(([GenotypeAllele::allele(h0), GenotypeAllele::allele(h1)], true, a.ps))
             }
-            _ => None,
+            _ => {
+                merged_alts.truncate(orig_merged_len);
+                None
+            }
         }
     } else {
         None
@@ -903,7 +907,7 @@ fn merge_two_called_same_pos(
         res
     } else {
         let mut combined: SmallVec<[u16; 2]> = SmallVec::new();
-        for x in a_called.into_iter().chain(b_called) {
+        for &x in a_called.iter().chain(b_called.iter()) {
             if !combined.contains(&x) && combined.len() < 2 {
                 combined.push(x);
             }
@@ -990,7 +994,7 @@ fn merge_two_called_same_pos(
         }
     }
 
-    VariantRecord {
+    let out = VariantRecord {
         pos: a.pos,
         qual: a.qual.max(b.qual),
         filter,
@@ -1005,7 +1009,22 @@ fn merge_two_called_same_pos(
         vaf,
         pl,
         ps,
+    };
+    if !cis_composed.is_empty() {
+        let keep_mask: SmallVec<[bool; 4]> = (0..m_new)
+            .map(|k| {
+                let k1 = (k + 1) as u16;
+                let absorbed = (a_called.contains(&k1) || b_called.contains(&k1))
+                    && gt[0].index() != Some(k1 as usize)
+                    && gt[1].index() != Some(k1 as usize);
+                !absorbed
+            })
+            .collect();
+        if keep_mask.iter().any(|&k| !k) {
+            return subset_variant_record_alts(&out, &keep_mask);
+        }
     }
+    out
 }
 
 /// Sorts `variants` by `pos` and reconciles any intra-sample records sharing the exact same `pos`,
@@ -1790,7 +1809,8 @@ mod tests {
         assert!(vars2[0].alt_alleles.iter().any(|a| a.as_slice() == b"A"));
         assert_eq!(vars2[0].gt, [GenotypeAllele::allele(1), GenotypeAllele::allele(2)]);
 
-        // Disjoint cis-phased collision (1|0 + 1|0, same PS) composes both edits onto hap 0.
+        // Disjoint cis-phased collision (1|0 + 1|0, same PS) composes both edits onto hap 0
+        // and prunes absorbed component alleles so they cannot leak into INFO/UNCALLED.
         let cis_snp = make_var(20, "A", &["G"], [GenotypeAllele::allele(1), GenotypeAllele::REF], true, STD_PL);
         let mut cis_del = del;
         cis_del.gt = [GenotypeAllele::allele(1), GenotypeAllele::REF];
@@ -1799,11 +1819,22 @@ mod tests {
         let mut vars_cis = vec![cis_snp, cis_del];
         reconcile_same_pos_variants(&mut vars_cis, &mut Vec::new(), None, 0, 1, 80);
         let cis_rec = &vars_cis[0];
-        let g_idx = cis_rec.alt_alleles.iter().position(|a| a.as_slice() == b"G").expect("expected composed cis allele G") + 1;
+        assert_eq!(cis_rec.alt_alleles.len(), 1);
         assert_eq!(
-            (cis_rec.ref_allele.as_slice(), cis_rec.gt, cis_rec.phased, cis_rec.ps),
-            (b"ATTTT".as_slice(), [GenotypeAllele::allele(g_idx as u16), GenotypeAllele::REF], true, Some(100))
+            (cis_rec.ref_allele.as_slice(), cis_rec.alt_alleles[0].as_slice(), cis_rec.gt, cis_rec.phased, cis_rec.ps),
+            (b"ATTTT".as_slice(), b"G".as_slice(), [GenotypeAllele::allele(1), GenotypeAllele::REF], true, Some(100))
         );
+
+        // Partial cis failure (hap 0 disjoint, hap 1 overlapping) truncates orphaned composed allele.
+        let part_a = make_var(20, "A", &["G", "C"], [GenotypeAllele::allele(1), GenotypeAllele::allele(2)], true, STD_PL);
+        let part_b = make_var(20, "ATTTT", &["A", "TTTTT"], [GenotypeAllele::allele(1), GenotypeAllele::allele(2)], true, STD_PL);
+        let mut vars_part = vec![part_a, part_b];
+        reconcile_same_pos_variants(&mut vars_part, &mut Vec::new(), None, 0, 1, 80);
+        let part_rec = &vars_part[0];
+        assert!(!part_rec.phased);
+        assert_eq!(part_rec.ps, None);
+        assert_eq!(part_rec.alt_alleles.len(), 4);
+        assert!(!part_rec.alt_alleles.iter().any(|a| a.as_slice() == b"G"));
 
         // Overlapping cis-phased collision (1|0 + 1|0 at pos 20) falls back to unphased 1/2.
         let ov_a = make_var(20, "A", &["G"], [GenotypeAllele::allele(1), GenotypeAllele::REF], true, STD_PL);
