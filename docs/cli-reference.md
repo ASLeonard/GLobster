@@ -24,7 +24,7 @@
 | `--store-no-raw-headers` | Omit verbatim raw VCF header templates from `.glst` store headers | Off |
 | `--store-external-index` | Write the `.glst` master tile directory to a separate `<store>.glidx` sidecar file instead of embedding at EOF | Off |
 | `--write-gvcfs`, `--write-gVCFs <DIR>` | Export per-sample `.g.vcf.gz` (+ `.tbi`/`.csi`) files from `--store` into `<DIR>` | — |
-| `--fasta <FILE>` | Indexed reference FASTA (`.fa`/`.fasta` with `.fai`, or BGZF `.fa.gz` with `.fai` + `.gzi`) for `--write-gvcfs` (strongly recommended; required for identical round-trips and GATK / `bcftools norm`) | Optional (`REF=N` fallback on `<*>` blocks) |
+| `--fasta <FILE>` | Indexed reference FASTA (`.fa`/`.fasta` with `.fai`, or BGZF `.fa.gz` with `.fai` + `.gzi`). **Strongly recommended** for cohort merging (`-o`, `--store`, `--pVCF`, `--write-store`) to left-align indels and tandem repeats in memory before site clustering (`.glst` stores always archive raw input records), and for `--write-gvcfs` (exact `REF` bases on `<*>` blocks) | Optional (prints a `stderr` note in merge mode; `REF=N` fallback in `--write-gvcfs`) |
 | `--samples <SAMPLES>` | Comma-separated sample names to export with `--write-gvcfs` | All samples in `--store` |
 | `--samples-file <FILE>` | Text file with one sample name per line (`#` comments allowed) for `--write-gvcfs` | — |
 

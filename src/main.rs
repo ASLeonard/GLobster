@@ -284,8 +284,10 @@ struct Cli {
     #[arg(long = "write-gvcfs", visible_alias = "write-gVCFs", value_name = "DIR")]
     write_gvcfs: Option<PathBuf>,
 
-    /// Optional reference FASTA (`.fa`/`.fasta` or BGZF `.fa.gz` with `.fai` and optional `.gzi`) for `--write-gvcfs`.
-    /// Strongly recommended for exact round-trips and downstream tools (GATK, `bcftools norm`); falls back to `REF=N` on `<*>` blocks when omitted.
+    /// Reference FASTA (`.fa`/`.fasta` with `.fai`, or BGZF `.fa.gz` with `.fai` + `.gzi`).
+    /// Strongly recommended for cohort merging (`-o`, `--store`, `--pVCF`, `--write-store`) to
+    /// left-align indels and tandem repeats in memory before site clustering (`.glst` stores always
+    /// archive raw input records), and for `--write-gvcfs` (`REF=N` fallback on `<*>` blocks when omitted).
     #[arg(long = "fasta", value_name = "FILE")]
     fasta: Option<PathBuf>,
 
@@ -402,9 +404,6 @@ fn validate_cli_mode(cli: &Cli) -> Result<()> {
             );
         }
     } else {
-        if cli.fasta.is_some() {
-            bail!("--fasta is only valid with --write-gvcfs");
-        }
         if cli.samples.is_some() {
             bail!("--samples is only valid with --write-gvcfs");
         }
@@ -580,6 +579,7 @@ fn main() -> Result<()> {
         macro_region_size: cli.macro_region_size,
         window_size,
         memory_budget_bytes,
+        fasta_path: cli.fasta.clone(),
         verbose: cli.verbose,
         io_config: IoConfig {
             mode: cli.io_mode.into(),
@@ -593,6 +593,12 @@ fn main() -> Result<()> {
     let start = Instant::now();
     let stats = run_merge_pipeline(&config)?;
     let elapsed = start.elapsed();
+
+    if cli.fasta.is_none() {
+        eprintln!(
+            "[globster] Note: --fasta <FILE> was not provided; passing an indexed reference FASTA is strongly recommended to left-align indels and tandem repeats across samples (.glst stores always archive raw input records)."
+        );
+    }
 
     let index_note = match &stats.output_index_path {
         Some(idx) => format!(" (index: {})", idx.display()),
@@ -1252,7 +1258,7 @@ mod tests {
         ]);
         assert!(validate_cli_mode(&cli_conflict_qual).is_err());
 
-        // Export-only flags rejected in merge mode
+        // `--fasta` is allowed in both merge mode (left-alignment) and `--write-gvcfs`.
         let cli_merge_with_fasta = Cli::parse_from([
             "globster",
             "a.g.vcf.gz",
@@ -1261,8 +1267,9 @@ mod tests {
             "--fasta",
             "ref.fa",
         ]);
-        assert!(validate_cli_mode(&cli_merge_with_fasta).is_err());
+        assert!(validate_cli_mode(&cli_merge_with_fasta).is_ok());
 
+        // Export-only sample selection flags remain rejected in merge mode.
         let cli_merge_with_samples = Cli::parse_from([
             "globster",
             "a.g.vcf.gz",
