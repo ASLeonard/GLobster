@@ -2342,3 +2342,160 @@ fn test_cli_write_store_whole_contig_regions() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_cli_vcf_guard_and_allow_vcf_and_zero_refblock_warning() -> Result<()> {
+    let dir = tempdir()?;
+    let reg_vcf1 = dir.path().join("REG1.vcf.gz");
+    let reg_vcf2 = dir.path().join("REG2.vcf.gz");
+    let stripped_gvcf = dir.path().join("STRIPPED.g.vcf.gz");
+    let full_gvcf = dir.path().join("FULL.g.vcf.gz");
+
+    write_indexed_gvcf_from_str(
+        &reg_vcf1,
+        "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tREG1
+chr1\t500\t.\tA\tG\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15:0.5:550,0,520
+",
+    )?;
+    write_indexed_gvcf_from_str(
+        &reg_vcf2,
+        "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tREG2
+chr1\t500\t.\tA\t.\t0\tPASS\t.\tGT:GQ:DP\t0/0:40:25
+",
+    )?;
+    write_indexed_gvcf_from_str(
+        &stripped_gvcf,
+        "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSTRIPPED
+chr1\t500\t.\tA\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15,0:0.5,0:550,0,520,600,580,990
+",
+    )?;
+    write_indexed_gvcf_from_str(
+        &full_gvcf,
+        "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tFULL
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=10000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+",
+    )?;
+
+    // 1a. Regular variant VCF (ALT=G) paired with a valid gVCF fails deterministically with sample name, path, and --allow-vcf hint.
+    let out_reject_var = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "-o",
+            dir.path().join("reject_var.vcf.gz").to_str().unwrap(),
+            reg_vcf1.to_str().unwrap(),
+            full_gvcf.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(!out_reject_var.status.success());
+    let reject_var_stderr = String::from_utf8_lossy(&out_reject_var.stderr);
+    assert!(
+        reject_var_stderr.contains("REG1")
+            && reject_var_stderr.contains(reg_vcf1.to_str().unwrap())
+            && reject_var_stderr.contains("--allow-vcf"),
+        "unexpected reject_var stderr: {reject_var_stderr}"
+    );
+
+    // 1b. Regular monomorphic VCF (ALT=.) paired with a valid gVCF fails deterministically with sample name, path, ALT='.', and --allow-vcf hint.
+    let out_reject_mono = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "-o",
+            dir.path().join("reject_mono.vcf.gz").to_str().unwrap(),
+            full_gvcf.to_str().unwrap(),
+            reg_vcf2.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(!out_reject_mono.status.success());
+    let reject_mono_stderr = String::from_utf8_lossy(&out_reject_mono.stderr);
+    assert!(
+        reject_mono_stderr.contains("REG2")
+            && reject_mono_stderr.contains(reg_vcf2.to_str().unwrap())
+            && reject_mono_stderr.contains("ALT is '.'")
+            && reject_mono_stderr.contains("--allow-vcf"),
+        "unexpected reject_mono stderr: {reject_mono_stderr}"
+    );
+
+    // 2. Regular VCF with --allow-vcf succeeds, prints warning, and preserves genotypes & PLs.
+    let allow_out = dir.path().join("allowed.vcf.gz");
+    let out_allow = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "--allow-vcf",
+            "-o",
+            allow_out.to_str().unwrap(),
+            reg_vcf1.to_str().unwrap(),
+            reg_vcf2.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(
+        out_allow.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_allow.stderr)
+    );
+    let allow_stderr = String::from_utf8_lossy(&out_allow.stderr);
+    assert!(
+        allow_stderr.contains("[globster] Warning: --allow-vcf active:")
+            && allow_stderr.contains("REG1"),
+        "unexpected --allow-vcf stderr: {allow_stderr}"
+    );
+    let mut allowed_text = String::new();
+    {
+        use std::io::Read as _;
+        noodles::bgzf::io::Reader::new(std::fs::File::open(&allow_out)?)
+            .read_to_string(&mut allowed_text)?;
+    }
+    let data: Vec<&str> = allowed_text.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(data.len(), 1);
+    assert!(data[0].contains("0/1:48:30:.:15,15:0.5:550,0,520:"), "{}", data[0]);
+    assert!(data[0].contains("0/0:40:25:25:.:.:0,40,400:"), "{}", data[0]);
+
+    // 3. Ref-block-stripped gVCF without --allow-vcf succeeds and prints zero-RefBlock warning.
+    let out_stripped = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "-o",
+            dir.path().join("stripped.vcf.gz").to_str().unwrap(),
+            stripped_gvcf.to_str().unwrap(),
+            full_gvcf.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(
+        out_stripped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_stripped.stderr)
+    );
+    let stripped_stderr = String::from_utf8_lossy(&out_stripped.stderr);
+    assert!(
+        stripped_stderr.contains(
+            "[globster] Warning: 1 input sample(s) contained variant records but zero '<*>'/'<NON_REF>' reference blocks"
+        ) && stripped_stderr.contains("STRIPPED"),
+        "unexpected stripped stderr: {stripped_stderr}"
+    );
+
+    // 4. --write-gvcfs combined with --allow-vcf fails cleanly.
+    let out_export = Command::new(env!("CARGO_BIN_EXE_globster"))
+        .args([
+            "--store",
+            dir.path().join("dummy.glst").to_str().unwrap(),
+            "--write-gvcfs",
+            dir.path().join("exported").to_str().unwrap(),
+            "--allow-vcf",
+        ])
+        .output()?;
+    assert!(!out_export.status.success());
+    let export_stderr = String::from_utf8_lossy(&out_export.stderr);
+    assert!(
+        export_stderr.contains("--allow-vcf cannot be used with --write-gvcfs"),
+        "unexpected export stderr: {export_stderr}"
+    );
+
+    Ok(())
+}

@@ -22,7 +22,7 @@ use rayon::prelude::*;
 
 use crate::parser::{
     FastStreamParse, ParsedGvcfRecord, RefFormatSchema, RegionWindowPacker, SampleParserState,
-    StreamRecord, find_byte, parse_fast_after_chrom_eol, parse_gvcf_line_after_chrom,
+    StreamRecord, find_byte, parse_fast_after_chrom_eol, parse_gvcf_line_after_chrom_with_options,
     parse_record_after_chrom_eol, parse_slow_after_pos_eol,
 };
 use crate::schema::{PackedWindowBuffer, RefBlock, VariantRecord};
@@ -365,6 +365,8 @@ pub struct SampleDataset {
     pub provenance: SampleCallerProvenance,
     /// Optional verbatim VCF header lines (when captured for lossless `.glst` store export).
     pub raw_header_lines: Option<Vec<String>>,
+    /// Allow non-gVCF single-sample VCF records missing symbolic `<*>` / `<NON_REF>` alleles.
+    pub allow_vcf: bool,
 }
 
 /// Unified metadata across the entire cohort of input gVCFs.
@@ -1010,6 +1012,7 @@ pub fn load_cohort_metadata_full(
             file: cached_file,
             provenance,
             raw_header_lines,
+            allow_vcf: false,
         });
     }
 
@@ -1658,164 +1661,174 @@ fn read_sample_sub_region_inner(
     let mut contig_with_tab = Vec::with_capacity(contig_bytes.len() + 1);
     contig_with_tab.extend_from_slice(contig_bytes);
     contig_with_tab.push(b'\t');
-    let mut parser_state = SampleParserState::default();
+    let mut parser_state = SampleParserState::with_allow_vcf(sample.allow_vcf);
 
     // Track the highest virtual position already consumed so coalesced or adjacent chunks
     // never re-parse a line that crossed a chunk boundary.
     let mut highest_vpos: Option<VirtualPosition> = None;
     let mut saw_target_contig = false;
 
-    'chunks: for chunk in chunks {
-        if let Some(prev_vpos) = highest_vpos {
-            if prev_vpos >= chunk.end() {
-                continue;
-            }
-            if chunk.start() > prev_vpos {
-                reader.seek(chunk.start())?;
-            }
-        } else {
-            reader.seek(chunk.start())?;
-        }
-
-        let (chunk_end_cpos, chunk_end_upos): (u64, u16) = chunk.end().into();
-        while !line_buf.is_empty() || reader.virtual_position() < chunk.end() {
-            let (avail, base_vpos) = reader.fill_buf_with_vpos()?;
-            if avail.is_empty() {
-                if !line_buf.is_empty() {
-                    line_buf.push(b'\n');
-                    let stop = dispatch_indexed_line_with_eol(
-                        &line_buf,
-                        &contig_with_tab,
-                        effective_end,
-                        &mut saw_target_contig,
-                        &mut parser_state,
-                        &mut packer,
-                        target_intervals,
-                    )?;
-                    line_buf.clear();
-                    if stop {
-                        break 'chunks;
-                    }
-                }
-                break;
-            }
-
-            let (base_cpos, base_upos): (u64, u16) = base_vpos.into();
-            let start_limit = if base_cpos < chunk_end_cpos {
-                usize::MAX
-            } else if base_cpos == chunk_end_cpos {
-                usize::from(chunk_end_upos).saturating_sub(usize::from(base_upos))
-            } else {
-                0
-            };
-
-            let mut pos = 0usize;
-            if !line_buf.is_empty() {
-                if let Some(nl_idx) = memchr::memchr(b'\n', avail) {
-                    line_buf.extend_from_slice(&avail[..=nl_idx]);
-                    pos = nl_idx + 1;
-                    let stop = dispatch_indexed_line_with_eol(
-                        &line_buf,
-                        &contig_with_tab,
-                        effective_end,
-                        &mut saw_target_contig,
-                        &mut parser_state,
-                        &mut packer,
-                        target_intervals,
-                    )?;
-                    line_buf.clear();
-                    if stop {
-                        reader.consume(pos);
-                        break 'chunks;
-                    }
-                } else {
-                    line_buf.extend_from_slice(avail);
-                    let len = avail.len();
-                    reader.consume(len);
+    let read_res: Result<()> = (|| {
+        'chunks: for chunk in chunks {
+            if let Some(prev_vpos) = highest_vpos {
+                if prev_vpos >= chunk.end() {
                     continue;
                 }
+                if chunk.start() > prev_vpos {
+                    reader.seek(chunk.start())?;
+                }
+            } else {
+                reader.seek(chunk.start())?;
             }
 
-            if pos >= start_limit {
-                reader.consume(pos);
-                break;
-            }
+            let (chunk_end_cpos, chunk_end_upos): (u64, u16) = chunk.end().into();
+            while !line_buf.is_empty() || reader.virtual_position() < chunk.end() {
+                let (avail, base_vpos) = reader.fill_buf_with_vpos()?;
+                if avail.is_empty() {
+                    if !line_buf.is_empty() {
+                        line_buf.push(b'\n');
+                        let stop = dispatch_indexed_line_with_eol(
+                            &line_buf,
+                            &contig_with_tab,
+                            effective_end,
+                            &mut saw_target_contig,
+                            &mut parser_state,
+                            &mut packer,
+                            target_intervals,
+                        )?;
+                        line_buf.clear();
+                        if stop {
+                            break 'chunks;
+                        }
+                    }
+                    break;
+                }
 
-            let mut stopped = false;
-            if let Some(rel_last_nl) = memchr::memrchr(b'\n', &avail[pos..]) {
-                let block_end = pos + rel_last_nl + 1;
-                let block = &avail[..block_end];
-                let mut cur = pos;
-                while cur < block_end && cur < start_limit {
-                    if let Some(after_chrom) =
-                        strip_contig_tab_fast(&block[cur..], &contig_with_tab)
-                    {
-                        saw_target_contig = true;
-                        let (stop, consumed) =
-                            match parse_fast_after_chrom_eol(after_chrom, &parser_state)? {
-                                FastStreamParse::RefBlock { block: rb, consumed } => (
-                                    push_indexed_ref_block(
-                                        rb,
+                let (base_cpos, base_upos): (u64, u16) = base_vpos.into();
+                let start_limit = if base_cpos < chunk_end_cpos {
+                    usize::MAX
+                } else if base_cpos == chunk_end_cpos {
+                    usize::from(chunk_end_upos).saturating_sub(usize::from(base_upos))
+                } else {
+                    0
+                };
+
+                let mut pos = 0usize;
+                if !line_buf.is_empty() {
+                    if let Some(nl_idx) = memchr::memchr(b'\n', avail) {
+                        line_buf.extend_from_slice(&avail[..=nl_idx]);
+                        pos = nl_idx + 1;
+                        let stop = dispatch_indexed_line_with_eol(
+                            &line_buf,
+                            &contig_with_tab,
+                            effective_end,
+                            &mut saw_target_contig,
+                            &mut parser_state,
+                            &mut packer,
+                            target_intervals,
+                        )?;
+                        line_buf.clear();
+                        if stop {
+                            reader.consume(pos);
+                            break 'chunks;
+                        }
+                    } else {
+                        line_buf.extend_from_slice(avail);
+                        let len = avail.len();
+                        reader.consume(len);
+                        continue;
+                    }
+                }
+
+                if pos >= start_limit {
+                    reader.consume(pos);
+                    break;
+                }
+
+                let mut stopped = false;
+                if let Some(rel_last_nl) = memchr::memrchr(b'\n', &avail[pos..]) {
+                    let block_end = pos + rel_last_nl + 1;
+                    let block = &avail[..block_end];
+                    let mut cur = pos;
+                    while cur < block_end && cur < start_limit {
+                        if let Some(after_chrom) =
+                            strip_contig_tab_fast(&block[cur..], &contig_with_tab)
+                        {
+                            saw_target_contig = true;
+                            let (stop, consumed) =
+                                match parse_fast_after_chrom_eol(after_chrom, &parser_state)? {
+                                    FastStreamParse::RefBlock { block: rb, consumed } => (
+                                        push_indexed_ref_block(
+                                            rb,
+                                            effective_end,
+                                            &mut packer,
+                                            target_intervals,
+                                        ),
+                                        consumed,
+                                    ),
+                                    FastStreamParse::NeedSlowPath {
+                                        pos: rec_pos,
+                                        after_pos_offset,
+                                        canonical_sample,
+                                    } => handle_slow_indexed_eol(
+                                        after_chrom,
+                                        rec_pos,
+                                        after_pos_offset,
+                                        canonical_sample,
+                                        &mut parser_state,
                                         effective_end,
                                         &mut packer,
                                         target_intervals,
-                                    ),
-                                    consumed,
-                                ),
-                                FastStreamParse::NeedSlowPath {
-                                    pos: rec_pos,
-                                    after_pos_offset,
-                                    canonical_sample,
-                                } => handle_slow_indexed_eol(
-                                    after_chrom,
-                                    rec_pos,
-                                    after_pos_offset,
-                                    canonical_sample,
-                                    &mut parser_state,
-                                    effective_end,
-                                    &mut packer,
-                                    target_intervals,
-                                )?,
-                            };
-                        cur += contig_with_tab.len() + consumed;
-                        if stop {
+                                    )?,
+                                };
+                            cur += contig_with_tab.len() + consumed;
+                            if stop {
+                                stopped = true;
+                                break;
+                            }
+                            continue;
+                        }
+
+                        let rel_nl = memchr::memchr(b'\n', &block[cur..]).unwrap();
+                        let raw_line = &block[cur..cur + rel_nl];
+                        cur += rel_nl + 1;
+                        if !raw_line.is_empty()
+                            && raw_line[0] != b'#'
+                            && find_byte(raw_line, b'\t').is_some()
+                            && saw_target_contig
+                        {
                             stopped = true;
                             break;
                         }
-                        continue;
                     }
-
-                    let rel_nl = memchr::memchr(b'\n', &block[cur..]).unwrap();
-                    let raw_line = &block[cur..cur + rel_nl];
-                    cur += rel_nl + 1;
-                    if !raw_line.is_empty()
-                        && raw_line[0] != b'#'
-                        && find_byte(raw_line, b'\t').is_some()
-                        && saw_target_contig
-                    {
-                        stopped = true;
-                        break;
-                    }
+                    pos = cur;
                 }
-                pos = cur;
-            }
 
-            if stopped {
-                reader.consume(pos);
-                break 'chunks;
+                if stopped {
+                    reader.consume(pos);
+                    break 'chunks;
+                }
+                if pos >= start_limit {
+                    reader.consume(pos);
+                    break;
+                }
+                if pos < avail.len() {
+                    line_buf.extend_from_slice(&avail[pos..]);
+                }
+                let avail_len = avail.len();
+                reader.consume(avail_len);
             }
-            if pos >= start_limit {
-                reader.consume(pos);
-                break;
-            }
-            if pos < avail.len() {
-                line_buf.extend_from_slice(&avail[pos..]);
-            }
-            let avail_len = avail.len();
-            reader.consume(avail_len);
+            highest_vpos = Some(reader.virtual_position());
         }
-        highest_vpos = Some(reader.virtual_position());
-    }
+        Ok(())
+    })();
+    read_res.with_context(|| {
+        format!(
+            "in sample '{}' ({})",
+            sample.sample_name,
+            sample.vcf_path.display()
+        )
+    })?;
 
     let counters = reader.get_mut().take_counters();
     Ok((packer.into_non_empty_windows(), counters))
@@ -3097,6 +3110,7 @@ fn process_other_contig_stream_line(
     line_slice: &[u8],
     target_rank: usize,
     contig_ranks: &HashMap<&[u8], usize>,
+    allow_vcf: bool,
     pending: &mut Option<PendingRecord>,
 ) -> Result<bool> {
     if line_slice.is_empty() || line_slice[0] == b'#' {
@@ -3107,7 +3121,8 @@ fn process_other_contig_stream_line(
     };
     let chrom = &line_slice[..tab_idx];
     if contig_ranks.get(chrom).is_some_and(|&r| r > target_rank)
-        && let Some(rec) = parse_gvcf_line_after_chrom(chrom, &line_slice[tab_idx + 1..])?
+        && let Some(rec) =
+            parse_gvcf_line_after_chrom_with_options(chrom, &line_slice[tab_idx + 1..], allow_vcf)?
     {
         let chrom_str = String::from_utf8_lossy(chrom).into_owned();
         *pending = Some(match rec {
@@ -3166,7 +3181,13 @@ fn dispatch_line_with_eol(
     }
     let raw = &line_with_nl[..line_with_nl.len() - 1];
     let line_slice = raw.strip_suffix(b"\r").unwrap_or(raw);
-    process_other_contig_stream_line(line_slice, target_rank, contig_ranks, pending)
+    process_other_contig_stream_line(
+        line_slice,
+        target_rank,
+        contig_ranks,
+        parser_state.allow_vcf,
+        pending,
+    )
 }
 
 /// Persistent sequential BGZF stream cursor per sample for whole-genome passes,
@@ -3200,6 +3221,12 @@ impl<'a> SampleStreamState<'a> {
             ref_block_cap_hint: 0,
             variant_cap_hint: 0,
         }
+    }
+
+    #[inline]
+    pub fn with_allow_vcf(mut self, allow_vcf: bool) -> Self {
+        self.parser_state.allow_vcf = allow_vcf;
+        self
     }
 
     /// Returns true once the underlying compressed stream has reached EOF.
@@ -3469,6 +3496,7 @@ impl<'a> SampleStreamState<'a> {
                         line_slice,
                         target_rank,
                         contig_ranks,
+                        self.parser_state.allow_vcf,
                         &mut self.pending,
                     )? {
                         stopped = true;
@@ -3819,6 +3847,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                 file: Some(Arc::new(File::open(path)?)),
                 provenance: SampleCallerProvenance::default(),
                 raw_header_lines: None,
+                allow_vcf: false,
             });
         }
 
@@ -4028,6 +4057,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                 file: Some(Arc::new(File::open(path)?)),
                 provenance: SampleCallerProvenance::default(),
                 raw_header_lines: None,
+                allow_vcf: false,
             });
         }
 
@@ -4084,6 +4114,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                 file: Some(Arc::new(File::open(path)?)),
                 provenance: SampleCallerProvenance::default(),
                 raw_header_lines: None,
+                allow_vcf: false,
             });
         }
 
@@ -4255,6 +4286,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
                 file: Some(Arc::new(File::open(&bgzf_path)?)),
                 provenance: SampleCallerProvenance::default(),
                 raw_header_lines: None,
+                allow_vcf: false,
             };
             let mut pread_bgzf = FastBgzfReader::new(PreadFileReader::from_sample_with_options(
                 &sample,

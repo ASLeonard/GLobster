@@ -13,7 +13,7 @@ pub mod writer;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -131,6 +131,9 @@ pub struct MergeConfig {
     pub window_size: u32,
     /// Optional total process memory budget in bytes (`None` = unthrottled throughput-first defaults).
     pub memory_budget_bytes: Option<u64>,
+    /// Allow non-gVCF single-sample VCF inputs missing symbolic `<*>` / `<NON_REF>` alleles
+    /// (non-carrier sites without reference blocks default to `./.` and inflate `AF`).
+    pub allow_vcf: bool,
     /// Emit detailed per-batch progress and phase timing updates to `stderr`.
     pub verbose: bool,
     /// I/O reading mode, read-buffer size, and concurrency settings.
@@ -153,6 +156,7 @@ impl Default for MergeConfig {
             macro_region_size: 30_000_000,
             window_size: 100_000,
             memory_budget_bytes: None,
+            allow_vcf: false,
             verbose: false,
             io_config: IoConfig::default(),
         }
@@ -508,6 +512,77 @@ impl BoundaryWarningTracker {
     }
 }
 
+const SAMPLE_SAW_REF_BLOCK: u8 = 0x01;
+const SAMPLE_SAW_VARIANT: u8 = 0x02;
+
+/// Summary of input coverage anomalies observed across ingested samples.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputCoverageWarnings {
+    /// Number of ingested input samples that contained at least one variant record
+    /// (`variants > 0`) but zero `<*>` / `<NON_REF>` reference blocks (`ref_blocks == 0`).
+    pub variant_only_samples: usize,
+    /// Deterministic first sample name (in input order) with `variants > 0` and `ref_blocks == 0`.
+    pub variant_only_example: Option<String>,
+}
+
+impl InputCoverageWarnings {
+    /// Prints a single-line summary warning to `stderr` when any ingested sample had variant
+    /// records without reference blocks.
+    pub fn emit_stderr(&self, allow_vcf: bool) {
+        if self.variant_only_samples == 0 {
+            return;
+        }
+        let example = self.variant_only_example.as_deref().unwrap_or("?");
+        if allow_vcf {
+            eprintln!(
+                "[globster] Warning: --allow-vcf active: {} input sample(s) contained variant records without reference blocks (e.g. '{}'); non-carrier genotypes in those samples are emitted as './.' rather than '0/0' (inflating AF).",
+                self.variant_only_samples, example
+            );
+        } else {
+            eprintln!(
+                "[globster] Warning: {} input sample(s) contained variant records but zero '<*>'/'<NON_REF>' reference blocks (e.g. '{}'); non-carrier genotypes in those samples cannot be distinguished from missing data and will be emitted as './.' (inflating AF).",
+                self.variant_only_samples, example
+            );
+        }
+    }
+}
+
+struct SampleCoverageTracker {
+    flags: Vec<AtomicU8>,
+}
+
+impl SampleCoverageTracker {
+    fn new(num_samples: usize) -> Self {
+        Self {
+            flags: (0..num_samples).map(|_| AtomicU8::new(0)).collect(),
+        }
+    }
+
+    #[inline]
+    fn observe(&self, sample_idx: usize, bits: u8) {
+        if bits != 0 {
+            self.flags[sample_idx].fetch_or(bits, Ordering::Relaxed);
+        }
+    }
+
+    fn into_summary(self, sample_names: &[String]) -> InputCoverageWarnings {
+        let mut variant_only_samples = 0usize;
+        let mut variant_only_example = None;
+        for (idx, flag) in self.flags.into_iter().enumerate() {
+            if flag.into_inner() == SAMPLE_SAW_VARIANT {
+                variant_only_samples += 1;
+                if variant_only_example.is_none() {
+                    variant_only_example = sample_names.get(idx).cloned();
+                }
+            }
+        }
+        InputCoverageWarnings {
+            variant_only_samples,
+            variant_only_example,
+        }
+    }
+}
+
 /// Summary statistics returned upon completing a cohort merge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeStats {
@@ -525,6 +600,7 @@ pub struct MergeStats {
     pub total_seeks: u64,
     pub total_pread_secs: f64,
     pub boundary_warnings: WindowBoundaryWarnings,
+    pub input_warnings: InputCoverageWarnings,
 }
 
 const SUB_REGION_WINDOWS: u32 = 32;
@@ -1841,6 +1917,7 @@ fn assemble_ingested_batch(
     ploidy_contexts: Vec<ContigPloidyContext>,
     samples: &[SampleDataset],
     task_outputs: Vec<IngestTaskOutput>,
+    sample_coverage: &SampleCoverageTracker,
 ) -> IngestedBatch {
     let num_slots = slots.len();
     let num_samples = samples.len();
@@ -1868,15 +1945,21 @@ fn assemble_ingested_batch(
             slowest_stall_ns = out.counters.io_stall_ns;
             slowest_pread_ns = out.counters.pread_ns;
         }
+        let mut cov_bits = 0u8;
         for (region_slot_base, region_start_win, sparse) in out.region_chunks {
             for (win_id, buf) in sparse {
                 let slot_idx = region_slot_base + (win_id - region_start_win) as usize;
+                if !buf.ref_blocks.is_empty() {
+                    cov_bits |= SAMPLE_SAW_REF_BLOCK;
+                }
                 if !buf.variants.is_empty() {
+                    cov_bits |= SAMPLE_SAW_VARIANT;
                     slot_has_variants[slot_idx] = true;
                 }
                 table[slot_idx][out.sample_idx] = buf;
             }
         }
+        sample_coverage.observe(out.sample_idx, cov_bits);
     }
     let transpose_ms = t_transpose.elapsed().as_secs_f64() * 1000.0;
     let ingest_wall_secs = t_ingest.elapsed().as_secs_f64();
@@ -1979,6 +2062,7 @@ fn ingest_batch_in_memory<'a>(
     sample_ewma_ns: Option<&mut [u64]>,
     sample_ewma_bytes_per_win: Option<&mut [usize]>,
     next_batch_windows: usize,
+    sample_coverage: &SampleCoverageTracker,
 ) -> Result<Option<IngestedBatch>> {
     let t_ingest = Instant::now();
     let batch_desc = describe_batch_regions(batch_regions);
@@ -2000,14 +2084,22 @@ fn ingest_batch_in_memory<'a>(
             let mut region_chunks = Vec::with_capacity(region_plans.len());
             let sample_name = &samples[sample_idx].sample_name;
             for rp in &region_plans {
-                let (sparse, c) = stream.read_region(
-                    rp.contig_name,
-                    rp.target_rank,
-                    contig_ranks,
-                    rp.start,
-                    rp.end,
-                    rp.window_size,
-                )?;
+                let (sparse, c) = stream
+                    .read_region(
+                        rp.contig_name,
+                        rp.target_rank,
+                        contig_ranks,
+                        rp.start,
+                        rp.end,
+                        rp.window_size,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "in sample '{}' ({})",
+                            samples[sample_idx].sample_name,
+                            samples[sample_idx].vcf_path.display()
+                        )
+                    })?;
                 sample_counters.add_assign(c);
                 for (_, buf) in &sparse {
                     ploidy_config.validate_sample_window(rp.contig_name, sample_name, buf)?;
@@ -2252,6 +2344,7 @@ fn ingest_batch_in_memory<'a>(
             ploidy_contexts,
             samples,
             task_outputs,
+            sample_coverage,
         )));
     }
 
@@ -2310,6 +2403,7 @@ fn ingest_batch_in_memory<'a>(
         ploidy_contexts,
         samples,
         task_outputs,
+        sample_coverage,
     )))
 }
 
@@ -2712,6 +2806,11 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     };
     let buf_cap = io_params.buf_cap;
     let read_ahead_blocks = io_params.read_ahead_blocks;
+    if config.allow_vcf {
+        for s in &mut cohort.samples {
+            s.allow_vcf = true;
+        }
+    }
 
     let store_contig_plan: Option<StoreContigPlan> = if let Some(ref write_dir) = config.write_store
     {
@@ -2925,6 +3024,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let last_writer_timing_ref = &last_writer_timing;
     let boundary_warnings = BoundaryWarningTracker::default();
     let boundary_warnings_ref = &boundary_warnings;
+    let sample_coverage = SampleCoverageTracker::new(cohort.samples.len());
+    let sample_coverage_ref = &sample_coverage;
 
     let loop_writer_secs = std::thread::scope(|scope| -> Result<f64> {
         let mut batch_writer = {
@@ -3387,6 +3488,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         let sample_names_ref = &sample_names;
         let contig_ranks_ref = &contig_ranks;
         let ploidy_ref = &config.ploidy_config;
+        let allow_vcf = config.allow_vcf;
         let verbose = config.verbose;
 
         let ingest_handle = std::thread::Builder::new()
@@ -3396,7 +3498,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                 let mut sample_ewma_bytes_per_win = vec![0usize; samples_ref.len()];
                 let mut streams = ring_ref.map(|ring| {
                     (0..samples_ref.len())
-                        .map(|i| (i, SampleStreamState::new(i, ring)))
+                        .map(|i| (i, SampleStreamState::new(i, ring).with_allow_vcf(allow_vcf)))
                         .collect::<Vec<_>>()
                 });
 
@@ -3419,6 +3521,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                             Some(&mut sample_ewma_ns),
                             Some(&mut sample_ewma_bytes_per_win),
                             next_batch_windows,
+                            sample_coverage_ref,
                         )
                     };
                     let maybe_ingested = match ingest_pool.as_ref() {
@@ -3489,6 +3592,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         config.target_regions.is_some() || config.verbose,
         config.filter_config.spanning_deletions,
     );
+    let input_warnings = sample_coverage.into_summary(&sample_names);
+    input_warnings.emit_stderr(config.allow_vcf);
 
     Ok(MergeStats {
         num_samples: cohort.samples.len(),
@@ -3505,6 +3610,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         total_seeks: acc.total_counters.seeks,
         total_pread_secs: acc.total_counters.pread_ns as f64 / 1e9,
         boundary_warnings,
+        input_warnings,
     })
 }
 
@@ -3709,6 +3815,7 @@ fn run_store_merge_pipeline(
             );
         }
         s.sample_id = (store_reader.num_samples() + new_samples.len()) as u32;
+        s.allow_vcf = config.allow_vcf;
         new_samples.push(s);
     }
     let active_contigs: Vec<ContigInfo> = contigs
@@ -3962,9 +4069,13 @@ fn run_store_merge_pipeline(
     } else {
         None
     };
-    let new_streams: Option<Vec<SampleStreamState<'_>>> = new_ring
-        .as_ref()
-        .map(|ring| (0..num_new).map(|i| SampleStreamState::new(i, ring)).collect());
+    let new_streams: Option<Vec<SampleStreamState<'_>>> = new_ring.as_ref().map(|ring| {
+        (0..num_new)
+            .map(|i| SampleStreamState::new(i, ring).with_allow_vcf(config.allow_vcf))
+            .collect()
+    });
+    let new_sample_names: Vec<String> = new_samples.iter().map(|s| s.sample_name.clone()).collect();
+    let new_sample_coverage = SampleCoverageTracker::new(num_new);
     let contig_ranks: HashMap<&[u8], usize> = contigs
         .iter()
         .enumerate()
@@ -4068,6 +4179,7 @@ fn run_store_merge_pipeline(
         let store_reader_ref = &store_reader;
         let store_smap_ref = &store_smap;
         let new_samples_ref = &new_samples;
+        let new_sample_coverage_ref = &new_sample_coverage;
         let all_sample_names_ref = &all_sample_names;
         let ploidy_ref = &config.ploidy_config;
         let contig_ranks_ref = &contig_ranks;
@@ -4204,14 +4316,24 @@ fn run_store_merge_pipeline(
                                             let mut out_regions =
                                                 Vec::with_capacity(region_plans.len());
                                             for rp in &region_plans {
-                                                let (sparse, _) = stream.read_region(
-                                                    rp.contig_name,
-                                                    rp.target_rank,
-                                                    contig_ranks_ref,
-                                                    rp.start,
-                                                    rp.end,
-                                                    rp.window_size,
-                                                )?;
+                                                let (sparse, _) = stream
+                                                    .read_region(
+                                                        rp.contig_name,
+                                                        rp.target_rank,
+                                                        contig_ranks_ref,
+                                                        rp.start,
+                                                        rp.end,
+                                                        rp.window_size,
+                                                    )
+                                                    .with_context(|| {
+                                                        format!(
+                                                            "in sample '{}' ({})",
+                                                            new_samples_ref[m_idx].sample_name,
+                                                            new_samples_ref[m_idx]
+                                                                .vcf_path
+                                                                .display()
+                                                        )
+                                                    })?;
                                                 for (_, buf) in &sparse {
                                                     ploidy_ref.validate_sample_window(
                                                         rp.contig_name,
@@ -4281,14 +4403,22 @@ fn run_store_merge_pipeline(
                     };
 
                     for (m_idx, reg_chunks) in new_chunks.into_iter().enumerate() {
+                        let mut cov_bits = 0u8;
                         for (slot_base, start_win, sparse) in reg_chunks {
                             for (win_id, buf) in sparse {
+                                if !buf.ref_blocks.is_empty() {
+                                    cov_bits |= SAMPLE_SAW_REF_BLOCK;
+                                }
+                                if !buf.variants.is_empty() {
+                                    cov_bits |= SAMPLE_SAW_VARIANT;
+                                }
                                 let slot_idx = slot_base + (win_id - start_win) as usize;
                                 if slot_idx < table.len() {
                                     table[slot_idx][num_store + m_idx] = buf;
                                 }
                             }
                         }
+                        new_sample_coverage_ref.observe(m_idx, cov_bits);
                     }
 
                     let slot_has_variants: Vec<bool> = table
@@ -4679,6 +4809,8 @@ fn run_store_merge_pipeline(
         config.target_regions.is_some() || config.verbose,
         config.filter_config.spanning_deletions,
     );
+    let input_warnings = new_sample_coverage.into_summary(&new_sample_names);
+    input_warnings.emit_stderr(config.allow_vcf);
 
     Ok(MergeStats {
         num_samples: total_samples,
@@ -4695,6 +4827,7 @@ fn run_store_merge_pipeline(
         total_seeks: 0,
         total_pread_secs: total_store_pread_ns as f64 / 1e9,
         boundary_warnings,
+        input_warnings,
     })
 }
 
@@ -4755,6 +4888,7 @@ fn run_pvcf_update_pipeline(
     let mut new_samples: Vec<SampleDataset> = Vec::new();
 
     for mut sample in cohort_samples {
+        sample.allow_vcf = config.allow_vcf;
         if let Some(&pvcf_idx) = existing_idx_by_name.get(sample.sample_name.as_str()) {
             sample.sample_id = pvcf_idx as u32;
             existing_gvcfs[pvcf_idx] = Some(sample);
@@ -5065,9 +5199,12 @@ fn run_pvcf_update_pipeline(
     } else {
         None
     };
-    let mut new_streams: Option<Vec<SampleStreamState<'_>>> = new_ring
-        .as_ref()
-        .map(|ring| (0..new_samples.len()).map(|i| SampleStreamState::new(i, ring)).collect());
+    let mut new_streams: Option<Vec<SampleStreamState<'_>>> = new_ring.as_ref().map(|ring| {
+        (0..new_samples.len())
+            .map(|i| SampleStreamState::new(i, ring).with_allow_vcf(config.allow_vcf))
+            .collect()
+    });
+    let new_sample_coverage = SampleCoverageTracker::new(new_samples.len());
     let new_contig_ranks: HashMap<&[u8], usize> = contigs
         .iter()
         .enumerate()
@@ -5176,14 +5313,22 @@ fn run_pvcf_update_pipeline(
                         .par_iter_mut()
                         .enumerate()
                         .map(|(m_idx, stream)| -> Result<Vec<(u32, PackedWindowBuffer)>> {
-                            let (sparse_wins, _) = stream.read_region(
-                                &region.contig_name,
-                                target_rank,
-                                &new_contig_ranks,
-                                region.start,
-                                region.end,
-                                region.window_size,
-                            )?;
+                            let (sparse_wins, _) = stream
+                                .read_region(
+                                    &region.contig_name,
+                                    target_rank,
+                                    &new_contig_ranks,
+                                    region.start,
+                                    region.end,
+                                    region.window_size,
+                                )
+                                .with_context(|| {
+                                    format!(
+                                        "in sample '{}' ({})",
+                                        new_samples[m_idx].sample_name,
+                                        new_samples[m_idx].vcf_path.display()
+                                    )
+                                })?;
                             for (_, buf) in &sparse_wins {
                                 config.ploidy_config.validate_sample_window(
                                     &region.contig_name,
@@ -5220,11 +5365,19 @@ fn run_pvcf_update_pipeline(
             .map(|_| vec![PackedWindowBuffer::new(); num_new])
             .collect();
         for (m_idx, sparse_wins) in new_samples_sparse.into_iter().enumerate() {
+            let mut cov_bits = 0u8;
             for (win_id, buf) in sparse_wins {
+                if !buf.ref_blocks.is_empty() {
+                    cov_bits |= SAMPLE_SAW_REF_BLOCK;
+                }
+                if !buf.variants.is_empty() {
+                    cov_bits |= SAMPLE_SAW_VARIANT;
+                }
                 if win_id >= start_win && win_id <= end_win {
                     new_window_buffers[(win_id - start_win) as usize][m_idx] = buf;
                 }
             }
+            new_sample_coverage.observe(m_idx, cov_bits);
         }
         if let Some(ref st) = async_store_writer {
             let store_plan = active_store_plan
@@ -5580,6 +5733,8 @@ fn run_pvcf_update_pipeline(
         config.target_regions.is_some() || config.verbose,
         config.filter_config.spanning_deletions,
     );
+    let input_warnings = new_sample_coverage.into_summary(&new_sample_names);
+    input_warnings.emit_stderr(config.allow_vcf);
 
     Ok(MergeStats {
         num_samples: all_sample_names.len(),
@@ -5596,6 +5751,7 @@ fn run_pvcf_update_pipeline(
         total_seeks: 0,
         total_pread_secs: 0.0,
         boundary_warnings,
+        input_warnings,
     })
 }
 
@@ -8386,6 +8542,279 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=400000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:22:0,45,450
         assert_eq!(stats_bcf_budget.num_macro_regions, 4);
         assert_eq!(read_vcf_text(&bcf_budget)?, read_vcf_text(&bcf_unsplit)?);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_reject_regular_vcf_stream_and_indexed_with_context() -> Result<()> {
+        let dir = tempdir()?;
+        let gvcf_path = dir.path().join("GOOD.g.vcf.gz");
+        let vcf_path = dir.path().join("BAD_VCF.vcf.gz");
+        let out_path = dir.path().join("out.vcf.gz");
+
+        write_indexed_gvcf_from_str(
+            &gvcf_path,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tGOOD
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=10000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+",
+        )?;
+        write_indexed_gvcf_from_str(
+            &vcf_path,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tBAD_VCF
+chr1\t500\t.\tA\tG\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15:0.5:550,0,520
+",
+        )?;
+
+        for mode in [IoMode::Stream, IoMode::Indexed] {
+            let err = run_merge_pipeline(&MergeConfig {
+                input_gvcfs: vec![gvcf_path.clone(), vcf_path.clone()],
+                output_vcf: out_path.clone(),
+                io_config: IoConfig {
+                    mode,
+                    ..IoConfig::default()
+                },
+                ..MergeConfig::default()
+            })
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("BAD_VCF")
+                    && msg.contains(vcf_path.to_str().unwrap())
+                    && msg.contains("--allow-vcf"),
+                "mode={mode:?} unexpected error chain: {msg}"
+            );
+        }
+
+        let base_out = dir.path().join("good_base.vcf.gz");
+        let base_store = dir.path().join("good_base.glst");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![gvcf_path],
+            output_vcf: base_out.clone(),
+            write_store: Some(base_store.clone()),
+            ..MergeConfig::default()
+        })?;
+        for (label, cfg) in [
+            (
+                "store",
+                MergeConfig {
+                    input_gvcfs: vec![vcf_path.clone()],
+                    input_store: Some(base_store),
+                    output_vcf: dir.path().join("out_store_reject.vcf.gz"),
+                    ..MergeConfig::default()
+                },
+            ),
+            (
+                "pvcf",
+                MergeConfig {
+                    input_gvcfs: vec![vcf_path.clone()],
+                    base_pvcf: Some(base_out),
+                    output_vcf: dir.path().join("out_pvcf_reject.vcf.gz"),
+                    ..MergeConfig::default()
+                },
+            ),
+        ] {
+            let err = run_merge_pipeline(&cfg).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("BAD_VCF")
+                    && msg.contains(vcf_path.to_str().unwrap())
+                    && msg.contains("--allow-vcf"),
+                "pipeline={label} unexpected error chain: {msg}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_allow_vcf_merge_preserves_pl_and_warns() -> Result<()> {
+        let dir = tempdir()?;
+        let vcf1_path = dir.path().join("VCF1.vcf.gz");
+        let vcf2_path = dir.path().join("VCF2.vcf.gz");
+        let out_path = dir.path().join("merged_allow_vcf.vcf.gz");
+
+        // VCF1 has only variant records (no RefBlocks / ALT=.)
+        write_indexed_gvcf_from_str(
+            &vcf1_path,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tVCF1
+chr1\t500\t.\tA\tG\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15:0.5:550,0,520
+",
+        )?;
+        // VCF2 has ALT=. monomorphic reference coverage at 500 and a variant at 600
+        write_indexed_gvcf_from_str(
+            &vcf2_path,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tVCF2
+chr1\t500\t.\tA\t.\t0\tPASS\t.\tGT:GQ:DP\t0/0:40:25
+chr1\t600\t.\tC\tT\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:55:28:0,28:1:800,80,0
+",
+        )?;
+
+        let stats = run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![vcf1_path, vcf2_path],
+            output_vcf: out_path.clone(),
+            allow_vcf: true,
+            macro_region_size: 10_000,
+            window_size: 10_000,
+            ..MergeConfig::default()
+        })?;
+        assert_eq!(stats.input_warnings.variant_only_samples, 1);
+        assert_eq!(
+            stats.input_warnings.variant_only_example.as_deref(),
+            Some("VCF1")
+        );
+
+        let mut out_text = String::new();
+        bgzf::io::Reader::new(File::open(&out_path)?).read_to_string(&mut out_text)?;
+        let data_lines: Vec<&str> = out_text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(data_lines.len(), 2);
+
+        // Site 500: VCF1 retains diploid biallelic PL 550,0,520; VCF2 has 0/0 from ALT=.
+        let f500: Vec<&str> = data_lines[0].split('\t').collect();
+        assert!(f500[9].starts_with("0/1:48:30:.:15,15:0.5:550,0,520:"), "{}", f500[9]);
+        assert!(f500[10].starts_with("0/0:40:25:25:.:.:0,40,400:"), "{}", f500[10]);
+
+        // Site 600: VCF1 lacks reference block -> ./.; VCF2 is 1/1 with intact PL 800,80,0
+        let f600: Vec<&str> = data_lines[1].split('\t').collect();
+        assert!(f600[9].starts_with("./.:"), "{}", f600[9]);
+        assert!(f600[10].starts_with("1/1:55:28:.:0,28:1:800,80,0:"), "{}", f600[10]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_ref_blocks_warns_without_failing() -> Result<()> {
+        let dir = tempdir()?;
+        let stripped_path = dir.path().join("STRIPPED.g.vcf.gz");
+        let full_path = dir.path().join("FULL.g.vcf.gz");
+        let out_path = dir.path().join("out_stripped.vcf.gz");
+
+        write_indexed_gvcf_from_str(
+            &stripped_path,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSTRIPPED
+chr1\t500\t.\tA\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15,0:0.5,0:550,0,520,600,580,990
+",
+        )?;
+        write_indexed_gvcf_from_str(
+            &full_path,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tFULL
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=10000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+",
+        )?;
+
+        let stats = run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![stripped_path.clone(), full_path.clone()],
+            output_vcf: out_path,
+            ..MergeConfig::default()
+        })?;
+        assert_eq!(stats.input_warnings.variant_only_samples, 1);
+        assert_eq!(
+            stats.input_warnings.variant_only_example.as_deref(),
+            Some("STRIPPED")
+        );
+
+        let full_base = dir.path().join("full_base.vcf.gz");
+        let full_store = dir.path().join("full_base.glst");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![full_path],
+            output_vcf: full_base.clone(),
+            write_store: Some(full_store.clone()),
+            ..MergeConfig::default()
+        })?;
+        for (label, cfg) in [
+            (
+                "store",
+                MergeConfig {
+                    input_gvcfs: vec![stripped_path.clone()],
+                    input_store: Some(full_store),
+                    output_vcf: dir.path().join("out_store_stripped.vcf.gz"),
+                    ..MergeConfig::default()
+                },
+            ),
+            (
+                "pvcf",
+                MergeConfig {
+                    input_gvcfs: vec![stripped_path],
+                    base_pvcf: Some(full_base),
+                    output_vcf: dir.path().join("out_pvcf_stripped.vcf.gz"),
+                    ..MergeConfig::default()
+                },
+            ),
+        ] {
+            let s = run_merge_pipeline(&cfg)?;
+            assert_eq!(
+                s.input_warnings.variant_only_samples, 1,
+                "pipeline={label} expected variant_only_samples=1"
+            );
+            assert_eq!(
+                s.input_warnings.variant_only_example.as_deref(),
+                Some("STRIPPED"),
+                "pipeline={label} expected example=STRIPPED"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_pvcf_strategy1_does_not_false_warn_on_sparse_existing_gvcf() -> Result<()> {
+        let dir = tempdir()?;
+        let s1_path = dir.path().join("S1.g.vcf.gz");
+        let s2_path = dir.path().join("S2.g.vcf.gz");
+        let base_out = dir.path().join("base.vcf.gz");
+        let upd_out = dir.path().join("updated.vcf.gz");
+
+        write_indexed_gvcf_from_str(
+            &s1_path,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=499\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr1\t500\t.\tA\tG,<*>\t50.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15,0:0.5,0:550,0,520,600,580,990
+chr1\t501\t.\tA\t<*>\t0\t.\tEND=10000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+",
+        )?;
+        write_indexed_gvcf_from_str(
+            &s2_path,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2
+chr1\t1\t.\tA\t<*>\t0\t.\tEND=499\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr1\t500\t.\tA\tT,<*>\t52.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:32:16,16,0:0.5,0:560,0,530,610,590,990
+chr1\t501\t.\tA\t<*>\t0\t.\tEND=10000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+",
+        )?;
+
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![s1_path.clone()],
+            output_vcf: base_out.clone(),
+            ..MergeConfig::default()
+        })?;
+        let stats = run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![s1_path, s2_path],
+            base_pvcf: Some(base_out),
+            output_vcf: upd_out,
+            ..MergeConfig::default()
+        })?;
+        assert_eq!(stats.input_warnings.variant_only_samples, 0);
+        assert_eq!(stats.input_warnings.variant_only_example, None);
         Ok(())
     }
 }

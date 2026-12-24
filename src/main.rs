@@ -116,6 +116,10 @@ struct Cli {
     #[arg(long = "pvcf", visible_alias = "pVCF", value_name = "PATH")]
     pvcf: Option<PathBuf>,
 
+    /// Allow non-gVCF single-sample VCF inputs missing '<*>' / '<NON_REF>' symbolic alleles (non-carrier sites without reference blocks become './.' and inflate AF).
+    #[arg(long = "allow-vcf")]
+    allow_vcf: bool,
+
     /// Restrict merge to comma-separated target genomic regions (e.g., `chr1`, `chr1:1000-2000`, `chr1:1000,chr2:500-900`).
     #[arg(short = 'r', long = "regions", value_name = "REGIONS")]
     regions: Option<String>,
@@ -356,6 +360,9 @@ fn validate_cli_mode(cli: &Cli) -> Result<()> {
         if cli.pvcf.is_some() {
             bail!("--pvcf cannot be used with --write-gvcfs");
         }
+        if cli.allow_vcf {
+            bail!("--allow-vcf cannot be used with --write-gvcfs");
+        }
         if cli.write_store.is_some() {
             bail!("--write-store cannot be used with --write-gvcfs");
         }
@@ -580,6 +587,7 @@ fn main() -> Result<()> {
         macro_region_size: cli.macro_region_size,
         window_size,
         memory_budget_bytes,
+        allow_vcf: cli.allow_vcf,
         verbose: cli.verbose,
         io_config: IoConfig {
             mode: cli.io_mode.into(),
