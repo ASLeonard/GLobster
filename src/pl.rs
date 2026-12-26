@@ -1183,6 +1183,74 @@ pub fn reproject_compound_het_spanning_pl(
     }
 }
 
+/// Appends synthetic `<*>` (`NON_REF`) `PL` entries to a dense `1 + k`-allele `PL` vector
+/// (where `k` is the number of explicit `ALT` alleles without `<*>`), reusing an uncalled
+/// zero-`AD` allele as a likelihood proxy when available and falling back to `gq` (for `0/0`
+/// / `0`) or `max(max(pl), 990)` otherwise.
+/// Zero-allocation sink trait for appending `PL` entries to `Vec<u16>` or `StackVec<u16, N>`.
+pub(crate) trait PlBuffer: std::ops::Deref<Target = [u16]> {
+    fn push_pl(&mut self, val: u16);
+}
+
+impl PlBuffer for Vec<u16> {
+    #[inline(always)]
+    fn push_pl(&mut self, val: u16) {
+        self.push(val);
+    }
+}
+
+impl<const N: usize> PlBuffer for crate::schema::StackVec<u16, N> {
+    #[inline(always)]
+    fn push_pl(&mut self, val: u16) {
+        self.push(val);
+    }
+}
+
+pub(crate) fn pad_non_ref_pl<P: PlBuffer>(
+    k: usize,
+    gt: [GenotypeAllele; 2],
+    is_haploid: bool,
+    gq: u8,
+    ad: &[u16],
+    pl: &mut P,
+) {
+    let gq_u16 = u16::from(gq);
+    let fallback_high = pl.iter().copied().max().unwrap_or(990).max(990);
+    if is_haploid {
+        if pl.len() == haploid_pl_count(1 + k) {
+            let proxy_idx =
+                (1..=k).find(|&u| gt[0].index() != Some(u) && ad.get(u).copied().unwrap_or(0) == 0);
+            let non_ref_pl = if let Some(u) = proxy_idx {
+                pl[u]
+            } else if gt[0].index() == Some(0) {
+                gq_u16
+            } else {
+                fallback_high
+            };
+            pl.push_pl(non_ref_pl);
+        }
+    } else if pl.len() == diploid_pl_count(1 + k) {
+        let proxy_idx = (1..=k).find(|&u| {
+            gt[0].index() != Some(u)
+                && gt[1].index() != Some(u)
+                && ad.get(u).copied().unwrap_or(0) == 0
+        });
+        if let Some(u) = proxy_idx {
+            for j in 0..=k {
+                pl.push_pl(pl[diploid_pl_index(j, u)]);
+            }
+            pl.push_pl(pl[diploid_pl_index(u, u)]);
+        } else {
+            let is_hom_ref = gt[0].index() == Some(0) && gt[1].index() == Some(0);
+            pl.push_pl(if is_hom_ref { gq_u16 } else { fallback_high });
+            for _ in 1..=k {
+                pl.push_pl(fallback_high);
+            }
+            pl.push_pl(fallback_high);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -929,6 +929,7 @@ impl SampleColumns {
     }
 
     #[cold]
+    #[optimize(size)]
     fn widen_u16_stride_presized<L: LenAsUsize>(
         data: &mut Vec<u16>,
         written_lengths: &[L],
@@ -953,6 +954,7 @@ impl SampleColumns {
     }
 
     #[cold]
+    #[optimize(size)]
     fn widen_f32_stride_presized(
         data: &mut Vec<f32>,
         written_samples: usize,
