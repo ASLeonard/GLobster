@@ -1187,6 +1187,55 @@ pub fn reproject_compound_het_spanning_pl(
     }
 }
 
+/// Appends synthetic `<*>` (`NON_REF`) `PL` entries to a dense `1 + k`-allele `PL` vector
+/// (where `k` is the number of explicit `ALT` alleles without `<*>`), reusing an uncalled
+/// zero-`AD` allele as a likelihood proxy when available and falling back to `gq` (for `0/0`
+/// / `0`) or `max(max(pl), 990)` otherwise.
+pub(crate) fn pad_non_ref_pl(
+    k: usize,
+    gt: [GenotypeAllele; 2],
+    is_haploid: bool,
+    gq: u8,
+    ad: &[u16],
+    pl: &mut SmallVec<[u16; 6]>,
+) {
+    let gq_u16 = u16::from(gq);
+    let fallback_high = pl.iter().copied().max().unwrap_or(990).max(990);
+    if is_haploid {
+        if pl.len() == haploid_pl_count(1 + k) {
+            let proxy_idx =
+                (1..=k).find(|&u| gt[0].index() != Some(u) && ad.get(u).copied().unwrap_or(0) == 0);
+            let non_ref_pl = if let Some(u) = proxy_idx {
+                pl[u]
+            } else if gt[0].index() == Some(0) {
+                gq_u16
+            } else {
+                fallback_high
+            };
+            pl.push(non_ref_pl);
+        }
+    } else if pl.len() == diploid_pl_count(1 + k) {
+        let proxy_idx = (1..=k).find(|&u| {
+            gt[0].index() != Some(u)
+                && gt[1].index() != Some(u)
+                && ad.get(u).copied().unwrap_or(0) == 0
+        });
+        if let Some(u) = proxy_idx {
+            for j in 0..=k {
+                pl.push(pl[diploid_pl_index(j, u)]);
+            }
+            pl.push(pl[diploid_pl_index(u, u)]);
+        } else {
+            let is_hom_ref = gt[0].index() == Some(0) && gt[1].index() == Some(0);
+            pl.push(if is_hom_ref { gq_u16 } else { fallback_high });
+            for _ in 1..=k {
+                pl.push(fallback_high);
+            }
+            pl.push(fallback_high);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

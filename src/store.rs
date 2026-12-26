@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -388,23 +387,10 @@ fn decompress_payload(data: &[u8], raw_len: usize, codec: StoreCodec) -> Result<
     Ok(out)
 }
 
+#[inline]
 fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        let n = file
-            .read_at(&mut buf[pos..], offset + pos as u64)
-            .with_context(|| format!("pread failed at offset {}", offset + pos as u64))?;
-        if n == 0 {
-            bail!(
-                "unexpected EOF during pread at offset {} (read {}/{})",
-                offset + pos as u64,
-                pos,
-                buf.len()
-            );
-        }
-        pos += n;
-    }
-    Ok(())
+    crate::index::pread_exact(file, offset, buf)
+        .with_context(|| format!("pread failed at offset {offset} ({} bytes)", buf.len()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1516,26 +1502,6 @@ fn decode_master_directory(blob: &[u8]) -> Result<MasterDirectory> {
 // StoreWriter, StoreTileEncoder & AsyncStoreWriter
 // ---------------------------------------------------------------------------
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn evict_clean_page_range(file: &File, offset: u64, len: u64) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            let _ = libc::posix_fadvise(
-                file.as_raw_fd(),
-                offset as libc::off_t,
-                len as libc::off_t,
-                libc::POSIX_FADV_DONTNEED,
-            );
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (file, offset, len);
-    }
-}
-
 /// Coalesces sorted `(offset, len)` byte spans and aligns each merged span strictly inward to
 /// 4 KiB page boundaries so `POSIX_FADV_DONTNEED` never drops shared boundary pages.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1577,7 +1543,7 @@ fn evict_read_tile_ranges(file: &File, spans: &[(u64, u32)]) {
     #[cfg(target_os = "linux")]
     {
         for (off, len) in coalesce_evict_ranges(spans) {
-            evict_clean_page_range(file, off, len);
+            crate::index::fadvise_dontneed_range(file, off, len);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -2054,10 +2020,10 @@ impl StoreWriter {
                 return;
             };
             if let Some((offset, len)) = plan.evict_range {
-                evict_clean_page_range(self.writer.get_ref(), offset, len);
+                crate::index::fadvise_dontneed_range(self.writer.get_ref(), offset, len);
             }
             if let Some((offset, len)) = plan.sweep_range {
-                evict_clean_page_range(self.writer.get_ref(), offset, len);
+                crate::index::fadvise_dontneed_range(self.writer.get_ref(), offset, len);
             }
             if plan
                 .next_sweep_offset
@@ -2065,7 +2031,7 @@ impl StoreWriter {
                 >= STORE_DEEP_SWEEP_INTERVAL
                 && plan.next_sweep_offset > self.wave_start_offset
             {
-                evict_clean_page_range(
+                crate::index::fadvise_dontneed_range(
                     self.writer.get_ref(),
                     self.wave_start_offset,
                     plan.next_sweep_offset - self.wave_start_offset,
@@ -2262,7 +2228,7 @@ impl StoreWriter {
                 )
             })?;
         }
-        evict_clean_page_range(self.writer.get_ref(), self.wave_start_offset, 0);
+        crate::index::fadvise_dontneed_to_eof(self.writer.get_ref(), self.wave_start_offset);
         self.file_offset += TRAILER_SIZE as u64;
         self.bytes_written += TRAILER_SIZE as u64;
 
@@ -2502,12 +2468,10 @@ impl StoreReader {
         pread_exact(&file, 0, &mut preamble)?;
         if &preamble[0..16] != GLST_MAGIC {
             if &preamble[0..5] == b"GLST:" {
-                let end = preamble[5..16]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map(|p| 5 + p)
-                    .unwrap_or(16);
-                let found = String::from_utf8_lossy(&preamble[5..end]);
+                let raw_name = preamble[5..16]
+                    .split_once(|&b| b == 0)
+                    .map_or(&preamble[5..16], |(prefix, _)| prefix);
+                let found = String::from_utf8_lossy(raw_name);
                 bail!(
                     "incompatible .glst format '{}' in {} (expected '{}')",
                     found,

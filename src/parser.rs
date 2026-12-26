@@ -201,25 +201,15 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
 
 #[inline(always)]
 fn strip_cr(line: &[u8]) -> &[u8] {
-    if !line.is_empty() && line[line.len() - 1] == b'\r' {
-        &line[..line.len() - 1]
-    } else {
-        line
-    }
+    line.strip_suffix(b"\r").unwrap_or(line)
 }
 
 #[inline]
 fn next_tab_col<'a>(rem: &mut &'a [u8]) -> Option<&'a [u8]> {
     let bytes = *rem;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\t' {
-            *rem = &bytes[i + 1..];
-            return Some(&bytes[..i]);
-        }
-        i += 1;
-    }
-    None
+    let (col, rest) = bytes.split_once(|&b| b == b'\t')?;
+    *rem = rest;
+    Some(col)
 }
 
 #[inline]
@@ -228,40 +218,40 @@ fn next_delim_field<'a>(rem: &mut &'a [u8], delim: u8) -> Option<&'a [u8]> {
     if bytes.is_empty() {
         return None;
     }
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == delim {
-            *rem = &bytes[i + 1..];
-            return Some(&bytes[..i]);
+    match bytes.split_once(|&b| b == delim) {
+        Some((field, rest)) => {
+            *rem = rest;
+            Some(field)
         }
-        i += 1;
+        None => {
+            *rem = &[];
+            Some(bytes)
+        }
     }
-    *rem = &[];
-    Some(bytes)
 }
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn skip_invalid_delim_tail<'a>(
     rem: &mut &'a [u8],
     bytes: &'a [u8],
     start: usize,
     delim: u8,
 ) -> (bool, Option<u32>) {
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == delim {
-            *rem = &bytes[i + 1..];
-            return (true, None);
-        }
-        i += 1;
-    }
-    *rem = &[];
+    *rem = match bytes
+        .get(start..)
+        .and_then(|tail| tail.split_once(|&b| b == delim))
+    {
+        Some((_, rest)) => rest,
+        None => &[],
+    };
     (true, None)
 }
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn parse_u32_delim_slow(rem: &mut &[u8], delim: u8) -> (bool, Option<u32>) {
     let bytes = *rem;
     let len = bytes.len();
@@ -380,21 +370,15 @@ fn parse_u32_tab_fast(rem: &mut &[u8]) -> Option<u32> {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn parse_pos_tab_eol_slow(rem: &mut &[u8]) -> Result<u32> {
     let bytes = *rem;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\t' {
-            let pos = parse_u32_fast(&bytes[..i])
-                .ok_or_else(|| anyhow::anyhow!("Invalid POS in gVCF line"))?;
-            *rem = &bytes[i + 1..];
-            return Ok(pos);
-        }
-        if b == b'\n' {
-            bail!("Invalid POS in gVCF line");
-        }
-        i += 1;
+    if let Some((pos_b, rest)) = bytes.split_once(|&b| b == b'\t' || b == b'\n')
+        && bytes[pos_b.len()] == b'\t'
+        && let Some(pos) = parse_u32_fast(pos_b)
+    {
+        *rem = rest;
+        return Ok(pos);
     }
     bail!("Invalid POS in gVCF line")
 }
@@ -796,6 +780,7 @@ fn parse_ref_block_gt_flags(gt_b: &[u8]) -> u8 {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn parse_ref_block_pl_slow(mut pl_b: &[u8], is_haploid: bool) -> (u16, u16, u16) {
     let mut vals: SmallVec<[u16; 3]> = SmallVec::new();
     parse_u16_list::<3, true>(&mut pl_b, &mut vals);
@@ -1150,6 +1135,7 @@ pub(crate) fn parse_pl_slice(mut v: &[u8], pl: &mut SmallVec<[u16; 6]>) {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn consume_gt_colon_slow(rem: &mut &[u8]) -> ([GenotypeAllele; 2], bool) {
     match next_delim_field(rem, b':') {
         Some(gt_b) => {
@@ -1206,6 +1192,7 @@ fn parse_alt_alleles(mut alt_col: &[u8]) -> (SmallVec<[AlleleBytes; 1]>, bool) {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn pad_vcf_variant_non_ref_fields(
     k: usize,
     gt: [GenotypeAllele; 2],
@@ -1220,45 +1207,7 @@ fn pad_vcf_variant_non_ref_fields(
     if k > 0 && vaf.len() == k {
         vaf.push(0.0);
     }
-    let gq_u16 = u16::from(gq);
-    let fallback_high = pl.iter().copied().max().unwrap_or(990).max(990);
-    if gt[1].is_none() {
-        if pl.len() == 1 + k {
-            let proxy_idx = (1..=k).find(|&u| {
-                gt[0].index() != Some(u) && ad.get(u).copied().unwrap_or(0) == 0
-            });
-            let non_ref_pl = if let Some(u) = proxy_idx {
-                pl[u]
-            } else if gt[0].index() == Some(0) {
-                gq_u16
-            } else {
-                fallback_high
-            };
-            pl.push(non_ref_pl);
-        }
-    } else {
-        let expected_diploid = ((k + 1) * (k + 2)) / 2;
-        if pl.len() == expected_diploid {
-            let proxy_idx = (1..=k).find(|&u| {
-                gt[0].index() != Some(u)
-                    && gt[1].index() != Some(u)
-                    && ad.get(u).copied().unwrap_or(0) == 0
-            });
-            if let Some(u) = proxy_idx {
-                for j in 0..=k {
-                    pl.push(pl[crate::pl::diploid_pl_index(j, u)]);
-                }
-                pl.push(pl[crate::pl::diploid_pl_index(u, u)]);
-            } else {
-                let is_hom_ref = gt[0].index() == Some(0) && gt[1].index() == Some(0);
-                pl.push(if is_hom_ref { gq_u16 } else { fallback_high });
-                for _ in 1..=k {
-                    pl.push(fallback_high);
-                }
-                pl.push(fallback_high);
-            }
-        }
-    }
+    crate::pl::pad_non_ref_pl(k, gt, gt[1].is_none(), gq, ad, pl);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1459,6 +1408,7 @@ impl RegionWindowPacker {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn push_ref_block_slow(&mut self, block: RefBlock) {
         if block.end < block.start || block.end < self.region_start || block.start > self.region_end {
             return;

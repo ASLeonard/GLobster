@@ -68,10 +68,7 @@ pub enum LoadedIndex {
 fn drop_entire_file_page_cache(path: &Path) {
     #[cfg(target_os = "linux")]
     if let Ok(f) = File::open(path) {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            let _ = libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
-        }
+        fadvise_dontneed_to_eof(&f, 0);
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1121,6 +1118,23 @@ fn pread_once(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     }
 }
 
+/// Reads exactly `buf.len()` bytes from `file` starting at `offset` without mutating the
+/// shared file cursor on Unix (`FileExt::read_exact_at`, retrying `EINTR` automatically),
+/// falling back to a cloned handle on non-Unix platforms.
+#[inline]
+pub(crate) fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.read_exact(buf)
+    }
+}
+
 #[inline]
 fn adaptive_input_drop_interval(block_size: usize) -> u64 {
     (block_size as u64).clamp(1024 * 1024, 4 * 1024 * 1024)
@@ -1128,10 +1142,7 @@ fn adaptive_input_drop_interval(block_size: usize) -> u64 {
 
 #[cfg(target_os = "linux")]
 #[inline]
-fn drop_clean_page_cache(file: &File, offset: u64, len: u64) {
-    if len == 0 {
-        return;
-    }
+fn fadvise_dontneed_raw(file: &File, offset: u64, len: u64) {
     use std::os::unix::io::AsRawFd;
     unsafe {
         let _ = libc::posix_fadvise(
@@ -1140,6 +1151,36 @@ fn drop_clean_page_cache(file: &File, offset: u64, len: u64) {
             len as libc::off_t,
             libc::POSIX_FADV_DONTNEED,
         );
+    }
+}
+
+/// Advises the Linux kernel to evict clean page-cache pages in `[offset, offset + len)`.
+/// Safely no-ops when `len == 0` (avoiding POSIX's `len = 0` "evict to EOF" semantics)
+/// and on non-Linux platforms.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+pub(crate) fn fadvise_dontneed_range(file: &File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    if len > 0 {
+        fadvise_dontneed_raw(file, offset, len);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, len);
+    }
+}
+
+/// Advises the Linux kernel to evict clean page-cache pages from `offset` through EOF
+/// (`posix_fadvise(..., len = 0, POSIX_FADV_DONTNEED)`). No-ops on non-Linux platforms.
+#[inline]
+pub(crate) fn fadvise_dontneed_to_eof(file: &File, offset: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        fadvise_dontneed_raw(file, offset, 0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset);
     }
 }
 
@@ -1157,7 +1198,7 @@ fn maybe_drop_sequential_input_cache(
     {
         if bytes_read == 0 {
             if read_start > *last_dropped {
-                drop_clean_page_cache(file, *last_dropped, read_start - *last_dropped);
+                fadvise_dontneed_range(file, *last_dropped, read_start - *last_dropped);
                 *last_dropped = read_start;
             }
             return;
@@ -1166,7 +1207,7 @@ fn maybe_drop_sequential_input_cache(
         if end.saturating_sub(*last_dropped) >= drop_interval {
             let drop_end = end & !4095u64;
             if drop_end > *last_dropped {
-                drop_clean_page_cache(file, *last_dropped, drop_end - *last_dropped);
+                fadvise_dontneed_range(file, *last_dropped, drop_end - *last_dropped);
                 *last_dropped = drop_end;
             }
         }
@@ -1454,6 +1495,7 @@ fn handle_slow_indexed_eol(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn dispatch_indexed_line_with_eol(
     line_with_nl: &[u8],
     contig_with_tab: &[u8],
@@ -2672,7 +2714,11 @@ fn is_valid_bgzf_header(src: &[u8]) -> bool {
         && src[14..16] == [0x02, 0x00]
 }
 
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
+pub(crate) fn read_exact_or_eof<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    eof_msg: &'static str,
+) -> io::Result<bool> {
     let mut read = 0usize;
     while read < buf.len() {
         match reader.read(&mut buf[read..]) {
@@ -2680,10 +2726,7 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool
                 if read == 0 {
                     return Ok(false);
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF reading BGZF header",
-                ));
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, eof_msg));
             }
             Ok(n) => read += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -2836,8 +2879,11 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
                 (bs, isz)
             } else {
                 self.frame_buf.resize(FAST_BGZF_HEADER_SIZE, 0);
-                if !read_exact_or_eof(&mut self.inner, &mut self.frame_buf[..FAST_BGZF_HEADER_SIZE])?
-                {
+                if !read_exact_or_eof(
+                    &mut self.inner,
+                    &mut self.frame_buf[..FAST_BGZF_HEADER_SIZE],
+                    "unexpected EOF reading BGZF header",
+                )? {
                     self.block_cpos = self.next_cpos;
                     self.uncompressed_pos = 0;
                     self.uncompressed_len = 0;
@@ -2977,6 +3023,7 @@ fn strip_contig_tab_fast<'a>(line: &'a [u8], contig_with_tab: &[u8]) -> Option<&
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn push_stream_ref_block_boundary(
     rb: RefBlock,
@@ -3106,6 +3153,7 @@ fn handle_slow_same_contig_eol(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn process_other_contig_stream_line(
     line_slice: &[u8],
     target_rank: usize,
@@ -3116,13 +3164,12 @@ fn process_other_contig_stream_line(
     if line_slice.is_empty() || line_slice[0] == b'#' {
         return Ok(false);
     }
-    let Some(tab_idx) = find_byte(line_slice, b'\t') else {
+    let Some((chrom, after_chrom)) = line_slice.split_once(|&b| b == b'\t') else {
         return Ok(false);
     };
-    let chrom = &line_slice[..tab_idx];
     if contig_ranks.get(chrom).is_some_and(|&r| r > target_rank)
         && let Some(rec) =
-            parse_gvcf_line_after_chrom_with_options(chrom, &line_slice[tab_idx + 1..], allow_vcf)?
+            parse_gvcf_line_after_chrom_with_options(chrom, after_chrom, allow_vcf)?
     {
         let chrom_str = String::from_utf8_lossy(chrom).into_owned();
         *pending = Some(match rec {
@@ -3142,6 +3189,7 @@ fn process_other_contig_stream_line(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_line_with_eol(
     line_with_nl: &[u8],
