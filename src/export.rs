@@ -2,8 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -13,7 +11,9 @@ use noodles::bgzf;
 use rayon::prelude::*;
 use smallvec::SmallVec;
 
-use crate::index::{ContigInfo, SampleCallerProvenance, TargetRegions, plan_macro_regions_with_targets};
+use crate::index::{
+    ContigInfo, SampleCallerProvenance, TargetRegions, plan_macro_regions_with_targets, pread_exact,
+};
 use crate::schema::{
     AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock, VariantRecord,
 };
@@ -230,7 +230,7 @@ impl IndexedFasta {
         let mut raw = vec![0u8; raw_len];
         match &self.backend {
             FastaBackend::Plain(file) => {
-                read_plain_exact(file, byte_start, &mut raw).with_context(|| {
+                pread_exact(file, byte_start, &mut raw).with_context(|| {
                     format!("failed reading FASTA region {contig}:{s1}-{e1}")
                 })?;
             }
@@ -265,31 +265,6 @@ impl IndexedFasta {
         }
         Ok(raw)
     }
-}
-
-#[cfg(unix)]
-fn read_plain_exact(file: &File, offset: u64, mut buf: &mut [u8]) -> Result<()> {
-    let mut cur = offset;
-    while !buf.is_empty() {
-        match file.read_at(buf, cur) {
-            Ok(0) => bail!("unexpected EOF reading FASTA at offset {cur}"),
-            Ok(n) => {
-                cur += n as u64;
-                buf = &mut buf[n..];
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn read_plain_exact(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
-    let mut cloned = file.try_clone()?;
-    cloned.seek(SeekFrom::Start(offset))?;
-    cloned.read_exact(buf)?;
-    Ok(())
 }
 
 /// Reference-block FORMAT layout preserved from the sample's original DeepVariant gVCF header.

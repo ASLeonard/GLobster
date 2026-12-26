@@ -35,12 +35,13 @@ use crate::index::{
     ContigInfo, FastBgzfReader, LoadedIndex, MacroRegion, PreadFileReader, SampleCallerProvenance,
     TargetInterval, TargetRegions, coalesce_chunks, expand_target_intervals_to_windows,
     overlaps_sorted_intervals, parse_caller_provenance_line, parse_contig_header_line,
+    read_exact_or_eof,
 };
 use crate::parser::{
     parse_ad_slice, parse_f32_fast, parse_filter_status, parse_gt, parse_pl_slice,
     parse_u8_clamped, parse_u16_clamped, parse_u32_fast, parse_vaf_slice,
 };
-use crate::pl::{allele_deletes_pos, allele_matches_padded, diploid_pl_index};
+use crate::pl::{allele_deletes_pos, allele_matches_padded, diploid_pl_index, pad_non_ref_pl};
 use crate::ploidy::{ContigPloidyContext, EffectivePloidy};
 use crate::schema::{
     AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_EXACT_SITE_ONLY,
@@ -767,30 +768,26 @@ fn read_pvcf_bgzf_chunks(
                 if line_slice.is_empty() {
                     continue;
                 }
-                let Some(tab_idx) = line_slice.iter().position(|&b| b == b'\t') else {
+                let Some((chrom, after_chrom)) = line_slice.split_once(|&b| b == b'\t') else {
                     continue;
                 };
-                if &line_slice[..tab_idx] != contig_bytes {
+                if chrom != contig_bytes {
                     continue;
                 }
                 // Fast-check POS and REF span to stop past effective_end and skip
                 // pre-region bin-prefix records without copying or decoding sample columns.
-                let after_chrom = &line_slice[tab_idx + 1..];
-                if let Some(pos_tab) = after_chrom.iter().position(|&b| b == b'\t')
-                    && let Some(pos) = parse_u32_fast(&after_chrom[..pos_tab])
+                if let Some((pos_bytes, after_pos)) = after_chrom.split_once(|&b| b == b'\t')
+                    && let Some(pos) = parse_u32_fast(pos_bytes)
                 {
                     if pos > effective_end {
                         break;
                     }
-                    let after_pos = &after_chrom[pos_tab + 1..];
-                    if let Some(id_tab) = after_pos.iter().position(|&b| b == b'\t') {
-                        let after_id = &after_pos[id_tab + 1..];
-                        if let Some(ref_tab) = after_id.iter().position(|&b| b == b'\t')
-                            && ref_tab > 0
-                            && pos.saturating_add((ref_tab - 1) as u32) < region.start
-                        {
-                            continue;
-                        }
+                    if let Some((_, after_id)) = after_pos.split_once(|&b| b == b'\t')
+                        && let Some((ref_bytes, _)) = after_id.split_once(|&b| b == b'\t')
+                        && !ref_bytes.is_empty()
+                        && pos.saturating_add((ref_bytes.len() - 1) as u32) < region.start
+                    {
+                        continue;
                     }
                 }
 
@@ -1573,27 +1570,6 @@ fn decode_raw_bcf_record(
     })
 }
 
-fn read_exact_or_eof_bcf<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<bool> {
-    let mut read = 0usize;
-    while read < buf.len() {
-        match reader.read(&mut buf[read..]) {
-            Ok(0) => {
-                if read == 0 {
-                    return Ok(false);
-                }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF reading BCF record header",
-                ));
-            }
-            Ok(n) => read += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
-}
-
 /// Decodes buffered raw BCF `(shared, indiv)` slices in parallel using `maps` for `expected_samples`.
 fn flush_pvcf_bcf_batch(
     raw_slab: &mut Vec<u8>,
@@ -1672,7 +1648,7 @@ fn read_pvcf_bcf_chunks(
         |r, chunk_end| {
             while r.virtual_position() < chunk_end {
                 let mut hdr = [0u8; 8];
-                if !read_exact_or_eof_bcf(r, &mut hdr)? {
+                if !read_exact_or_eof(r, &mut hdr, "unexpected EOF reading BCF record header")? {
                     break;
                 }
                 let l_shared = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
@@ -2871,47 +2847,14 @@ pub fn synthesize_existing_sample_window_buffer(
                 expand_local_call_to_dense(&mut call, k, eff_ploidy);
             }
             let mut pl = call.pl.clone();
-            let gq_u16 = u16::from(call.gq.unwrap_or(0));
-            let fallback_high = call.pl.iter().copied().max().unwrap_or(990).max(990);
-
-            if call.is_haploid() {
-                if pl.len() == 1 + k {
-                    let proxy_idx = (1..=k).find(|&u| {
-                        call.gt[0].index() != Some(u) && call.ad.get(u).copied().unwrap_or(0) == 0
-                    });
-                    let non_ref_pl = if let Some(u) = proxy_idx {
-                        pl[u]
-                    } else if call.gt[0].index() == Some(0) {
-                        gq_u16
-                    } else {
-                        fallback_high
-                    };
-                    pl.push(non_ref_pl);
-                }
-            } else {
-                let expected_diploid = ((k + 1) * (k + 2)) / 2;
-                if pl.len() == expected_diploid {
-                    let proxy_idx = (1..=k).find(|&u| {
-                        call.gt[0].index() != Some(u)
-                            && call.gt[1].index() != Some(u)
-                            && call.ad.get(u).copied().unwrap_or(0) == 0
-                    });
-                    if let Some(u) = proxy_idx {
-                        for j in 0..=k {
-                            pl.push(pl[diploid_pl_index(j, u)]);
-                        }
-                        pl.push(pl[diploid_pl_index(u, u)]);
-                    } else {
-                        let is_hom_ref =
-                            call.gt[0].index() == Some(0) && call.gt[1].index() == Some(0);
-                        pl.push(if is_hom_ref { gq_u16 } else { fallback_high });
-                        for _ in 1..=k {
-                            pl.push(fallback_high);
-                        }
-                        pl.push(fallback_high);
-                    }
-                }
-            }
+            pad_non_ref_pl(
+                k,
+                call.gt,
+                call.is_haploid(),
+                call.gq.unwrap_or(0),
+                &call.ad,
+                &mut pl,
+            );
 
             let (ref_allele, alt_alleles, gt, ad, vaf, pl) = if is_star_only
                 && let Some(si) = star_idx
@@ -3008,10 +2951,9 @@ pub fn preserve_base_pvcf_uncalled_alts(
             continue;
         }
         for u_alt in &base.site.uncalled_alts {
-            let (u_ref, u_seq) = match u_alt.iter().position(|&b| b == b'>') {
-                Some(sep) => (&u_alt[..sep], &u_alt[sep + 1..]),
-                None => (base.site.ref_allele.as_slice(), u_alt.as_slice()),
-            };
+            let (u_ref, u_seq) = u_alt
+                .split_once(|&b| b == b'>')
+                .unwrap_or((base.site.ref_allele.as_slice(), u_alt.as_slice()));
             if u_seq == b"*"
                 || u_seq == u_ref
                 || rec.site.alt_alleles.iter().any(|c_alt| {

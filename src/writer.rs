@@ -2705,27 +2705,12 @@ impl CohortVcfWriter {
             ) else {
                 return;
             };
-            use std::os::unix::io::AsRawFd;
-            let fd = self.inner.get_ref().as_raw_fd();
+            let file = self.inner.get_ref();
             if let Some((offset, len)) = plan.evict_range {
-                unsafe {
-                    let _ = libc::posix_fadvise(
-                        fd,
-                        offset as libc::off_t,
-                        len as libc::off_t,
-                        libc::POSIX_FADV_DONTNEED,
-                    );
-                }
+                crate::index::fadvise_dontneed_range(file, offset, len);
             }
             if let Some((offset, len)) = plan.sweep_range {
-                unsafe {
-                    let _ = libc::posix_fadvise(
-                        fd,
-                        offset as libc::off_t,
-                        len as libc::off_t,
-                        libc::POSIX_FADV_DONTNEED,
-                    );
-                }
+                crate::index::fadvise_dontneed_range(file, offset, len);
             }
             self.last_sync_offset = plan.next_sync_offset;
             self.last_evict_offset = plan.next_evict_offset;
@@ -2812,22 +2797,7 @@ impl CohortVcfWriter {
         } = self;
         inner.write_all(&BGZF_EOF_BLOCK)?;
         inner.flush()?;
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                let _ = libc::posix_fadvise(
-                    inner.get_ref().as_raw_fd(),
-                    last_sweep_offset as libc::off_t,
-                    0,
-                    libc::POSIX_FADV_DONTNEED,
-                );
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = last_sweep_offset;
-        }
+        crate::index::fadvise_dontneed_to_eof(inner.get_ref(), last_sweep_offset);
         drop(inner);
         match indexer {
             Some(indexer) => Ok(Some(indexer.finish()?)),

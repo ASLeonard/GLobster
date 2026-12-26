@@ -318,6 +318,7 @@ impl BoundaryWarningTracker {
     }
 
     #[cold]
+    #[optimize(size)]
     fn record_right_clamped_batch(
         &self,
         contig_id: u16,
@@ -441,6 +442,7 @@ impl BoundaryWarningTracker {
     }
 
     #[cold]
+    #[optimize(size)]
     fn record_left_omitted_batch(
         &self,
         contig_id: u16,
@@ -878,19 +880,16 @@ fn read_linux_cgroup_memory_limit_bytes() -> Option<u64> {
                 "memory.max",
                 UNLIMITED_SENTINEL,
             ));
-        } else {
-            let mut parts = line.splitn(3, ':');
-            let _id = parts.next();
-            let controllers = parts.next().unwrap_or("");
-            let rel = parts.next().unwrap_or("");
-            if controllers.split(',').any(|c| c == "memory") {
-                update_min(scan_cgroup_ancestors(
-                    std::path::Path::new("/sys/fs/cgroup/memory"),
-                    rel,
-                    "memory.limit_in_bytes",
-                    UNLIMITED_SENTINEL,
-                ));
-            }
+        } else if let Some((_, rest)) = line.split_once(':')
+            && let Some((controllers, rel)) = rest.split_once(':')
+            && controllers.split(',').any(|c| c == "memory")
+        {
+            update_min(scan_cgroup_ancestors(
+                std::path::Path::new("/sys/fs/cgroup/memory"),
+                rel,
+                "memory.limit_in_bytes",
+                UNLIMITED_SENTINEL,
+            ));
         }
     }
     min_limit

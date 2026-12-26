@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **Rust toolchain supporting Rust 2024 edition** (`rustc >= 1.91`).
+- **Rust toolchain** (`rustc >= 1.101`, Rust 2024 edition).
 
 ## Build from Source
 
