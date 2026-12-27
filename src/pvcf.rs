@@ -46,8 +46,7 @@ use crate::ploidy::{ContigPloidyContext, EffectivePloidy};
 use crate::schema::{
     AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer,
     REF_FLAG_EXACT_SITE_ONLY, REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT,
-    REF_FLAG_PHASED, RefBlock,
-    VariantRecord,
+    REF_FLAG_PHASED, RefBlock, VariantPayload, VariantRecord,
 };
 use crate::unifier::{
     UnifiedSite, format_uncalled_alt, has_called_spanning_deletion, is_local_allele_called,
@@ -2393,12 +2392,12 @@ pub fn classify_window_dirty_intervals(
                         let base_all_ac_zero = base.info_ac.iter().all(|&ac| ac == 0);
                         let ref_extended =
                             qualifying && var.ref_allele.len() > base.site.ref_allele.len();
-                        let novel_called_alt = (0..var.alt_alleles.len()).any(|alt_idx| {
+                        let novel_called_alt = (0..var.alt_alleles().len()).any(|alt_idx| {
                             is_local_allele_called(var, alt_idx + 1, eff_ploidy)
                                 && !base.site.alt_alleles.iter().any(|c_alt| {
                                     allele_matches_padded(
                                         &var.ref_allele,
-                                        &var.alt_alleles[alt_idx],
+                                        &var.alt_alleles()[alt_idx],
                                         &base.site.ref_allele,
                                         c_alt,
                                     )
@@ -2671,7 +2670,7 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
                     if is_qualifying_variant(var) {
                         merged.site.qual = merged.site.qual.max(var.qual.max(0.0));
                     }
-                    for (alt_idx, alt) in var.alt_alleles.iter().enumerate() {
+                    for (alt_idx, alt) in var.alt_alleles().iter().enumerate() {
                         if is_local_allele_called(var, alt_idx + 1, eff_ploidy)
                             || alt.as_slice() == var.ref_allele.as_slice()
                             || merged.site.alt_alleles.iter().any(|c_alt| {
@@ -2803,7 +2802,7 @@ pub fn synthesize_existing_sample_window_buffer(
                 let up_hap_deletes = |g: GenotypeAllele| -> bool {
                     g.index().is_some_and(|idx| {
                         idx >= 1
-                            && up.alt_alleles.get(idx - 1).is_some_and(|a| {
+                            && up.alt_alleles().get(idx - 1).is_some_and(|a| {
                                 allele_deletes_pos(up.pos, &up.ref_allele, a, rec.site.pos)
                             })
                     })
@@ -3017,15 +3016,12 @@ pub fn synthesize_existing_sample_window_buffer(
                 qual: if has_called_alt { rec.site.qual } else { 0.0 },
                 filter: call.ft.unwrap_or(FilterStatus::Pass),
                 ref_allele,
-                alt_alleles,
+                payload: VariantPayload::from_parts(alt_alleles, ad, vaf, pl),
                 gt,
                 phased: call.phased,
                 gq: call.gq.unwrap_or(0),
                 dp: call.dp.unwrap_or(0),
                 min_dp: call.min_dp,
-                ad,
-                vaf,
-                pl,
                 ps: call.ps,
             });
         }
@@ -4092,7 +4088,7 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             5000,
         );
         assert_eq!(synth_s1.variants.len(), 1);
-        assert_eq!(synth_s1.variants[0].ad.as_slice(), &[15, 0, 15]);
+        assert_eq!(synth_s1.variants[0].ad(), &[15, 0, 15]);
         let synth_s2 =
             synthesize_existing_sample_window_buffer(&[local_rec], &[], 1, 1, 5000);
         assert_eq!(synth_s2.ref_blocks.len(), 1);
@@ -4934,10 +4930,10 @@ chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
         assert_eq!(buf_in.variants[0].end_pos(), 1012, "kept *-only record must be 1-bp");
         assert_eq!(buf_in.variants[0].gt, [GenotypeAllele::allele(1), GenotypeAllele::REF]);
         assert_eq!(buf_in.variants[0].ps, Some(900));
-        assert_eq!(buf_in.variants[0].ad.as_slice(), &[8, 8]);
-        assert_eq!(buf_in.variants[0].vaf.as_slice(), &[0.5]);
-        assert_eq!(buf_in.variants[0].pl.len(), 6);
-        assert_eq!(&buf_in.variants[0].pl[..3], &[350, 0, 380]);
+        assert_eq!(buf_in.variants[0].ad(), &[8, 8]);
+        assert_eq!(buf_in.variants[0].vaf(), &[0.5]);
+        assert_eq!(buf_in.variants[0].pl().len(), 6);
+        assert_eq!(&buf_in.variants[0].pl()[..3], &[350, 0, 380]);
         assert!(
             crate::pl::aggregate_ref_blocks_with_variants(&buf_in.ref_blocks, &buf_in.variants, 1014, 1014).is_none(),
             "compacted *-only record at 1012 must not fabricate 0|0 at downstream gap 1014"
@@ -4958,10 +4954,10 @@ chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
         let buf_hap = synthesize_existing_sample_window_buffer(&[hap_rec], &[], 0, 1000, 2000);
         assert_eq!(buf_hap.variants.len(), 1);
         assert_eq!(buf_hap.variants[0].gt, [GenotypeAllele::allele(1), GenotypeAllele::NONE]);
-        assert_eq!(buf_hap.variants[0].ad.as_slice(), &[0, 16]);
-        assert_eq!(buf_hap.variants[0].vaf.as_slice(), &[1.0]);
-        assert_eq!(buf_hap.variants[0].pl.len(), 3);
-        assert_eq!(&buf_hap.variants[0].pl[..2], &[350, 0]);
+        assert_eq!(buf_hap.variants[0].ad(), &[0, 16]);
+        assert_eq!(buf_hap.variants[0].vaf(), &[1.0]);
+        assert_eq!(buf_hap.variants[0].pl().len(), 3);
+        assert_eq!(&buf_hap.variants[0].pl()[..2], &[350, 0]);
 
         let buf_pre = synthesize_existing_sample_window_buffer(&[], &[mk_star_rec(998)], 0, 1000, 2000);
         assert!(buf_pre.variants.is_empty(), "*-only record before win_start must be skipped");

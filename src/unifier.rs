@@ -123,7 +123,7 @@ pub fn is_qualifying_variant(var: &VariantRecord) -> bool {
         .any(|g| matches!(g.index(), Some(idx) if idx >= 1))
 }
 
-/// Returns true if the 1-based alternate allele index `local_idx` (`1..=var.alt_alleles.len()`)
+/// Returns true if the 1-based alternate allele index `local_idx` (`1..=var.alt_alleles().len()`)
 /// is called in `var.gt` under the sample's `eff_ploidy` at this site.
 #[inline]
 pub fn is_local_allele_called(
@@ -162,7 +162,7 @@ pub fn has_called_spanning_deletion(
     if target_pos <= var.pos || target_pos > var.end_pos() || eff_ploidy == EffectivePloidy::Zero {
         return false;
     }
-    for (alt_idx, alt) in var.alt_alleles.iter().enumerate() {
+    for (alt_idx, alt) in var.alt_alleles().iter().enumerate() {
         if is_local_allele_called(var, alt_idx + 1, eff_ploidy)
             && allele_deletes_pos(var.pos, &var.ref_allele, alt, target_pos)
         {
@@ -352,7 +352,7 @@ pub fn unify_window_sites_with_carriers(
                 if qual
                     && var_end > var.pos
                     && var
-                        .alt_alleles
+                        .alt_alleles()
                         .iter()
                         .any(|a| a.len() < var.ref_allele.len())
                 {
@@ -438,7 +438,7 @@ pub fn unify_window_sites_with_carriers(
             for cand in records {
                 let r = record_ref(cand);
                 let same_ref = r.ref_allele.as_slice() == cohort_ref.as_slice();
-                for (alt_idx, alt) in r.alt_alleles.iter().enumerate() {
+                for (alt_idx, alt) in r.alt_alleles().iter().enumerate() {
                     if !is_local_allele_called(r, alt_idx + 1, cand.eff_ploidy) {
                         if alt.as_slice() != r.ref_allele.as_slice() {
                             any_uncalled = true;
@@ -466,7 +466,7 @@ pub fn unify_window_sites_with_carriers(
                         continue;
                     }
                     let same_ref = r.ref_allele.as_slice() == cohort_ref.as_slice();
-                    for alt in &r.alt_alleles {
+                    for alt in r.alt_alleles() {
                         push_normalized_cohort_alt(
                             &mut cohort_alts,
                             &r.ref_allele,
@@ -501,7 +501,7 @@ pub fn unify_window_sites_with_carriers(
                         continue;
                     }
                     let r = record_ref(cand);
-                    for (alt_idx, alt) in r.alt_alleles.iter().enumerate() {
+                    for (alt_idx, alt) in r.alt_alleles().iter().enumerate() {
                         if is_local_allele_called(r, alt_idx + 1, cand.eff_ploidy)
                             || alt.as_slice() == r.ref_allele.as_slice()
                             || cohort_alts.iter().any(|c_alt| {
@@ -645,7 +645,7 @@ pub fn unify_window_sites_with_carriers(
 mod tests {
     use super::*;
     use crate::compact_slice;
-    use crate::schema::GenotypeAllele;
+    use crate::schema::{GenotypeAllele, VariantPayload};
 
     fn make_var(
         pos: u32,
@@ -660,15 +660,17 @@ mod tests {
             qual,
             filter,
             ref_allele: AlleleBytes::from_slice(ref_b),
-            alt_alleles: alts.iter().map(|a| AlleleBytes::from_slice(a)).collect(),
+            payload: VariantPayload::from_parts(
+                alts.iter().map(|a| AlleleBytes::from_slice(a)).collect(),
+                compact_slice![15, 15],
+                compact_slice![0.5],
+                compact_slice![400, 0, 400, 450, 450, 900],
+            ),
             gt,
             phased: false,
             gq: 40,
             dp: 30,
             min_dp: None,
-            ad: compact_slice![15, 15],
-            vaf: compact_slice![0.5],
-            pl: compact_slice![400, 0, 400, 450, 450, 900],
             ps: None,
         }
     }

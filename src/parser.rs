@@ -1,6 +1,7 @@
 use crate::schema::{
     AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
-    REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, StackVec, VariantRecord,
+    REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, StackVec, VariantPayload,
+    VariantRecord,
 };
 use anyhow::{Result, bail};
 
@@ -1374,15 +1375,12 @@ fn parse_variant_record(
         qual,
         filter,
         ref_allele,
-        alt_alleles,
+        payload: VariantPayload::from_parts_slices(alt_alleles, &ad, &vaf, &pl),
         gt,
         phased,
         gq,
         dp,
         min_dp,
-        ad: ad.into_compact(),
-        vaf: vaf.into_compact(),
-        pl: pl.into_compact(),
         ps,
     })
 }
@@ -1661,16 +1659,16 @@ mod tests {
                 assert!((record.qual - 42.6).abs() < 1e-4);
                 assert_eq!(record.filter, FilterStatus::Pass);
                 assert_eq!(record.ref_allele.as_slice(), b"C");
-                assert_eq!(record.alt_alleles.len(), 1);
-                assert_eq!(record.alt_alleles[0].as_slice(), b"T");
+                assert_eq!(record.alt_alleles().len(), 1);
+                assert_eq!(record.alt_alleles()[0].as_slice(), b"T");
                 assert_eq!(record.gt, [GenotypeAllele::REF, GenotypeAllele::allele(1)]);
                 assert!(record.phased);
                 assert_eq!(record.gq, 42);
                 assert_eq!(record.dp, 31);
                 assert_eq!(record.min_dp, None);
                 assert_eq!(record.ps, Some(10001));
-                assert_eq!(record.ad.as_slice(), &[15, 16, 0]);
-                assert_eq!(record.pl.as_slice(), &[420, 0, 390, 460, 430, 990]);
+                assert_eq!(record.ad(), &[15, 16, 0]);
+                assert_eq!(record.pl(), &[420, 0, 390, 460, 430, 990]);
             }
             _ => panic!("Expected Variant"),
         }
@@ -1704,15 +1702,17 @@ mod tests {
             qual: 30.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(ref_b),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
+            payload: VariantPayload::from_parts(
+                compact_slice![AlleleBytes::from_slice(b"A")],
+                compact_slice![10, 10],
+                compact_slice![0.5],
+                compact_slice![100, 0, 100, 120, 120, 120],
+            ),
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 30,
             dp: 20,
             min_dp: None,
-            ad: compact_slice![10, 10],
-            vaf: compact_slice![0.5],
-            pl: compact_slice![100, 0, 100, 120, 120, 120],
             ps: None,
         };
 
@@ -1772,7 +1772,7 @@ mod tests {
                 assert_eq!(record.gq, 3);
                 assert_eq!(record.dp, 330);
                 assert_eq!(record.gt, [GenotypeAllele::MISSING, GenotypeAllele::MISSING]);
-                assert_eq!(record.pl.as_slice(), &[0, 2, 7, 990, 990, 990]);
+                assert_eq!(record.pl(), &[0, 2, 7, 990, 990, 990]);
             }
             _ => panic!("Expected Variant"),
         }
@@ -2304,9 +2304,9 @@ mod tests {
         assert!(!hv.phased);
         assert_eq!(hv.gq, 45);
         assert_eq!(hv.dp, 20);
-        assert_eq!(hv.ad.as_slice(), &[0, 20, 0]);
-        assert_eq!(hv.vaf.as_slice(), &[1.0, 0.0]);
-        assert_eq!(hv.pl.as_slice(), &[450, 0]);
+        assert_eq!(hv.ad(), &[0, 20, 0]);
+        assert_eq!(hv.vaf(), &[1.0, 0.0]);
+        assert_eq!(hv.pl(), &[450, 0]);
 
         // 4) DV 1.10+ variant formats: unphased, phased PS:PL, WhatsHap PL:PS,
         //    methylation-enabled MF:MD:MT (both with and without PS), plus filters.
@@ -2321,7 +2321,7 @@ mod tests {
         assert_eq!(r1.ps, None);
         assert_eq!(r1.gq, 15);
         assert_eq!(r1.dp, 24);
-        assert_eq!(r1.pl.as_slice(), &[0, 18, 220, 990, 990, 990]);
+        assert_eq!(r1.pl(), &[0, 18, 220, 990, 990, 990]);
 
         let lr_ps_pl = b"1\t10003010\t.\tA\tG,<*>\t38.5\tPASS\t.\tGT:GQ:DP:AD:VAF:PS:PL\t0|1:38:30:14,16,0:0.533333,0:10000001:380,0,350,990,990,990";
         let whatshap_pl_ps = b"1\t10003010\t.\tA\tG,<*>\t38.5\tPASS\t.\tGT:GQ:DP:AD:VAF:PL:PS\t0|1:38:30:14,16,0:0.533333,0:380,0,350,990,990,990:10000001";
@@ -2353,10 +2353,10 @@ mod tests {
         assert_eq!(v_ps_pl.ps, Some(10000001));
         assert!(v_ps_pl.phased);
         assert_eq!(v_meth_no_ps.ps, None);
-        assert_eq!(v_meth_no_ps.pl, v_ps_pl.pl);
+        assert_eq!(v_meth_no_ps.pl(), v_ps_pl.pl());
         assert_eq!(v_meth_ps.filter, FilterStatus::LowQual);
         assert_eq!(v_meth_ps.ps, Some(10000001));
-        assert_eq!(v_meth_ps.pl, v_ps_pl.pl);
+        assert_eq!(v_meth_ps.pl(), v_ps_pl.pl());
 
         let nocall_var = b"1\t10003020\t.\tT\tC,<*>\t1.5\tNoCall\t.\tGT:GQ:DP:AD:VAF:PL\t./.:1:0:0,0,0:0,0:0,0,0,0,0,0";
         let ParsedGvcfRecord::Variant { record: v_nc, .. } =
@@ -2406,9 +2406,9 @@ mod tests {
         else {
             panic!("expected Variant");
         };
-        assert_eq!(v_bi.ad.as_slice(), &[15, 15, 0]);
-        assert_eq!(v_bi.vaf.as_slice(), &[0.5, 0.0]);
-        assert_eq!(v_bi.pl.as_slice(), &[550, 0, 520, 990, 990, 990]);
+        assert_eq!(v_bi.ad(), &[15, 15, 0]);
+        assert_eq!(v_bi.vaf(), &[0.5, 0.0]);
+        assert_eq!(v_bi.pl(), &[550, 0, 520, 990, 990, 990]);
 
         // 2. Diploid multiallelic regular VCF uses uncalled zero-AD allele u=2 as <*> proxy.
         let multi = b"101\t.\tA\tG,T\t50\tPASS\t.\tGT:GQ:DP:AD:PL\t0/1:48:30:15,15,0:550,0,520,550,580,990\n";
@@ -2417,9 +2417,9 @@ mod tests {
         else {
             panic!("expected Variant");
         };
-        assert_eq!(v_multi.ad.as_slice(), &[15, 15, 0, 0]);
+        assert_eq!(v_multi.ad(), &[15, 15, 0, 0]);
         assert_eq!(
-            v_multi.pl.as_slice(),
+            v_multi.pl(),
             &[550, 0, 520, 550, 580, 990, 550, 580, 990, 990]
         );
 
@@ -2430,7 +2430,7 @@ mod tests {
             panic!("expected Variant");
         };
         assert!(v_hap.is_haploid());
-        assert_eq!(v_hap.pl.as_slice(), &[400, 0, 990]);
+        assert_eq!(v_hap.pl(), &[400, 0, 990]);
 
         // 4. Monomorphic ALT=. becomes a RefBlock with synthesized (pl_01, pl_11) when PL absent.
         let mono_no_end = b"103\t.\tACGT\t.\t0\tPASS\t.\tGT:GQ:DP\t0/0:45:20\n";

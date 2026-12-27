@@ -317,7 +317,7 @@ fn trimmed_qualifying_ref_len(
     if ref_bytes.is_empty() {
         return 0;
     }
-    let has_called = var.alt_alleles.iter().enumerate().any(|(idx, alt)| {
+    let has_called = var.alt_alleles().iter().enumerate().any(|(idx, alt)| {
         alt.as_slice() != ref_bytes
             && crate::unifier::is_local_allele_called(var, idx + 1, eff_ploidy)
     });
@@ -328,7 +328,7 @@ fn trimmed_qualifying_ref_len(
     let mut any = false;
     let mut has_concrete = false;
     let mut has_symbolic_angle = false;
-    for (idx, alt) in var.alt_alleles.iter().enumerate() {
+    for (idx, alt) in var.alt_alleles().iter().enumerate() {
         if has_called && !crate::unifier::is_local_allele_called(var, idx + 1, eff_ploidy) {
             continue;
         }

@@ -553,7 +553,7 @@ pub fn format_variant_record_line(
     out.extend_from_slice(b"\t.\t");
     out.extend_from_slice(&v.ref_allele);
     out.push(b'\t');
-    for alt in &v.alt_alleles {
+    for alt in v.alt_alleles() {
         out.extend_from_slice(alt);
         out.push(b',');
     }
@@ -593,10 +593,10 @@ pub fn format_variant_record_line(
 
     // AD
     out.push(b':');
-    if v.ad.is_empty() {
+    if v.ad().is_empty() {
         out.push(b'.');
     } else {
-        for (i, &ad) in v.ad.iter().enumerate() {
+        for (i, &ad) in v.ad().iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
@@ -606,10 +606,10 @@ pub fn format_variant_record_line(
 
     // VAF
     out.push(b':');
-    if v.vaf.is_empty() {
+    if v.vaf().is_empty() {
         out.push(b'.');
     } else {
-        for (i, &vaf) in v.vaf.iter().enumerate() {
+        for (i, &vaf) in v.vaf().iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
@@ -625,10 +625,10 @@ pub fn format_variant_record_line(
 
     // PL
     out.push(b':');
-    if v.pl.is_empty() {
+    if v.pl().is_empty() {
         out.push(b'.');
     } else {
-        for (i, &pl) in v.pl.iter().enumerate() {
+        for (i, &pl) in v.pl().iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
@@ -651,7 +651,7 @@ impl SampleContigState {
     fn contains_spanning(&self, v: &VariantRecord) -> bool {
         self.active_spanning
             .iter()
-            .any(|(p, r, a)| *p == v.pos && *r == v.ref_allele && *a == v.alt_alleles)
+            .any(|(p, r, a)| *p == v.pos && *r == v.ref_allele && a.as_slice() == v.alt_alleles())
     }
 
     #[inline]
@@ -660,7 +660,7 @@ impl SampleContigState {
             .retain(|(p, r, _)| p.saturating_add((r.len() as u32).saturating_sub(1)) >= tile_start);
         if !self.contains_spanning(v) {
             self.active_spanning
-                .push((v.pos, v.ref_allele.clone(), v.alt_alleles.clone()));
+                .push((v.pos, v.ref_allele.clone(), CompactSlice::from_slice(v.alt_alleles())));
         }
     }
 }
@@ -1626,15 +1626,17 @@ mod tests {
             qual: 55.25,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: crate::compact_slice![AlleleBytes::from_slice(b"G")],
+            payload: crate::schema::VariantPayload::from_parts(
+                crate::compact_slice![AlleleBytes::from_slice(b"G")],
+                CompactSlice::from_slice(&[15, 15, 0]),
+                CompactSlice::from_slice(&[0.5, 0.0]),
+                CompactSlice::from_slice(&[500, 0, 480, 550, 520, 990]),
+            ),
             gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
             phased: true,
             gq: 48,
             dp: 30,
             min_dp: Some(25),
-            ad: CompactSlice::from_slice(&[15, 15, 0]),
-            vaf: CompactSlice::from_slice(&[0.5, 0.0]),
-            pl: CompactSlice::from_slice(&[500, 0, 480, 550, 520, 990]),
             ps: Some(900),
         };
         format_variant_record_line("chr1", &rec, &mut itoa_buf, &mut ryu_buf, &mut out);
@@ -1661,15 +1663,17 @@ mod tests {
             qual: 60.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"CGTACTTT"), // 6..=13 spans tile 0->1
-            alt_alleles: crate::compact_slice![AlleleBytes::from_slice(b"C")],
+            payload: crate::schema::VariantPayload::from_parts(
+                crate::compact_slice![AlleleBytes::from_slice(b"C")],
+                CompactSlice::from_slice(&[15, 15, 0]),
+                CompactSlice::from_slice(&[0.5, 0.0]),
+                CompactSlice::from_slice(&[500, 0, 480, 550, 520, 990]),
+            ),
             gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
             phased: false,
             gq: 50,
             dp: 30,
             min_dp: None,
-            ad: CompactSlice::from_slice(&[15, 15, 0]),
-            vaf: CompactSlice::from_slice(&[0.5, 0.0]),
-            pl: CompactSlice::from_slice(&[500, 0, 480, 550, 520, 990]),
             ps: None,
         };
         let rb_t0_tail = RefBlock::new_full(9, 10, 30, 25, 60, 600, 50, 0, FilterStatus::Pass, None);
@@ -1791,15 +1795,17 @@ mod tests {
             qual: 30.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: crate::compact_slice![AlleleBytes::from_slice(b"G")],
+            payload: crate::schema::VariantPayload::from_parts(
+                crate::compact_slice![AlleleBytes::from_slice(b"G")],
+                CompactSlice::from_slice(&[10, 10, 0]),
+                CompactSlice::from_slice(&[0.5, 0.0]),
+                CompactSlice::from_slice(&[300, 0, 290, 350, 340, 900]),
+            ),
             gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
             phased: false,
             gq: 30,
             dp: 20,
             min_dp: None,
-            ad: CompactSlice::from_slice(&[10, 10, 0]),
-            vaf: CompactSlice::from_slice(&[0.5, 0.0]),
-            pl: CompactSlice::from_slice(&[300, 0, 290, 350, 340, 900]),
             ps: None,
         });
         let tiles_var_only = vec![(0, vec![empty_buf])];

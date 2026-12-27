@@ -2038,17 +2038,17 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
         call.rnc = compute_variant_rnc(var, call.gt, ploidy, NoCallReason::LostAllele);
 
         let k_cohort = site.alt_alleles.len();
-        let m_s = var.alt_alleles.len();
+        let m_s = var.alt_alleles().len();
         call.laa.clear();
         call.ad.clear();
         call.vaf.clear();
 
-        if !var.ad.is_empty() {
+        if !var.ad().is_empty() {
             call.ad.reserve(1 + k_cohort);
-            call.ad.push(var.ad[0]);
+            call.ad.push(var.ad()[0]);
             for &local_idx in &cohort_to_sample[1..] {
                 let matched_ad = if local_idx <= m_s {
-                    var.ad.get(local_idx).copied().unwrap_or(0)
+                    var.ad().get(local_idx).copied().unwrap_or(0)
                 } else {
                     0
                 };
@@ -2056,11 +2056,11 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             }
         }
 
-        if !var.vaf.is_empty() {
+        if !var.vaf().is_empty() {
             call.vaf.reserve(k_cohort);
             for &local_idx in &cohort_to_sample[1..] {
                 let matched_vaf = if local_idx >= 1 && local_idx <= m_s {
-                    var.vaf.get(local_idx - 1).copied().unwrap_or(0.0)
+                    var.vaf().get(local_idx - 1).copied().unwrap_or(0.0)
                 } else {
                     0.0
                 };
@@ -2210,16 +2210,16 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
         canonicalize_gt_and_ps(&mut call.gt, &mut call.phased, &mut call.ps, ploidy);
         call.rnc = compute_variant_rnc(var, call.gt, ploidy, NoCallReason::LostAllele);
 
-        let m_s = var.alt_alleles.len();
+        let m_s = var.alt_alleles().len();
         call.ad.clear();
         call.vaf.clear();
 
-        if !var.ad.is_empty() {
+        if !var.ad().is_empty() {
             call.ad.reserve(local_to_sample.len());
-            call.ad.push(var.ad[0]);
+            call.ad.push(var.ad()[0]);
             for &local_idx in &local_to_sample[1..] {
                 let matched_ad = if local_idx <= m_s {
-                    var.ad.get(local_idx).copied().unwrap_or(0)
+                    var.ad().get(local_idx).copied().unwrap_or(0)
                 } else {
                     0
                 };
@@ -2227,11 +2227,11 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             }
         }
 
-        if !var.vaf.is_empty() {
+        if !var.vaf().is_empty() {
             call.vaf.reserve(call.laa.len());
             for &local_idx in &local_to_sample[1..] {
                 let matched_vaf = if local_idx >= 1 && local_idx <= m_s {
-                    var.vaf.get(local_idx - 1).copied().unwrap_or(0.0)
+                    var.vaf().get(local_idx - 1).copied().unwrap_or(0.0)
                 } else {
                     0.0
                 };
@@ -2408,11 +2408,11 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
         call.ad.clear();
         call.vaf.clear();
 
-        if !span_var.ad.is_empty() {
-            let mut ref_ad_sum = span_var.ad[0];
+        if !span_var.ad().is_empty() {
+            let mut ref_ad_sum = span_var.ad()[0];
             let mut del_ad_sum = 0u16;
-            for (s_idx, s_alt) in span_var.alt_alleles.iter().enumerate() {
-                let a_ad = span_var.ad.get(s_idx + 1).copied().unwrap_or(0);
+            for (s_idx, s_alt) in span_var.alt_alleles().iter().enumerate() {
+                let a_ad = span_var.ad().get(s_idx + 1).copied().unwrap_or(0);
                 if allele_deletes_pos(span_var.pos, &span_var.ref_allele, s_alt, site.pos) {
                     del_ad_sum = del_ad_sum.saturating_add(a_ad);
                 } else {
@@ -2423,11 +2423,11 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             call.ad.push(del_ad_sum);
         }
 
-        if !span_var.vaf.is_empty() {
+        if !span_var.vaf().is_empty() {
             let mut del_vaf_sum = 0.0f32;
-            for (s_idx, s_alt) in span_var.alt_alleles.iter().enumerate() {
+            for (s_idx, s_alt) in span_var.alt_alleles().iter().enumerate() {
                 if allele_deletes_pos(span_var.pos, &span_var.ref_allele, s_alt, site.pos) {
-                    del_vaf_sum += span_var.vaf.get(s_idx).copied().unwrap_or(0.0);
+                    del_vaf_sum += span_var.vaf().get(s_idx).copied().unwrap_or(0.0);
                 }
             }
             call.vaf.push(del_vaf_sum.clamp(0.0, 1.0));
@@ -2475,11 +2475,11 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
         call.ad.clear();
         call.vaf.clear();
 
-        if !span_var.ad.is_empty() {
-            let mut ref_ad_sum = span_var.ad[0];
+        if !span_var.ad().is_empty() {
+            let mut ref_ad_sum = span_var.ad()[0];
             let mut del_ad_sum = 0u16;
-            for (s_idx, s_alt) in span_var.alt_alleles.iter().enumerate() {
-                let a_ad = span_var.ad.get(s_idx + 1).copied().unwrap_or(0);
+            for (s_idx, s_alt) in span_var.alt_alleles().iter().enumerate() {
+                let a_ad = span_var.ad().get(s_idx + 1).copied().unwrap_or(0);
                 if allele_deletes_pos(span_var.pos, &span_var.ref_allele, s_alt, site.pos) {
                     del_ad_sum = del_ad_sum.saturating_add(a_ad);
                 } else {
@@ -2497,11 +2497,11 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             }
         }
 
-        if !span_var.vaf.is_empty() {
+        if !span_var.vaf().is_empty() {
             let mut del_vaf_sum = 0.0f32;
-            for (s_idx, s_alt) in span_var.alt_alleles.iter().enumerate() {
+            for (s_idx, s_alt) in span_var.alt_alleles().iter().enumerate() {
                 if allele_deletes_pos(span_var.pos, &span_var.ref_allele, s_alt, site.pos) {
-                    del_vaf_sum += span_var.vaf.get(s_idx).copied().unwrap_or(0.0);
+                    del_vaf_sum += span_var.vaf().get(s_idx).copied().unwrap_or(0.0);
                 }
             }
             let del_vaf = del_vaf_sum.clamp(0.0, 1.0);
@@ -2621,7 +2621,7 @@ pub(crate) fn reconcile_short_uncalled_span(
                         .alt_alleles
                         .get((c_idx_u16 as usize).saturating_sub(1))
                         .is_some_and(|c_alt| {
-                            var.alt_alleles.iter().any(|s_alt| {
+                            var.alt_alleles().iter().any(|s_alt| {
                                 allele_matches_padded(&var.ref_allele, s_alt, &site.ref_allele, c_alt)
                             })
                         });
@@ -2660,7 +2660,7 @@ pub(crate) fn reconcile_short_uncalled_span(
                 let mut allele_present: StackVec<bool, 8> = StackVec::with_capacity(total_alleles);
                 allele_present.push(true); // REF
                 for c_alt in &site.alt_alleles {
-                    let present = var.alt_alleles.iter().any(|s_alt| {
+                    let present = var.alt_alleles().iter().any(|s_alt| {
                         allele_matches_padded(&var.ref_allele, s_alt, &site.ref_allele, c_alt)
                     });
                     allele_present.push(present);
@@ -2743,7 +2743,7 @@ pub(crate) fn merge_compound_het_spanning_del(
             return false;
         }
         span_var
-            .alt_alleles
+            .alt_alleles()
             .get(local_idx - 1)
             .is_some_and(|alt| {
                 allele_deletes_pos(span_var.pos, &span_var.ref_allele, alt, site.pos)
@@ -2762,7 +2762,7 @@ pub(crate) fn merge_compound_het_spanning_del(
     }
 
     let mut del_local_idx: Option<usize> = None;
-    for (s_idx, s_alt) in span_var.alt_alleles.iter().enumerate() {
+    for (s_idx, s_alt) in span_var.alt_alleles().iter().enumerate() {
         let local_idx = s_idx + 1;
         if allele_deletes_pos(span_var.pos, &span_var.ref_allele, s_alt, site.pos)
             && is_local_allele_called(span_var, local_idx, span_ploidy)
@@ -2811,7 +2811,7 @@ pub(crate) fn merge_compound_het_spanning_del(
                 call.ad.insert(star_local_idx, 0);
             }
             if let Some(d_idx) = del_local_idx
-                && let Some(&del_ad) = span_var.ad.get(d_idx)
+                && let Some(&del_ad) = span_var.ad().get(d_idx)
                 && star_local_idx < call.ad.len()
             {
                 call.ad[star_local_idx] = del_ad;
@@ -2822,7 +2822,7 @@ pub(crate) fn merge_compound_het_spanning_del(
                 call.vaf.insert(ins_pos, 0.0);
             }
             if let Some(d_idx) = del_local_idx
-                && let Some(&del_vaf) = span_var.vaf.get(d_idx - 1)
+                && let Some(&del_vaf) = span_var.vaf().get(d_idx - 1)
                 && ins_pos < call.vaf.len()
             {
                 call.vaf[ins_pos] = del_vaf;
@@ -2864,13 +2864,13 @@ pub(crate) fn merge_compound_het_spanning_del(
         if let Some(d_idx) = del_local_idx {
             if !call.ad.is_empty()
                 && star_idx < call.ad.len()
-                && let Some(&del_ad) = span_var.ad.get(d_idx)
+                && let Some(&del_ad) = span_var.ad().get(d_idx)
             {
                 call.ad[star_idx] = del_ad;
             }
             if !call.vaf.is_empty()
                 && (star_idx - 1) < call.vaf.len()
-                && let Some(&del_vaf) = span_var.vaf.get(d_idx - 1)
+                && let Some(&del_vaf) = span_var.vaf().get(d_idx - 1)
             {
                 call.vaf[star_idx - 1] = del_vaf;
             }
@@ -3270,7 +3270,7 @@ fn genotype_sample_call_into<A: FormatAggregator>(
         let var = &variants[var_cursor];
         let ploidy =
             resolve_effective_ploidy(contig_ploidy, s_idx, site_pos, site_end, var.is_haploid());
-        let var_has_called_alt = (0..var.alt_alleles.len())
+        let var_has_called_alt = (0..var.alt_alleles().len())
             .any(|alt_idx| is_local_allele_called(var, alt_idx + 1, ploidy));
 
         if !var_has_called_alt && let Some((span_var, span_ploidy)) = active_span_del {
@@ -4222,7 +4222,7 @@ pub fn genotype_window_with_config<A: FormatAggregator>(
 mod tests {
     use crate::schema::CompactSlice;
     use super::*;
-    use crate::schema::{AlleleBytes, FilterStatus};
+    use crate::schema::{AlleleBytes, FilterStatus, VariantPayload};
     use crate::compact_slice;
 
     #[test]
@@ -4230,22 +4230,7 @@ mod tests {
         // Sample 0: Variant at pos=1000 (C -> T, 0/1, DP=30, PL=[350, 0, 320, 400, 380, 900])
         //           RefBlock covering 1001..=2000 (MIN_DP=28, GQ=50, PL=[0, 50, 500])
         let mut s0 = PackedWindowBuffer::new();
-        s0.variants.push(VariantRecord {
-            pos: 1000,
-            qual: 35.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 35,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![350, 0, 320, 400, 380, 900],
-            ps: Some(1000),
-        });
+        s0.variants.push(VariantRecord { pos: 1000, qual: 35.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"C"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"T")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![350, 0, 320, 400, 380, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: true, gq: 35, dp: 30, min_dp: None, ps: Some(1000) });
         s0.ref_blocks.push(RefBlock::new_full(
             1001,
             2000,
@@ -4274,22 +4259,7 @@ mod tests {
             FilterStatus::Pass,
             None,
         ));
-        s1.variants.push(VariantRecord {
-            pos: 1500,
-            qual: 60.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 60,
-            dp: 22,
-            min_dp: None,
-            ad: compact_slice![0, 22, 0],
-            vaf: compact_slice![1.0, 0.0],
-            pl: compact_slice![600, 60, 0, 620, 80, 900],
-            ps: None,
-        });
+        s1.variants.push(VariantRecord { pos: 1500, qual: 60.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"G")], compact_slice![0, 22, 0], compact_slice![1.0, 0.0], compact_slice![600, 60, 0, 620, 80, 900]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)], phased: false, gq: 60, dp: 22, min_dp: None, ps: None });
 
         let merged = genotype_window_with_config(
             &[s0, s1],
@@ -4359,99 +4329,24 @@ mod tests {
         // - pos=200: PASS 0/0 call (AC=0 across cohort) -> triggers RefCall
         // - pos=300: PASS 0/1 call (QUAL=50.0, DP=25), while Sample 1 is missing -> triggers LowCallRate when min_call_rate=1.0
         let mut s0 = PackedWindowBuffer::new();
-        s0.variants.push(VariantRecord {
-            pos: 100,
-            qual: 12.0,
-            filter: FilterStatus::LowQual,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 12,
-            dp: 8,
-            min_dp: None,
-            ad: compact_slice![4, 4, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![120, 0, 100, 150, 130, 300],
-            ps: None,
-        });
-        s0.variants.push(VariantRecord {
-            pos: 200,
-            qual: 25.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::REF],
-            phased: false,
-            gq: 25,
-            dp: 20,
-            min_dp: None,
-            ad: compact_slice![20, 0, 0],
-            vaf: compact_slice![0.0, 0.0],
-            pl: compact_slice![0, 25, 250, 30, 260, 300],
-            ps: None,
-        });
-        s0.variants.push(VariantRecord {
-            pos: 300,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 45,
-            dp: 25,
-            min_dp: None,
-            ad: compact_slice![12, 13, 0],
-            vaf: compact_slice![0.52, 0.0],
-            pl: compact_slice![500, 0, 480, 550, 520, 990],
-            ps: None,
-        });
+        s0.variants.push(VariantRecord { pos: 100, qual: 12.0, filter: FilterStatus::LowQual, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"G")], compact_slice![4, 4, 0], compact_slice![0.5, 0.0], compact_slice![120, 0, 100, 150, 130, 300]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 12, dp: 8, min_dp: None, ps: None });
+        s0.variants.push(VariantRecord { pos: 200, qual: 25.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"C"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"T")], compact_slice![20, 0, 0], compact_slice![0.0, 0.0], compact_slice![0, 25, 250, 30, 260, 300]), gt: [GenotypeAllele::REF, GenotypeAllele::REF], phased: false, gq: 25, dp: 20, min_dp: None, ps: None });
+        s0.variants.push(VariantRecord { pos: 300, qual: 50.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"G"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![12, 13, 0], compact_slice![0.52, 0.0], compact_slice![500, 0, 480, 550, 520, 990]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 45, dp: 25, min_dp: None, ps: None });
 
         // Sample 1 has a RefBlock only for 1..=250 (missing at pos=300),
         // an uncalled homopolymer candidate at pos=210 (1 called + 1 uncalled -> NOT Homopolymer),
         // and a 2-called homopolymer stutter indel at pos=220 (`1/2` -> Homopolymer when enabled)
         let mut s1 = PackedWindowBuffer::new();
         s1.ref_blocks.push(RefBlock::new(1, 209, 6, 30, 300, 30, 0));
-        s1.variants.push(VariantRecord {
-            pos: 210,
-            qual: 45.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"CA"),
-            alt_alleles: compact_slice![
+        s1.variants.push(VariantRecord { pos: 210, qual: 45.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"CA"), payload: VariantPayload::from_parts(compact_slice![
                 AlleleBytes::from_slice(b"C"),
                 AlleleBytes::from_slice(b"CAA")
-            ],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 40,
-            dp: 22,
-            min_dp: None,
-            ad: compact_slice![10, 12, 0, 0],
-            vaf: compact_slice![0.5455, 0.0, 0.0],
-            pl: compact_slice![350, 0, 320, 360, 340, 700, 400, 380, 720, 900],
-            ps: None,
-        });
+            ], compact_slice![10, 12, 0, 0], compact_slice![0.5455, 0.0, 0.0], compact_slice![350, 0, 320, 360, 340, 700, 400, 380, 720, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 40, dp: 22, min_dp: None, ps: None });
         s1.ref_blocks.push(RefBlock::new(212, 219, 6, 30, 300, 30, 0));
-        s1.variants.push(VariantRecord {
-            pos: 220,
-            qual: 45.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: compact_slice![
+        s1.variants.push(VariantRecord { pos: 220, qual: 45.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"C"), payload: VariantPayload::from_parts(compact_slice![
                 AlleleBytes::from_slice(b"CA"),
                 AlleleBytes::from_slice(b"CAA")
-            ],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
-            phased: false,
-            gq: 40,
-            dp: 22,
-            min_dp: None,
-            ad: compact_slice![2, 10, 10, 0],
-            vaf: compact_slice![0.4545, 0.4545, 0.0],
-            pl: compact_slice![380, 350, 360, 370, 0, 340, 420, 400, 410, 990],
-            ps: None,
-        });
+            ], compact_slice![2, 10, 10, 0], compact_slice![0.4545, 0.4545, 0.0], compact_slice![380, 350, 360, 370, 0, 340, 420, 400, 410, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)], phased: false, gq: 40, dp: 22, min_dp: None, ps: None });
         s1.ref_blocks
             .push(RefBlock::new(221, 250, 6, 30, 300, 30, 0));
         s0.ref_blocks
@@ -4565,25 +4460,10 @@ mod tests {
         //   (0,2)=410, (1,2)=420, (2,2)=800,
         //   (0,3)=430, (1,3)=440, (2,3)=850, (3,3)=990
         let mut s0 = PackedWindowBuffer::new();
-        s0.variants.push(VariantRecord {
-            pos: 500,
-            qual: 48.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ACGT"),
-            alt_alleles: compact_slice![
+        s0.variants.push(VariantRecord { pos: 500, qual: 48.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ACGT"), payload: VariantPayload::from_parts(compact_slice![
                 AlleleBytes::from_slice(b"GCGT"),
                 AlleleBytes::from_slice(b"A")
-            ],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 48,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![14, 15, 1, 0],
-            vaf: compact_slice![0.5, 0.0333, 0.0],
-            pl: compact_slice![400, 0, 380, 410, 420, 800, 430, 440, 850, 990],
-            ps: None,
-        });
+            ], compact_slice![14, 15, 1, 0], compact_slice![0.5, 0.0333, 0.0], compact_slice![400, 0, 380, 410, 420, 800, 430, 440, 850, 990]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 48, dp: 30, min_dp: None, ps: None });
 
         // Sample 1 has a RefBlock covering ONLY 500..=500 (followed by a gap at 501..=503!).
         // Because the uncalled 3bp deletion "A" is pruned and REF is right-trimmed from "ACGT"
@@ -4640,22 +4520,7 @@ mod tests {
     fn test_spanning_deletions_and_overlapping_variants() {
         // Sample 0: het 3bp deletion at pos=1000 (REF="ACGT", ALT=["A"], spans 1000..=1003, GT=0/1)
         let mut s0 = PackedWindowBuffer::new();
-        s0.variants.push(VariantRecord {
-            pos: 1000,
-            qual: 60.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ACGT"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 48,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![400, 0, 380, 420, 430, 900],
-            ps: Some(1000),
-        });
+        s0.variants.push(VariantRecord { pos: 1000, qual: 60.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ACGT"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![400, 0, 380, 420, 430, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: true, gq: 48, dp: 30, min_dp: None, ps: Some(1000) });
 
         // Sample 1: RefBlock 900..=1001, SNP at pos=1002 (G->T, GT=0/1), RefBlock 1003..=1100
         let mut s1 = PackedWindowBuffer::new();
@@ -4671,22 +4536,7 @@ mod tests {
             FilterStatus::Pass,
             None,
         ));
-        s1.variants.push(VariantRecord {
-            pos: 1002,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 45,
-            dp: 26,
-            min_dp: None,
-            ad: compact_slice![13, 13, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![350, 0, 320, 400, 380, 900],
-            ps: None,
-        });
+        s1.variants.push(VariantRecord { pos: 1002, qual: 50.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"G"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"T")], compact_slice![13, 13, 0], compact_slice![0.5, 0.0], compact_slice![350, 0, 320, 400, 380, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 45, dp: 26, min_dp: None, ps: None });
         s1.ref_blocks.push(RefBlock::new_full(
             1003,
             1100,
@@ -4702,57 +4552,12 @@ mod tests {
 
         // Sample 2: hom-alt 3bp deletion at pos=1000 (REF="ACGT", ALT=["A"], GT=1/1)
         let mut s2 = PackedWindowBuffer::new();
-        s2.variants.push(VariantRecord {
-            pos: 1000,
-            qual: 80.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ACGT"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 60,
-            dp: 28,
-            min_dp: None,
-            ad: compact_slice![0, 28, 0],
-            vaf: compact_slice![1.0, 0.0],
-            pl: compact_slice![800, 80, 0, 820, 90, 990],
-            ps: None,
-        });
+        s2.variants.push(VariantRecord { pos: 1000, qual: 80.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ACGT"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![0, 28, 0], compact_slice![1.0, 0.0], compact_slice![800, 80, 0, 820, 90, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)], phased: false, gq: 60, dp: 28, min_dp: None, ps: None });
 
         // Sample 3: compound heterozygote (het deletion at 1000 + het SNP at 1002 on the other haplotype)
         let mut s3 = PackedWindowBuffer::new();
-        s3.variants.push(VariantRecord {
-            pos: 1000,
-            qual: 55.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ACGT"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 42,
-            dp: 24,
-            min_dp: None,
-            ad: compact_slice![12, 12, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![360, 0, 340, 390, 370, 800],
-            ps: None,
-        });
-        s3.variants.push(VariantRecord {
-            pos: 1002,
-            qual: 45.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 40,
-            dp: 24,
-            min_dp: None,
-            ad: compact_slice![0, 12, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![300, 0, 280, 330, 310, 750],
-            ps: None,
-        });
+        s3.variants.push(VariantRecord { pos: 1000, qual: 55.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ACGT"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![12, 12, 0], compact_slice![0.5, 0.0], compact_slice![360, 0, 340, 390, 370, 800]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 42, dp: 24, min_dp: None, ps: None });
+        s3.variants.push(VariantRecord { pos: 1002, qual: 45.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"G"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"T")], compact_slice![0, 12, 0], compact_slice![0.5, 0.0], compact_slice![300, 0, 280, 330, 310, 750]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 40, dp: 24, min_dp: None, ps: None });
 
         let merged = genotype_window_with_config(
             &[s0, s1, s2, s3],
@@ -4840,22 +4645,7 @@ mod tests {
         //            Sample 1 has 1-bp `./.` RefBlock with GQ=0 and PL=[29, 0, 2369];
         //            Sample 2 has NoCall SNP C->G (./.) whose candidate G is pruned -> PL=[0, 0, 0], FT=NoCall
         let mut s0 = PackedWindowBuffer::new();
-        s0.variants.push(VariantRecord {
-            pos: 2701,
-            qual: 24.6,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 22,
-            dp: 497,
-            min_dp: None,
-            ad: compact_slice![344, 153, 0],
-            vaf: compact_slice![0.3078, 0.0],
-            pl: compact_slice![24, 0, 25, 990, 990, 990],
-            ps: None,
-        });
+        s0.variants.push(VariantRecord { pos: 2701, qual: 24.6, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"C"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![344, 153, 0], compact_slice![0.3078, 0.0], compact_slice![24, 0, 25, 990, 990, 990]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 22, dp: 497, min_dp: None, ps: None });
 
         let mut s1 = PackedWindowBuffer::new();
         s1.ref_blocks.push(RefBlock::new_with_pl00(
@@ -4873,62 +4663,17 @@ mod tests {
         ));
 
         let mut s2 = PackedWindowBuffer::new();
-        s2.variants.push(VariantRecord {
-            pos: 2701,
-            qual: 1.2,
-            filter: FilterStatus::NoCall,
-            ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
-            phased: false,
-            gq: 6,
-            dp: 259,
-            min_dp: None,
-            ad: compact_slice![210, 49, 0],
-            vaf: compact_slice![0.1892, 0.0],
-            pl: compact_slice![0, 4, 33, 990, 990, 990],
-            ps: None,
-        });
+        s2.variants.push(VariantRecord { pos: 2701, qual: 1.2, filter: FilterStatus::NoCall, ref_allele: AlleleBytes::from_slice(b"C"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"G")], compact_slice![210, 49, 0], compact_slice![0.1892, 0.0], compact_slice![0, 4, 33, 990, 990, 990]), gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING], phased: false, gq: 6, dp: 259, min_dp: None, ps: None });
 
         // Site 41128: Sample 0 has PASS 7-bp deletion CGAGAGA -> C, CGAGA (1/2);
         //             Sample 1 has shorter RefCall 0/0 C->CGA at 41128 + RefBlocks 41129..=41134 (GQ=12, PL=[0,12,599]);
         //             Sample 2 has NoCall deletion CGA->C at 41128..=41130 + RefBlock 41131..=41160 -> ./. with GQ=None
-        s0.variants.push(VariantRecord {
-            pos: 41128,
-            qual: 99.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"CGAGAGA"),
-            alt_alleles: compact_slice![
+        s0.variants.push(VariantRecord { pos: 41128, qual: 99.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"CGAGAGA"), payload: VariantPayload::from_parts(compact_slice![
                 AlleleBytes::from_slice(b"C"),
                 AlleleBytes::from_slice(b"CGAGA")
-            ],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
-            phased: false,
-            gq: 61,
-            dp: 28,
-            min_dp: None,
-            ad: compact_slice![6, 12, 10, 0],
-            vaf: compact_slice![0.4286, 0.3571, 0.0],
-            pl: compact_slice![99, 62, 71, 74, 0, 76, 990, 990, 990, 990],
-            ps: None,
-        });
+            ], compact_slice![6, 12, 10, 0], compact_slice![0.4286, 0.3571, 0.0], compact_slice![99, 62, 71, 74, 0, 76, 990, 990, 990, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)], phased: false, gq: 61, dp: 28, min_dp: None, ps: None });
 
-        s1.variants.push(VariantRecord {
-            pos: 41128,
-            qual: 0.0,
-            filter: FilterStatus::RefCall,
-            ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"CGA")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::REF],
-            phased: false,
-            gq: 22,
-            dp: 25,
-            min_dp: None,
-            ad: compact_slice![21, 3, 0],
-            vaf: compact_slice![0.12, 0.0],
-            pl: compact_slice![0, 22, 41, 990, 990, 990],
-            ps: None,
-        });
+        s1.variants.push(VariantRecord { pos: 41128, qual: 0.0, filter: FilterStatus::RefCall, ref_allele: AlleleBytes::from_slice(b"C"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"CGA")], compact_slice![21, 3, 0], compact_slice![0.12, 0.0], compact_slice![0, 22, 41, 990, 990, 990]), gt: [GenotypeAllele::REF, GenotypeAllele::REF], phased: false, gq: 22, dp: 25, min_dp: None, ps: None });
         s1.ref_blocks
             .push(RefBlock::new(41129, 41129, 24, 72, 719, 50, 0));
         s1.ref_blocks
@@ -4936,22 +4681,7 @@ mod tests {
         s1.ref_blocks
             .push(RefBlock::new(41131, 41164, 24, 72, 719, 50, 0));
 
-        s2.variants.push(VariantRecord {
-            pos: 41128,
-            qual: 0.6,
-            filter: FilterStatus::NoCall,
-            ref_allele: AlleleBytes::from_slice(b"CGA"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"C")],
-            gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
-            phased: false,
-            gq: 9,
-            dp: 10,
-            min_dp: None,
-            ad: compact_slice![8, 2, 0],
-            vaf: compact_slice![0.2, 0.0],
-            pl: compact_slice![0, 8, 36, 990, 990, 990],
-            ps: None,
-        });
+        s2.variants.push(VariantRecord { pos: 41128, qual: 0.6, filter: FilterStatus::NoCall, ref_allele: AlleleBytes::from_slice(b"CGA"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"C")], compact_slice![8, 2, 0], compact_slice![0.2, 0.0], compact_slice![0, 8, 36, 990, 990, 990]), gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING], phased: false, gq: 9, dp: 10, min_dp: None, ps: None });
         s2.ref_blocks
             .push(RefBlock::new(41131, 41160, 9, 27, 269, 27, 0));
 
@@ -5010,94 +4740,19 @@ mod tests {
 
         // Sample 0: same PS=100 on opposite haplotypes (1|0 deletion at 1000, 0|1 SNP at 1002) -> preserves 2|1 with PS=100
         let mut s0 = PackedWindowBuffer::new();
-        s0.variants.push(VariantRecord {
-            pos: 1000,
-            qual: 60.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ACGT"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::REF],
-            phased: true,
-            gq: 48,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![400, 0, 380, 420, 430, 900],
-            ps: Some(100),
-        });
-        s0.variants.push(VariantRecord {
-            pos: 1002,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 42,
-            dp: 28,
-            min_dp: None,
-            ad: compact_slice![0, 14, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![350, 0, 320, 400, 380, 900],
-            ps: Some(100),
-        });
+        s0.variants.push(VariantRecord { pos: 1000, qual: 60.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ACGT"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![400, 0, 380, 420, 430, 900]), gt: [GenotypeAllele::allele(1), GenotypeAllele::REF], phased: true, gq: 48, dp: 30, min_dp: None, ps: Some(100) });
+        s0.variants.push(VariantRecord { pos: 1002, qual: 50.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"G"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"T")], compact_slice![0, 14, 0], compact_slice![0.5, 0.0], compact_slice![350, 0, 320, 400, 380, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: true, gq: 42, dp: 28, min_dp: None, ps: Some(100) });
 
         // Sample 1: mismatched PS (1|0 PS=100 at 1000, 0|1 PS=900 at 1002) -> unphased 1/2, ps=None
         let mut s1 = PackedWindowBuffer::new();
-        s1.variants.push(VariantRecord {
-            pos: 1000,
-            qual: 60.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ACGT"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::REF],
-            phased: true,
-            gq: 48,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![400, 0, 380, 420, 430, 900],
-            ps: Some(100),
-        });
-        s1.variants.push(VariantRecord {
-            pos: 1002,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 42,
-            dp: 28,
-            min_dp: None,
-            ad: compact_slice![0, 14, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![350, 0, 320, 400, 380, 900],
-            ps: Some(900),
-        });
+        s1.variants.push(VariantRecord { pos: 1000, qual: 60.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ACGT"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![400, 0, 380, 420, 430, 900]), gt: [GenotypeAllele::allele(1), GenotypeAllele::REF], phased: true, gq: 48, dp: 30, min_dp: None, ps: Some(100) });
+        s1.variants.push(VariantRecord { pos: 1002, qual: 50.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"G"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"T")], compact_slice![0, 14, 0], compact_slice![0.5, 0.0], compact_slice![350, 0, 320, 400, 380, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: true, gq: 42, dp: 28, min_dp: None, ps: Some(900) });
 
         // Sample 2: unphased 1/0 SNP at 1002 with stray ps: Some(500) -> canonicalized to 0/1 with ps=None
         let mut s2 = PackedWindowBuffer::new();
         s2.ref_blocks
             .push(RefBlock::new(900, 1001, 30, 50, 500, 50, 0));
-        s2.variants.push(VariantRecord {
-            pos: 1002,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::REF],
-            phased: false,
-            gq: 40,
-            dp: 25,
-            min_dp: None,
-            ad: compact_slice![12, 13, 0],
-            vaf: compact_slice![0.52, 0.0],
-            pl: compact_slice![350, 0, 320, 400, 380, 900],
-            ps: Some(500),
-        });
+        s2.variants.push(VariantRecord { pos: 1002, qual: 50.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"G"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"T")], compact_slice![12, 13, 0], compact_slice![0.52, 0.0], compact_slice![350, 0, 320, 400, 380, 900]), gt: [GenotypeAllele::allele(1), GenotypeAllele::REF], phased: false, gq: 40, dp: 25, min_dp: None, ps: Some(500) });
 
         let merged = genotype_window_with_config(
             &[s0.clone(), s1, s2],
@@ -5286,34 +4941,19 @@ mod tests {
                         alts: &[&[u8]],
                         gt: [GenotypeAllele; 2],
                         phased: bool,
-                        ps: Option<u32>| VariantRecord {
-            pos,
-            qual,
-            filter,
-            ref_allele: AlleleBytes::from_slice(ref_b),
-            alt_alleles: alts.iter().map(|a| AlleleBytes::from_slice(a)).collect(),
-            gt,
-            phased,
-            gq: 42,
-            dp: 30,
-            min_dp: Some(25),
-            ad: if alts.len() == 1 {
+                        ps: Option<u32>| VariantRecord { pos, qual, filter, ref_allele: AlleleBytes::from_slice(ref_b), payload: VariantPayload::from_parts(alts.iter().map(|a| AlleleBytes::from_slice(a)).collect(), if alts.len() == 1 {
                 compact_slice![15, 15, 0]
             } else {
                 compact_slice![10, 10, 10, 0]
-            },
-            vaf: if alts.len() == 1 {
+            }, if alts.len() == 1 {
                 compact_slice![0.5, 0.0]
             } else {
                 compact_slice![0.3333, 0.3333, 0.0]
-            },
-            pl: if alts.len() == 1 {
+            }, if alts.len() == 1 {
                 compact_slice![300, 0, 280, 350, 340, 900]
             } else {
                 compact_slice![400, 100, 200, 50, 0, 180, 410, 390, 420, 950]
-            },
-            ps,
-        };
+            }), gt, phased, gq: 42, dp: 30, min_dp: Some(25), ps };
 
         // Build a 6-sample, ~140-site cohort spanning >4 tiles of 32 (triggering 2-pass radix sort >= 128).
         let mut s0 = PackedWindowBuffer::new();
@@ -5877,26 +5517,11 @@ mod tests {
                             gt: [GenotypeAllele; 2],
                             dp: u16,
                             gq: u8,
-                            filter: FilterStatus| VariantRecord {
-            pos,
-            qual: if gt[0].index().unwrap_or(0) > 0 || gt[1].index().unwrap_or(0) > 0 {
+                            filter: FilterStatus| VariantRecord { pos, qual: if gt[0].index().unwrap_or(0) > 0 || gt[1].index().unwrap_or(0) > 0 {
                 50.0
             } else {
                 0.0
-            },
-            filter,
-            ref_allele: AlleleBytes::from_slice(ref_b),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(alt_b)],
-            gt,
-            phased: false,
-            gq,
-            dp,
-            min_dp: None,
-            ad: compact_slice![dp / 2, dp - dp / 2],
-            vaf: compact_slice![0.5],
-            pl: compact_slice![500, 0, 500],
-            ps: None,
-        };
+            }, filter, ref_allele: AlleleBytes::from_slice(ref_b), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(alt_b)], compact_slice![dp / 2, dp - dp / 2], compact_slice![0.5], compact_slice![500, 0, 500]), gt, phased: false, gq, dp, min_dp: None, ps: None };
 
         // Site at chrY:1000 (1-bp SNP A->G) across samples triggering different no-call reasons:
         // s0: caller PASS 0/1 (None -> "..")
@@ -6195,22 +5820,9 @@ mod tests {
 
         // Test 1: Variant call with phasing & PS + 2 fast-path ref-block samples where one fails min_sample_dp
         let mut s0 = PackedWindowBuffer::new();
-        s0.variants.push(VariantRecord {
-            pos: 1000,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 20, // Fails min_sample_gq = 30 -> 'Q'
+        s0.variants.push(VariantRecord { pos: 1000, qual: 50.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"G")], compact_slice![12, 13], compact_slice![0.52], compact_slice![200, 0, 220]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: true, gq: 20, // Fails min_sample_gq = 30 -> 'Q'
             dp: 25, // Passes min_sample_dp = 10
-            min_dp: None,
-            ad: compact_slice![12, 13],
-            vaf: compact_slice![0.52],
-            pl: compact_slice![200, 0, 220],
-            ps: Some(1000),
-        });
+            min_dp: None, ps: Some(1000) });
 
         // Fast-path candidate 1: DP=30, GQ=45 (passes both)
         let mut s1 = PackedWindowBuffer::new();
@@ -6342,56 +5954,11 @@ mod tests {
         // s2: haploid 1 PASS -> ac_hemi += 1, pass_ac += 1
         // s3: diploid ./. (missing) -> contributes to f_missing = 1/4 = 0.25
         let mut s0 = PackedWindowBuffer::new();
-        s0.variants.push(VariantRecord {
-            pos: 1000,
-            qual: 60.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"AA")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 50,
-            dp: 40,
-            min_dp: None,
-            ad: compact_slice![10, 30],
-            vaf: compact_slice![0.75],
-            pl: compact_slice![500, 0, 400],
-            ps: None,
-        });
+        s0.variants.push(VariantRecord { pos: 1000, qual: 60.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"AA")], compact_slice![10, 30], compact_slice![0.75], compact_slice![500, 0, 400]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 50, dp: 40, min_dp: None, ps: None });
         let mut s1 = PackedWindowBuffer::new();
-        s1.variants.push(VariantRecord {
-            pos: 1000,
-            qual: 10.0,
-            filter: FilterStatus::RefCall,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"AA")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 15,
-            dp: 20,
-            min_dp: None,
-            ad: compact_slice![0, 20],
-            vaf: compact_slice![1.0],
-            pl: compact_slice![400, 50, 0],
-            ps: None,
-        });
+        s1.variants.push(VariantRecord { pos: 1000, qual: 10.0, filter: FilterStatus::RefCall, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"AA")], compact_slice![0, 20], compact_slice![1.0], compact_slice![400, 50, 0]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)], phased: false, gq: 15, dp: 20, min_dp: None, ps: None });
         let mut s2 = PackedWindowBuffer::new();
-        s2.variants.push(VariantRecord {
-            pos: 1000,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"AA")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
-            phased: false,
-            gq: 40,
-            dp: 20,
-            min_dp: None,
-            ad: compact_slice![0, 20],
-            vaf: compact_slice![1.0],
-            pl: compact_slice![400, 0],
-            ps: None,
-        });
+        s2.variants.push(VariantRecord { pos: 1000, qual: 50.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"AA")], compact_slice![0, 20], compact_slice![1.0], compact_slice![400, 0]), gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE], phased: false, gq: 40, dp: 20, min_dp: None, ps: None });
         let s3 = PackedWindowBuffer::new();
 
         let cfg = FilterConfig {
@@ -6427,25 +5994,10 @@ mod tests {
         //    9 diploid samples: 3x 0/0, 2x 0/1, 1x 1/1, 1x 0/2, 1x 1/2, 1x 2/2, plus 1 haploid 1.
         let make_gt_var = |gt: [GenotypeAllele; 2]| {
             let mut b = PackedWindowBuffer::new();
-            b.variants.push(VariantRecord {
-                pos: 1000,
-                qual: 50.0,
-                filter: FilterStatus::Pass,
-                ref_allele: AlleleBytes::from_slice(b"A"),
-                alt_alleles: compact_slice![
+            b.variants.push(VariantRecord { pos: 1000, qual: 50.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![
                     AlleleBytes::from_slice(b"G"),
                     AlleleBytes::from_slice(b"T")
-                ],
-                gt,
-                phased: false,
-                gq: 40,
-                dp: 20,
-                min_dp: None,
-                ad: compact_slice![],
-                vaf: compact_slice![],
-                pl: compact_slice![],
-                ps: None,
-            });
+                ], compact_slice![], compact_slice![], compact_slice![]), gt, phased: false, gq: 40, dp: 20, min_dp: None, ps: None });
             b
         };
         let multi_samples = vec![
@@ -6490,71 +6042,26 @@ mod tests {
     fn test_multiallelic_spanning_deletion_ad_vaf_and_pl() {
         // S0 has upstream multiallelic 1|2 at 34856194 (allele 1 deletes 34856201, allele 2 is non-deleting)
         let mut s0 = PackedWindowBuffer::new();
-        s0.variants.push(VariantRecord {
-            pos: 34_856_194,
-            qual: 91.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
-            alt_alleles: compact_slice![
+        s0.variants.push(VariantRecord { pos: 34_856_194, qual: 91.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"), payload: VariantPayload::from_parts(compact_slice![
                 AlleleBytes::from_slice(b"A"),
                 AlleleBytes::from_slice(b"AAACAAAAAAAC"),
-            ],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
-            phased: true,
-            gq: 48,
-            dp: 33,
-            min_dp: None,
-            ad: compact_slice![6, 11, 15, 0],
-            vaf: compact_slice![0.333333, 0.454545, 0.0],
-            pl: compact_slice![72, 36, 66, 30, 0, 58, 990, 990, 990, 990],
-            ps: Some(34_825_202),
-        });
+            ], compact_slice![6, 11, 15, 0], compact_slice![0.333333, 0.454545, 0.0], compact_slice![72, 36, 66, 30, 0, 58, 990, 990, 990, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)], phased: true, gq: 48, dp: 33, min_dp: None, ps: Some(34_825_202) });
         s0.ref_blocks
             .push(RefBlock::new(34_856_203, 34_856_250, 30, 50, 500, 50, 0));
 
         // S1 has upstream 1/2 where BOTH alleles delete 34856201, plus SNP at 34856201 in S2
         let mut s1 = PackedWindowBuffer::new();
-        s1.variants.push(VariantRecord {
-            pos: 34_856_194,
-            qual: 80.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
-            alt_alleles: compact_slice![
+        s1.variants.push(VariantRecord { pos: 34_856_194, qual: 80.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"), payload: VariantPayload::from_parts(compact_slice![
                 AlleleBytes::from_slice(b"A"),
                 AlleleBytes::from_slice(b"AA"),
-            ],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
-            phased: false,
-            gq: 40,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![2, 14, 14, 0],
-            vaf: compact_slice![0.4667, 0.4667, 0.0],
-            pl: compact_slice![80, 45, 50, 40, 0, 48, 990, 990, 990, 990],
-            ps: None,
-        });
+            ], compact_slice![2, 14, 14, 0], compact_slice![0.4667, 0.4667, 0.0], compact_slice![80, 45, 50, 40, 0, 48, 990, 990, 990, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)], phased: false, gq: 40, dp: 30, min_dp: None, ps: None });
         s1.ref_blocks
             .push(RefBlock::new(34_856_203, 34_856_250, 30, 50, 500, 50, 0));
 
         let mut s2 = PackedWindowBuffer::new();
         s2.ref_blocks
             .push(RefBlock::new(34_856_190, 34_856_200, 30, 50, 500, 50, 0));
-        s2.variants.push(VariantRecord {
-            pos: 34_856_201,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"AAAAC")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 36,
-            dp: 29,
-            min_dp: None,
-            ad: compact_slice![23, 5, 0],
-            vaf: compact_slice![0.1724, 0.0],
-            pl: compact_slice![15, 0, 23, 990, 990, 990],
-            ps: None,
-        });
+        s2.variants.push(VariantRecord { pos: 34_856_201, qual: 50.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"AAAAC")], compact_slice![23, 5, 0], compact_slice![0.1724, 0.0], compact_slice![15, 0, 23, 990, 990, 990]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 36, dp: 29, min_dp: None, ps: None });
         s2.ref_blocks
             .push(RefBlock::new(34_856_202, 34_856_250, 30, 50, 500, 50, 0));
 
@@ -6606,22 +6113,7 @@ mod tests {
             .push(RefBlock::new(2_781_470, 2_781_500, 25, 42, 659, 42, 0));
         male.ref_blocks
             .push(RefBlock::new(2_781_501, 2_781_926, 3, 990, 0, 0, 0));
-        male.variants.push(VariantRecord {
-            pos: 2_781_927,
-            qual: 52.5,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 52,
-            dp: 28,
-            min_dp: None,
-            ad: compact_slice![0, 28, 0],
-            vaf: compact_slice![1.0, 0.0],
-            pl: compact_slice![52, 99, 0, 990, 990, 990],
-            ps: None,
-        });
+        male.variants.push(VariantRecord { pos: 2_781_927, qual: 52.5, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"G")], compact_slice![0, 28, 0], compact_slice![1.0, 0.0], compact_slice![52, 99, 0, 990, 990, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)], phased: false, gq: 52, dp: 28, min_dp: None, ps: None });
         male.ref_blocks
             .push(RefBlock::new(2_781_928, 2_782_000, 17, 9959, 539, 50, 0));
 
@@ -6632,95 +6124,20 @@ mod tests {
         // - het variant at 2781927
         // - het variant at 2781930 (overlapped by male's 2781928..=2782000 RefBlock)
         let mut female = PackedWindowBuffer::new();
-        female.variants.push(VariantRecord {
-            pos: 2_781_479,
-            qual: 45.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 40,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![400, 0, 420, 450, 450, 900],
-            ps: None,
-        });
-        female.variants.push(VariantRecord {
-            pos: 2_781_480,
-            qual: 45.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 40,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![400, 0, 420, 450, 450, 900],
-            ps: None,
-        });
+        female.variants.push(VariantRecord { pos: 2_781_479, qual: 45.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"C"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"T")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![400, 0, 420, 450, 450, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 40, dp: 30, min_dp: None, ps: None });
+        female.variants.push(VariantRecord { pos: 2_781_480, qual: 45.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"G"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![400, 0, 420, 450, 450, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 40, dp: 30, min_dp: None, ps: None });
         female
             .ref_blocks
             .push(RefBlock::new(2_781_481, 2_781_926, 30, 50, 500, 50, 0));
-        female.variants.push(VariantRecord {
-            pos: 2_781_927,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 42,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![420, 0, 440, 460, 460, 900],
-            ps: None,
-        });
+        female.variants.push(VariantRecord { pos: 2_781_927, qual: 50.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"G")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![420, 0, 440, 460, 460, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 42, dp: 30, min_dp: None, ps: None });
         female
             .ref_blocks
             .push(RefBlock::new(2_781_928, 2_781_929, 30, 50, 500, 50, 0));
-        female.variants.push(VariantRecord {
-            pos: 2_781_930,
-            qual: 45.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"T"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"C")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 40,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![400, 0, 420, 450, 450, 900],
-            ps: None,
-        });
+        female.variants.push(VariantRecord { pos: 2_781_930, qual: 45.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"T"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"C")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![400, 0, 420, 450, 450, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 40, dp: 30, min_dp: None, ps: None });
         // Also place a female variant at 2781600 to probe male's ambiguous PL=0,990,0 RefBlock
         female.variants.insert(
             2,
-            VariantRecord {
-                pos: 2_781_600,
-                qual: 45.0,
-                filter: FilterStatus::Pass,
-                ref_allele: AlleleBytes::from_slice(b"A"),
-                alt_alleles: compact_slice![AlleleBytes::from_slice(b"C")],
-                gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-                phased: false,
-                gq: 40,
-                dp: 30,
-                min_dp: None,
-                ad: compact_slice![15, 15, 0],
-                vaf: compact_slice![0.5, 0.0],
-                pl: compact_slice![400, 0, 420, 450, 450, 900],
-                ps: None,
-            },
+            VariantRecord { pos: 2_781_600, qual: 45.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"C")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![400, 0, 420, 450, 450, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 40, dp: 30, min_dp: None, ps: None },
         );
 
         let sample_names = vec!["MALE_1".to_string(), "FEMALE_1".to_string()];
@@ -6773,40 +6190,10 @@ mod tests {
             uncalled_alts: compact_slice![],
             qual: 60.0,
         };
-        let local_var = VariantRecord {
-            pos: 34_856_201,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 40,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![400, 0, 420, 450, 450, 900],
-            ps: Some(500),
-        };
+        let local_var = VariantRecord { pos: 34_856_201, qual: 50.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"G")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![400, 0, 420, 450, 450, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: true, gq: 40, dp: 30, min_dp: None, ps: Some(500) };
 
         // (a) Idempotency: existing `0/*` call must NOT become `*/*`
-        let het_del_span = VariantRecord {
-            pos: 34_856_194,
-            qual: 80.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::REF],
-            phased: true,
-            gq: 45,
-            dp: 32,
-            min_dp: None,
-            ad: compact_slice![16, 16, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![360, 0, 340, 390, 370, 800],
-            ps: Some(500),
-        };
+        let het_del_span = VariantRecord { pos: 34_856_194, qual: 80.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![16, 16, 0], compact_slice![0.5, 0.0], compact_slice![360, 0, 340, 390, 370, 800]), gt: [GenotypeAllele::allele(1), GenotypeAllele::REF], phased: true, gq: 45, dp: 32, min_dp: None, ps: Some(500) };
         let mut already_star_call = SampleGenotypeCall {
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(2)],
             phased: false,
@@ -6839,25 +6226,10 @@ mod tests {
 
         // (b) Multiallelic phased `1|2` upstream (allele 1 deletes 34856201, allele 2 is non-deleting)
         //     + local phased `0|1` on opposite hap -> preserves `*|1` (`2|1`) and `PS=500`
-        let multiallelic_phased_span = VariantRecord {
-            pos: 34_856_194,
-            qual: 91.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
-            alt_alleles: compact_slice![
+        let multiallelic_phased_span = VariantRecord { pos: 34_856_194, qual: 91.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"), payload: VariantPayload::from_parts(compact_slice![
                 AlleleBytes::from_slice(b"A"),
                 AlleleBytes::from_slice(b"AAACAAAAAAAC"),
-            ],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
-            phased: true,
-            gq: 48,
-            dp: 33,
-            min_dp: None,
-            ad: compact_slice![6, 11, 15, 0],
-            vaf: compact_slice![0.3333, 0.4545, 0.0],
-            pl: compact_slice![72, 36, 66, 30, 0, 58, 990, 990, 990, 990],
-            ps: Some(500),
-        };
+            ], compact_slice![6, 11, 15, 0], compact_slice![0.3333, 0.4545, 0.0], compact_slice![72, 36, 66, 30, 0, 58, 990, 990, 990, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)], phased: true, gq: 48, dp: 33, min_dp: None, ps: Some(500) };
         let mut trans_call = SampleGenotypeCall {
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: true,
@@ -6925,55 +6297,35 @@ mod tests {
         // carriers without a local called variant to `./.` / `.` with `RNC` `--` / `-`
         // across both dense and `--local-alleles` modes, while preserving local called variants.
         let mut dad_het = PackedWindowBuffer::new();
-        dad_het.variants.push(VariantRecord {
-            pos: 1000,
-            qual: 45.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ACGTA"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 40,
-            dp: 30,
-            min_dp: Some(24),
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![450, 0, 450, 500, 500, 990],
-            ps: None,
-        });
+        dad_het.variants.push(VariantRecord { pos: 1000, qual: 45.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ACGTA"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![450, 0, 450, 500, 500, 990]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 40, dp: 30, min_dp: Some(24), ps: None });
         let mut dad_hom = PackedWindowBuffer::new();
+        let dad_het_var = &dad_het.variants[0];
         dad_hom.variants.push(VariantRecord {
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
             gq: 50,
-            pl: compact_slice![600, 60, 0, 600, 60, 990],
-            ..dad_het.variants[0].clone()
+            payload: VariantPayload::from_slices(
+                dad_het_var.alt_alleles(),
+                dad_het_var.ad(),
+                dad_het_var.vaf(),
+                &[600, 60, 0, 600, 60, 990],
+            ),
+            ..dad_het_var.clone()
         });
         let mut mom_snv = PackedWindowBuffer::new();
-        mom_snv.variants.push(VariantRecord {
-            pos: 1002,
-            qual: 60.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 50,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![0, 30, 0],
-            vaf: compact_slice![1.0, 0.0],
-            pl: compact_slice![600, 60, 0, 600, 60, 990],
-            ps: None,
-        });
+        mom_snv.variants.push(VariantRecord { pos: 1002, qual: 60.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"G"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"T")], compact_slice![0, 30, 0], compact_slice![1.0, 0.0], compact_slice![600, 60, 0, 600, 60, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)], phased: false, gq: 50, dp: 30, min_dp: None, ps: None });
+        let mom_snv_var = &mom_snv.variants[0];
         let mut kid_comp = dad_het.clone();
-        kid_comp.variants.push(mom_snv.variants[0].clone());
+        kid_comp.variants.push(mom_snv_var.clone());
         let mut del_plus_het = dad_het.clone();
         del_plus_het.variants.push(VariantRecord {
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![450, 0, 450, 500, 500, 990],
-            ..mom_snv.variants[0].clone()
+            payload: VariantPayload::from_slices(
+                mom_snv_var.alt_alleles(),
+                &[15, 15, 0],
+                &[0.5, 0.0],
+                &[450, 0, 450, 500, 500, 990],
+            ),
+            ..mom_snv_var.clone()
         });
         let mut del_plus_refcall = dad_het.clone();
         del_plus_refcall.variants.push(VariantRecord {
@@ -6981,16 +6333,24 @@ mod tests {
             filter: FilterStatus::RefCall,
             gt: [GenotypeAllele::REF, GenotypeAllele::REF],
             gq: 30,
-            ad: compact_slice![28, 2, 0],
-            vaf: compact_slice![0.07, 0.0],
-            pl: compact_slice![0, 30, 300, 40, 310, 990],
-            ..mom_snv.variants[0].clone()
+            payload: VariantPayload::from_slices(
+                mom_snv_var.alt_alleles(),
+                &[28, 2, 0],
+                &[0.07, 0.0],
+                &[0, 30, 300, 40, 310, 990],
+            ),
+            ..mom_snv_var.clone()
         });
         let mut hap_del = PackedWindowBuffer::new();
         hap_del.variants.push(VariantRecord {
             gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
-            pl: compact_slice![400, 0, 900],
-            ..dad_het.variants[0].clone()
+            payload: VariantPayload::from_slices(
+                dad_het_var.alt_alleles(),
+                dad_het_var.ad(),
+                dad_het_var.vaf(),
+                &[400, 0, 900],
+            ),
+            ..dad_het_var.clone()
         });
         let trio = vec![
             dad_het,
@@ -7047,38 +6407,8 @@ mod tests {
     fn test_hemizygous_hom_alt_spanning_del() {
         use crate::schema::AlleleBytes;
 
-        let span_del = VariantRecord {
-            pos: 1000,
-            qual: 45.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ACGTA"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 40,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![450, 0, 450, 500, 500, 990],
-            ps: Some(1000),
-        };
-        let local_snv = VariantRecord {
-            pos: 1002,
-            qual: 60.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 50,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![0, 30, 0],
-            vaf: compact_slice![1.0, 0.0],
-            pl: compact_slice![600, 60, 0, 600, 60, 990],
-            ps: Some(1000),
-        };
+        let span_del = VariantRecord { pos: 1000, qual: 45.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ACGTA"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![450, 0, 450, 500, 500, 990]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: true, gq: 40, dp: 30, min_dp: None, ps: Some(1000) };
+        let local_snv = VariantRecord { pos: 1002, qual: 60.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"G"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"T")], compact_slice![0, 30, 0], compact_slice![1.0, 0.0], compact_slice![600, 60, 0, 600, 60, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)], phased: true, gq: 50, dp: 30, min_dp: None, ps: Some(1000) };
         let site = UnifiedSite {
             pos: 1002,
             ref_allele: AlleleBytes::from_slice(b"G"),
@@ -7250,114 +6580,24 @@ mod tests {
         // - pos 100..104 spanning deletion in S0 + compound het SNV at 102 in S1 + 0/* in S2 + gap/missing in S3
         // - pos 200 multiallelic SNV + uncalled allele with AD > 0 + haploid call + short-uncalled span bridging
         let mut s0 = PackedWindowBuffer::new();
-        s0.variants.push(VariantRecord {
-            pos: 100,
-            qual: 85.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ACGTA"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 48,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![480, 0, 450, 500, 490, 990],
-            ps: Some(100),
-        });
+        s0.variants.push(VariantRecord { pos: 100, qual: 85.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ACGTA"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![480, 0, 450, 500, 490, 990]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: true, gq: 48, dp: 30, min_dp: None, ps: Some(100) });
         s0.ref_blocks
             .push(RefBlock::new(105, 199, 28, 50, 500, 50, 22));
-        s0.variants.push(VariantRecord {
-            pos: 200,
-            qual: 70.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T"), AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 42,
-            dp: 32,
-            min_dp: None,
-            ad: compact_slice![14, 15, 3, 0],
-            vaf: compact_slice![0.4688, 0.0938, 0.0],
-            pl: compact_slice![420, 0, 400, 380, 350, 900, 500, 480, 950, 990],
-            ps: None,
-        });
+        s0.variants.push(VariantRecord { pos: 200, qual: 70.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"C"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"T"), AlleleBytes::from_slice(b"G")], compact_slice![14, 15, 3, 0], compact_slice![0.4688, 0.0938, 0.0], compact_slice![420, 0, 400, 380, 350, 900, 500, 480, 950, 990]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 42, dp: 32, min_dp: None, ps: None });
 
         let mut s1 = PackedWindowBuffer::new();
         s1.ref_blocks
             .push(RefBlock::new(1, 99, 30, 45, 450, 45, 25));
         // Phased upstream del + phased local SNP on opposite hap -> compound het `*|1`
-        s1.variants.push(VariantRecord {
-            pos: 100,
-            qual: 80.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ACGTA"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::REF],
-            phased: true,
-            gq: 45,
-            dp: 32,
-            min_dp: None,
-            ad: compact_slice![16, 16, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![450, 0, 430, 500, 490, 990],
-            ps: Some(100),
-        });
-        s1.variants.push(VariantRecord {
-            pos: 102,
-            qual: 75.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 40,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![15, 15, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![400, 0, 420, 450, 450, 900],
-            ps: Some(100),
-        });
+        s1.variants.push(VariantRecord { pos: 100, qual: 80.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ACGTA"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![16, 16, 0], compact_slice![0.5, 0.0], compact_slice![450, 0, 430, 500, 490, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::REF], phased: true, gq: 45, dp: 32, min_dp: None, ps: Some(100) });
+        s1.variants.push(VariantRecord { pos: 102, qual: 75.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"G"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"T")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![400, 0, 420, 450, 450, 900]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: true, gq: 40, dp: 30, min_dp: None, ps: Some(100) });
         s1.ref_blocks
             .push(RefBlock::new(103, 199, 28, 45, 450, 45, 22));
-        s1.variants.push(VariantRecord {
-            pos: 200,
-            qual: 65.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 55,
-            dp: 28,
-            min_dp: None,
-            ad: compact_slice![0, 28, 0],
-            vaf: compact_slice![1.0, 0.0],
-            pl: compact_slice![700, 84, 0, 750, 90, 990],
-            ps: None,
-        });
+        s1.variants.push(VariantRecord { pos: 200, qual: 65.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"C"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![0, 28, 0], compact_slice![1.0, 0.0], compact_slice![700, 84, 0, 750, 90, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)], phased: false, gq: 55, dp: 28, min_dp: None, ps: None });
 
         // S2: 0/0 RefCall bridging pos 100 (short uncalled span) + RefBlock covering pos 102 and 200
         let mut s2 = PackedWindowBuffer::new();
-        s2.variants.push(VariantRecord {
-            pos: 100,
-            qual: 1.0,
-            filter: FilterStatus::RefCall,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::REF],
-            phased: false,
-            gq: 35,
-            dp: 25,
-            min_dp: None,
-            ad: compact_slice![25, 0, 0],
-            vaf: compact_slice![0.0, 0.0],
-            pl: compact_slice![0, 35, 350, 40, 380, 990],
-            ps: None,
-        });
+        s2.variants.push(VariantRecord { pos: 100, qual: 1.0, filter: FilterStatus::RefCall, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"G")], compact_slice![25, 0, 0], compact_slice![0.0, 0.0], compact_slice![0, 35, 350, 40, 380, 990]), gt: [GenotypeAllele::REF, GenotypeAllele::REF], phased: false, gq: 35, dp: 25, min_dp: None, ps: None });
         s2.ref_blocks
             .push(RefBlock::new(101, 250, 28, 45, 450, 45, 20));
 
@@ -7376,22 +6616,7 @@ mod tests {
             FilterStatus::Pass,
             None,
         ));
-        s3.variants.push(VariantRecord {
-            pos: 200,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
-            phased: false,
-            gq: 38,
-            dp: 20,
-            min_dp: None,
-            ad: compact_slice![0, 20, 0],
-            vaf: compact_slice![1.0, 0.0],
-            pl: compact_slice![400, 0, 990],
-            ps: None,
-        });
+        s3.variants.push(VariantRecord { pos: 200, qual: 50.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"C"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![0, 20, 0], compact_slice![1.0, 0.0], compact_slice![400, 0, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE], phased: false, gq: 38, dp: 20, min_dp: None, ps: None });
         // Wait: make haploid variant record `is_haploid()` explicit via REF_FLAG_HAPLOID? VariantRecord::is_haploid checks gt[1].is_none(), which is already true!
         let _ = REF_FLAG_HAPLOID;
 
@@ -7519,22 +6744,7 @@ mod tests {
             let mut alt = vec![b'A'];
             alt.extend(std::iter::repeat_n(b'C', i + 1));
             let mut s = PackedWindowBuffer::new();
-            s.variants.push(VariantRecord {
-                pos: 10,
-                qual: 40.0,
-                filter: FilterStatus::Pass,
-                ref_allele: AlleleBytes::from_slice(b"A"),
-                alt_alleles: compact_slice![AlleleBytes::from_slice(&alt)],
-                gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-                phased: false,
-                gq: 40,
-                dp: 30,
-                min_dp: None,
-                ad: compact_slice![15, 15, 0],
-                vaf: compact_slice![0.5, 0.0],
-                pl: compact_slice![200, 0, 250, 990, 990, 990],
-                ps: None,
-            });
+            s.variants.push(VariantRecord { pos: 10, qual: 40.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(&alt)], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![200, 0, 250, 990, 990, 990]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 40, dp: 30, min_dp: None, ps: None });
             samples.push(s);
         }
         for _ in 0..4 {
@@ -7632,67 +6842,25 @@ mod tests {
         };
 
         // 1) Diploid het deletion (0/1 at upstream pos=98: ATGC -> A), AD & VAF present.
-        let het_del = VariantRecord {
-            pos: 98,
-            qual: 35.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ATGC"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 32,
-            dp: 24,
-            min_dp: Some(20),
-            ad: compact_slice![12, 12, 0],
-            vaf: compact_slice![0.5, 0.0],
-            pl: compact_slice![180, 0, 210, 990, 990, 990],
-            ps: None,
-        };
+        let het_del = VariantRecord { pos: 98, qual: 35.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ATGC"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![12, 12, 0], compact_slice![0.5, 0.0], compact_slice![180, 0, 210, 990, 990, 990]), gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)], phased: false, gq: 32, dp: 24, min_dp: Some(20), ps: None };
         // 2) Diploid hom deletion (1/1), empty AD/VAF.
         let hom_del = VariantRecord {
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-            ad: CompactSlice::new(),
-            vaf: CompactSlice::new(),
-            pl: compact_slice![350, 25, 0, 990, 990, 990],
+            payload: VariantPayload::from_slices(
+                het_del.alt_alleles(),
+                &[],
+                &[],
+                &[350, 25, 0, 990, 990, 990],
+            ),
             ..het_del.clone()
         };
         // 3) Diploid multiallelic (1/2: alt 1 deletes pos=100, alt 2 is non-deleting SNV at pos=98).
-        let multi_del = VariantRecord {
-            pos: 98,
-            qual: 40.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ATGC"),
-            alt_alleles: compact_slice![
+        let multi_del = VariantRecord { pos: 98, qual: 40.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ATGC"), payload: VariantPayload::from_parts(compact_slice![
                 AlleleBytes::from_slice(b"A"),
                 AlleleBytes::from_slice(b"TTGC"),
-            ],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
-            phased: true,
-            gq: 28,
-            dp: 30,
-            min_dp: None,
-            ad: compact_slice![5, 10, 15, 0],
-            vaf: compact_slice![0.33, 0.50, 0.0],
-            pl: compact_slice![200, 110, 120, 40, 0, 50, 990, 990, 990, 990],
-            ps: Some(98),
-        };
+            ], compact_slice![5, 10, 15, 0], compact_slice![0.33, 0.50, 0.0], compact_slice![200, 110, 120, 40, 0, 50, 990, 990, 990, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)], phased: true, gq: 28, dp: 30, min_dp: None, ps: Some(98) };
         // 4) Haploid deletion (1), AD & VAF present.
-        let hap_del = VariantRecord {
-            pos: 98,
-            qual: 35.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ATGC"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
-            phased: false,
-            gq: 30,
-            dp: 15,
-            min_dp: None,
-            ad: compact_slice![1, 14, 0],
-            vaf: compact_slice![0.93, 0.0],
-            pl: compact_slice![250, 0, 990, 990, 990, 990],
-            ps: None,
-        };
+        let hap_del = VariantRecord { pos: 98, qual: 35.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ATGC"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![1, 14, 0], compact_slice![0.93, 0.0], compact_slice![250, 0, 990, 990, 990, 990]), gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE], phased: false, gq: 30, dp: 15, min_dp: None, ps: None };
 
         let cases = [
             (&het_del, EffectivePloidy::Diploid),
@@ -7727,40 +6895,10 @@ mod tests {
         use crate::ploidy::SampleSex;
 
         let mut s_male = PackedWindowBuffer::new();
-        s_male.variants.push(VariantRecord {
-            pos: 100,
-            qual: 45.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"ATGC"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
-            phased: false,
-            gq: 42,
-            dp: 25,
-            min_dp: None,
-            ad: compact_slice![0, 25, 0],
-            vaf: compact_slice![1.0, 0.0],
-            pl: compact_slice![300, 0],
-            ps: None,
-        });
+        s_male.variants.push(VariantRecord { pos: 100, qual: 45.0, filter: FilterStatus::Pass, ref_allele: AlleleBytes::from_slice(b"ATGC"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![0, 25, 0], compact_slice![1.0, 0.0], compact_slice![300, 0]), gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE], phased: false, gq: 42, dp: 25, min_dp: None, ps: None });
 
         let mut s_female = PackedWindowBuffer::new();
-        s_female.variants.push(VariantRecord {
-            pos: 100,
-            qual: 0.0,
-            filter: FilterStatus::NoCall,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
-            phased: false,
-            gq: 0,
-            dp: 0,
-            min_dp: None,
-            ad: CompactSlice::new(),
-            vaf: CompactSlice::new(),
-            pl: compact_slice![0, 0, 0, 0, 0, 0],
-            ps: None,
-        });
+        s_female.variants.push(VariantRecord { pos: 100, qual: 0.0, filter: FilterStatus::NoCall, ref_allele: AlleleBytes::from_slice(b"A"), payload: VariantPayload::from_parts(compact_slice![AlleleBytes::from_slice(b"G")], CompactSlice::new(), CompactSlice::new(), compact_slice![0, 0, 0, 0, 0, 0]), gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING], phased: false, gq: 0, dp: 0, min_dp: None, ps: None });
         s_female
             .ref_blocks
             .push(RefBlock::new(101, 110, 20, 30, 300, 30, 18));

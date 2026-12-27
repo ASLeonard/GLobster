@@ -716,8 +716,10 @@ impl<T: Clone + Default, const N: usize> Clone for CompactSlice<T, N> {
                 let old = *dst_len as usize;
                 let new = *src_len as usize;
                 dst_buf[..new].clone_from_slice(&src_buf[..new]);
-                for slot in &mut dst_buf[new..old] {
-                    *slot = T::default();
+                if old > new {
+                    for slot in &mut dst_buf[new..old] {
+                        *slot = T::default();
+                    }
                 }
                 *dst_len = *src_len;
             }
@@ -1063,14 +1065,6 @@ impl<T: Copy + Default, const N: usize> StackVec<T, N> {
             Self::Heap(v) => v.dedup_by_key(key),
         }
     }
-
-    #[inline]
-    pub(crate) fn into_compact<const M: usize>(self) -> CompactSlice<T, M> {
-        match self {
-            Self::Inline { len, buf } => CompactSlice::from_slice(&buf[..len]),
-            Self::Heap(v) => CompactSlice::from_vec(v),
-        }
-    }
 }
 
 impl<T: Copy + Default, const N: usize> Default for StackVec<T, N> {
@@ -1134,10 +1128,207 @@ macro_rules! compact_slice {
 
 pub type AlleleBytes = CompactSlice<u8, 22>;
 
-/// Compact representation of a DeepVariant variant site record.
+/// Heap-allocated payload for multiallelic (`>=2` ALT) or oversized-array variant records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiallelicPayload {
+    pub alt_alleles: CompactSlice<AlleleBytes, 2>,
+    pub ad: CompactSlice<u16, 10>,
+    pub vaf: CompactSlice<f32, 5>,
+    pub pl: CompactSlice<u16, 10>,
+}
+
+/// Compact `56 B` payload for [`VariantRecord`], keeping common biallelic sites (`<=1` ALT,
+/// `<=3` AD, `<=2` VAF, `<=6` PL) inline without per-field `CompactSlice` headers and spilling
+/// rare multiallelic/oversized records behind a single `Box<MultiallelicPayload>`.
+#[derive(Debug, Clone)]
+pub enum VariantPayload {
+    Biallelic {
+        alt: AlleleBytes,
+        vaf: [f32; 2],
+        pl: [u16; 6],
+        ad: [u16; 3],
+        has_alt: bool,
+        ad_len: u8,
+        vaf_len: u8,
+        pl_len: u8,
+    },
+    Multiallelic(Box<MultiallelicPayload>),
+}
+
+impl VariantPayload {
+    #[inline(always)]
+    pub fn alt_alleles(&self) -> &[AlleleBytes] {
+        match self {
+            Self::Biallelic { alt, has_alt, .. } => {
+                if *has_alt {
+                    std::slice::from_ref(alt)
+                } else {
+                    &[]
+                }
+            }
+            Self::Multiallelic(m) => m.alt_alleles.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn ad(&self) -> &[u16] {
+        match self {
+            Self::Biallelic { ad, ad_len, .. } => &ad[..*ad_len as usize],
+            Self::Multiallelic(m) => m.ad.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn vaf(&self) -> &[f32] {
+        match self {
+            Self::Biallelic { vaf, vaf_len, .. } => &vaf[..*vaf_len as usize],
+            Self::Multiallelic(m) => m.vaf.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn pl(&self) -> &[u16] {
+        match self {
+            Self::Biallelic { pl, pl_len, .. } => &pl[..*pl_len as usize],
+            Self::Multiallelic(m) => m.pl.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn from_parts(
+        alt_alleles: CompactSlice<AlleleBytes, 1>,
+        ad: CompactSlice<u16, 10>,
+        vaf: CompactSlice<f32, 5>,
+        pl: CompactSlice<u16, 10>,
+    ) -> Self {
+        if alt_alleles.len() <= 1 && ad.len() <= 3 && vaf.len() <= 2 && pl.len() <= 6 {
+            let mut it = alt_alleles.into_iter();
+            let (alt, has_alt) = match it.next() {
+                Some(a) => (a, true),
+                None => (AlleleBytes::new(), false),
+            };
+            let mut ad_buf = [0u16; 3];
+            let ad_slice = ad.as_slice();
+            ad_buf[..ad_slice.len()].copy_from_slice(ad_slice);
+            let mut vaf_buf = [0.0f32; 2];
+            let vaf_slice = vaf.as_slice();
+            vaf_buf[..vaf_slice.len()].copy_from_slice(vaf_slice);
+            let mut pl_buf = [0u16; 6];
+            let pl_slice = pl.as_slice();
+            pl_buf[..pl_slice.len()].copy_from_slice(pl_slice);
+            Self::Biallelic {
+                alt,
+                vaf: vaf_buf,
+                pl: pl_buf,
+                ad: ad_buf,
+                has_alt,
+                ad_len: ad_slice.len() as u8,
+                vaf_len: vaf_slice.len() as u8,
+                pl_len: pl_slice.len() as u8,
+            }
+        } else {
+            let alts = CompactSlice::from_iter(alt_alleles);
+            Self::Multiallelic(Box::new(MultiallelicPayload {
+                alt_alleles: alts,
+                ad,
+                vaf,
+                pl,
+            }))
+        }
+    }
+
+    #[inline]
+    pub fn from_parts_slices(
+        alt_alleles: CompactSlice<AlleleBytes, 1>,
+        ad: &[u16],
+        vaf: &[f32],
+        pl: &[u16],
+    ) -> Self {
+        if alt_alleles.len() <= 1 && ad.len() <= 3 && vaf.len() <= 2 && pl.len() <= 6 {
+            let mut it = alt_alleles.into_iter();
+            let (alt, has_alt) = match it.next() {
+                Some(a) => (a, true),
+                None => (AlleleBytes::new(), false),
+            };
+            let mut ad_buf = [0u16; 3];
+            ad_buf[..ad.len()].copy_from_slice(ad);
+            let mut vaf_buf = [0.0f32; 2];
+            vaf_buf[..vaf.len()].copy_from_slice(vaf);
+            let mut pl_buf = [0u16; 6];
+            pl_buf[..pl.len()].copy_from_slice(pl);
+            Self::Biallelic {
+                alt,
+                vaf: vaf_buf,
+                pl: pl_buf,
+                ad: ad_buf,
+                has_alt,
+                ad_len: ad.len() as u8,
+                vaf_len: vaf.len() as u8,
+                pl_len: pl.len() as u8,
+            }
+        } else {
+            Self::Multiallelic(Box::new(MultiallelicPayload {
+                alt_alleles: CompactSlice::from_iter(alt_alleles),
+                ad: CompactSlice::from_slice(ad),
+                vaf: CompactSlice::from_slice(vaf),
+                pl: CompactSlice::from_slice(pl),
+            }))
+        }
+    }
+
+    #[inline]
+    pub fn from_slices(
+        alt_alleles: &[AlleleBytes],
+        ad: &[u16],
+        vaf: &[f32],
+        pl: &[u16],
+    ) -> Self {
+        if alt_alleles.len() <= 1 && ad.len() <= 3 && vaf.len() <= 2 && pl.len() <= 6 {
+            let (alt, has_alt) = match alt_alleles.first() {
+                Some(a) => (a.clone(), true),
+                None => (AlleleBytes::new(), false),
+            };
+            let mut ad_buf = [0u16; 3];
+            ad_buf[..ad.len()].copy_from_slice(ad);
+            let mut vaf_buf = [0.0f32; 2];
+            vaf_buf[..vaf.len()].copy_from_slice(vaf);
+            let mut pl_buf = [0u16; 6];
+            pl_buf[..pl.len()].copy_from_slice(pl);
+            Self::Biallelic {
+                alt,
+                vaf: vaf_buf,
+                pl: pl_buf,
+                ad: ad_buf,
+                has_alt,
+                ad_len: ad.len() as u8,
+                vaf_len: vaf.len() as u8,
+                pl_len: pl.len() as u8,
+            }
+        } else {
+            Self::Multiallelic(Box::new(MultiallelicPayload {
+                alt_alleles: CompactSlice::from_slice(alt_alleles),
+                ad: CompactSlice::from_slice(ad),
+                vaf: CompactSlice::from_slice(vaf),
+                pl: CompactSlice::from_slice(pl),
+            }))
+        }
+    }
+}
+
+impl PartialEq for VariantPayload {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.alt_alleles() == other.alt_alleles()
+            && self.ad() == other.ad()
+            && self.vaf() == other.vaf()
+            && self.pl() == other.pl()
+    }
+}
+
+/// Compact `112 B` representation of a DeepVariant variant site record.
 ///
-/// Uses zero-dependency safe `CompactSlice` inline storage (`22 bp` alleles,
-/// `10` `AD`/`PL` entries, `5` `VAF` entries) inside `160 B`.
+/// Stores common biallelic `ALT`/`AD`/`VAF`/`PL` inline inside `VariantPayload::Biallelic`
+/// (`56 B`) and boxes rare multiallelic/oversized payloads (`-30%` struct size vs `160 B`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariantRecord {
     /// 1-based genomic coordinate.
@@ -1148,8 +1339,8 @@ pub struct VariantRecord {
     pub filter: FilterStatus,
     /// Reference allele bases.
     pub ref_allele: AlleleBytes,
-    /// Concrete alternate alleles (excluding the implicit trailing `<*>` symbolic allele).
-    pub alt_alleles: CompactSlice<AlleleBytes, 1>,
+    /// Inline biallelic or boxed multiallelic payload (`ALT`, `AD`, `VAF`, `PL`).
+    pub payload: VariantPayload,
     /// Called diploid genotype alleles (`0` = REF, `1..=m` = concrete ALT).
     pub gt: [GenotypeAllele; 2],
     /// Whether the genotype separator was phased (`|`).
@@ -1160,21 +1351,35 @@ pub struct VariantRecord {
     pub dp: u16,
     /// Minimum read depth at site (`FORMAT/MIN_DP`), if present.
     pub min_dp: Option<u16>,
-    /// Allelic depths (`FORMAT/AD`).
-    pub ad: CompactSlice<u16, 10>,
-    /// Variant allele frequencies (`FORMAT/VAF`).
-    pub vaf: CompactSlice<f32, 5>,
-    /// Phred-scaled genotype likelihoods (`FORMAT/PL`), including the trailing `<*>` allele.
-    pub pl: CompactSlice<u16, 10>,
     /// Phase set identifier (`FORMAT/PS`), if present.
     pub ps: Option<u32>,
 }
 
 impl VariantRecord {
+    #[inline(always)]
+    pub fn alt_alleles(&self) -> &[AlleleBytes] {
+        self.payload.alt_alleles()
+    }
+
+    #[inline(always)]
+    pub fn ad(&self) -> &[u16] {
+        self.payload.ad()
+    }
+
+    #[inline(always)]
+    pub fn vaf(&self) -> &[f32] {
+        self.payload.vaf()
+    }
+
+    #[inline(always)]
+    pub fn pl(&self) -> &[u16] {
+        self.payload.pl()
+    }
+
     /// Total number of alleles in the original gVCF record, including `REF`, concrete `ALT`s, and `<*>`.
     #[inline]
     pub fn total_gvcf_alleles(&self) -> usize {
-        1 + self.alt_alleles.len() + 1
+        1 + self.alt_alleles().len() + 1
     }
 
     /// Inclusive 1-based end coordinate of this variant's reference span.
@@ -1246,7 +1451,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<CompactSlice<u16, 10>>(), 24);
         assert_eq!(std::mem::size_of::<CompactSlice<f32, 5>>(), 24);
         assert_eq!(std::mem::size_of::<CompactSlice<AlleleBytes, 1>>(), 32);
-        assert_eq!(std::mem::size_of::<VariantRecord>(), 160);
+        assert_eq!(std::mem::size_of::<VariantPayload>(), 56);
+        assert_eq!(std::mem::size_of::<VariantRecord>(), 112);
 
         use std::collections::hash_map::DefaultHasher;
         let hash_of = |a: &AlleleBytes| {
