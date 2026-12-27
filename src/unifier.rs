@@ -4,7 +4,7 @@ use crate::pl::{
 };
 use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, EffectivePloidy};
 use crate::schema::{
-    AlleleBytes, CompactSlice, CompactVec, FilterStatus, PackedWindowBuffer, VariantRecord,
+    AlleleBytes, CompactSlice, CompactVec, FilterStatus, PackedWindowBuffer, VariantView,
 };
 use std::cell::RefCell;
 
@@ -116,7 +116,7 @@ pub fn homopolymer_indel_base(ref_bytes: &[u8], alt_bytes: &[u8]) -> Option<u8> 
 /// Returns true if a `VariantRecord` qualifies to trigger a cohort variant site and contribute
 /// concrete `ALT` alleles (i.e., either `FILTER=PASS` or at least one called non-reference allele).
 #[inline]
-pub fn is_qualifying_variant(var: &VariantRecord) -> bool {
+pub fn is_qualifying_variant(var: VariantView<'_>) -> bool {
     if var.filter == FilterStatus::Pass {
         return true;
     }
@@ -129,7 +129,7 @@ pub fn is_qualifying_variant(var: &VariantRecord) -> bool {
 /// is called in `var.gt` under the sample's `eff_ploidy` at this site.
 #[inline]
 pub fn is_local_allele_called(
-    var: &VariantRecord,
+    var: VariantView<'_>,
     local_idx: usize,
     eff_ploidy: EffectivePloidy,
 ) -> bool {
@@ -157,7 +157,7 @@ pub fn is_local_allele_called(
 /// allele under `eff_ploidy` that deletes the reference base at `target_pos` (`*`).
 #[inline]
 pub fn has_called_spanning_deletion(
-    var: &VariantRecord,
+    var: VariantView<'_>,
     target_pos: u32,
     eff_ploidy: EffectivePloidy,
 ) -> bool {
@@ -409,8 +409,8 @@ pub fn unify_window_sites_with_carriers(
             let records = &flat_records[group_start..group_end];
             group_start = group_end;
 
-            let record_ref = |r: &CandidateRecord| -> &VariantRecord {
-                &sample_windows[r.s_idx as usize].variants[r.v_idx as usize]
+            let record_ref = |r: &CandidateRecord| -> VariantView<'_> {
+                sample_windows[r.s_idx as usize].variants.at(r.v_idx as usize)
             };
 
             // 1. Find the longest REF allele and max QUAL across qualifying records at `pos`
@@ -549,7 +549,7 @@ pub fn unify_window_sites_with_carriers(
         if !multi_base_records.is_empty() && num_sites > 0 {
             let mut span_del_hits: Vec<(u32, u32, u32)> = Vec::new();
             for &(s_idx, v_idx) in multi_base_records.iter() {
-                let var = &sample_windows[s_idx].variants[v_idx];
+                let var = sample_windows[s_idx].variants.at(v_idx);
                 let var_end = var.end_pos();
                 let first_idx = unified_sites.partition_point(|s| s.pos <= var.pos);
                 for (offset, site) in unified_sites[first_idx..].iter_mut().enumerate() {
@@ -649,7 +649,7 @@ pub fn unify_window_sites_with_carriers(
 mod tests {
     use super::*;
     use crate::compact_slice;
-    use crate::schema::GenotypeAllele;
+    use crate::schema::{GenotypeAllele, VariantRecord};
 
     fn make_var(
         pos: u32,

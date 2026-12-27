@@ -9,7 +9,7 @@ use crate::pl::{
 use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, EffectivePloidy, PloidyConfig};
 use crate::schema::{
     AlleleBytes, CompactSlice, CompactVec, FilterStatus, GenotypeAllele, PackedWindowBuffer,
-    RefBlock, StackVec, VariantRecord,
+    RefBlock, StackVec, VariantArena, VariantView,
 };
 use crate::unifier::{
     UnifiedSite, UnifiedWindow, has_called_spanning_deletion, is_local_allele_called,
@@ -1656,7 +1656,7 @@ pub trait FormatAggregator: Sync {
     fn fill_from_variant_record_with_ploidy(
         &self,
         site: &UnifiedSite,
-        var: &VariantRecord,
+        var: VariantView<'_>,
         ploidy: EffectivePloidy,
         call: &mut SampleGenotypeCall,
     );
@@ -1679,7 +1679,7 @@ pub trait FormatAggregator: Sync {
     fn fill_from_spanning_variant_with_ploidy(
         &self,
         site: &UnifiedSite,
-        span_var: &VariantRecord,
+        span_var: VariantView<'_>,
         ploidy: EffectivePloidy,
         call: &mut SampleGenotypeCall,
     ) {
@@ -1689,7 +1689,7 @@ pub trait FormatAggregator: Sync {
     fn fill_from_variant_record_local_with_ploidy(
         &self,
         site: &UnifiedSite,
-        var: &VariantRecord,
+        var: VariantView<'_>,
         ploidy: EffectivePloidy,
         call: &mut SampleGenotypeCall,
     ) {
@@ -1727,7 +1727,7 @@ pub trait FormatAggregator: Sync {
     fn fill_from_spanning_variant_local_with_ploidy(
         &self,
         site: &UnifiedSite,
-        span_var: &VariantRecord,
+        span_var: VariantView<'_>,
         ploidy: EffectivePloidy,
         call: &mut SampleGenotypeCall,
     ) {
@@ -1952,7 +1952,7 @@ fn canonicalize_gt_and_ps(
 
 #[inline]
 fn compute_variant_rnc(
-    var: &VariantRecord,
+    var: VariantView<'_>,
     remapped_gt: [GenotypeAllele; 2],
     ploidy: EffectivePloidy,
     unmapped_reason: NoCallReason,
@@ -2017,7 +2017,7 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
     fn fill_from_variant_record_with_ploidy(
         &self,
         site: &UnifiedSite,
-        var: &VariantRecord,
+        var: VariantView<'_>,
         ploidy: EffectivePloidy,
         call: &mut SampleGenotypeCall,
     ) {
@@ -2189,7 +2189,7 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
     fn fill_from_variant_record_local_with_ploidy(
         &self,
         site: &UnifiedSite,
-        var: &VariantRecord,
+        var: VariantView<'_>,
         ploidy: EffectivePloidy,
         call: &mut SampleGenotypeCall,
     ) {
@@ -2351,7 +2351,7 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
     fn fill_from_spanning_variant_local_with_ploidy(
         &self,
         site: &UnifiedSite,
-        span_var: &VariantRecord,
+        span_var: VariantView<'_>,
         ploidy: EffectivePloidy,
         call: &mut SampleGenotypeCall,
     ) {
@@ -2451,7 +2451,7 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
     fn fill_from_spanning_variant_with_ploidy(
         &self,
         site: &UnifiedSite,
-        span_var: &VariantRecord,
+        span_var: VariantView<'_>,
         ploidy: EffectivePloidy,
         call: &mut SampleGenotypeCall,
     ) {
@@ -2554,10 +2554,11 @@ pub(crate) fn record_site_evidence(
 pub(crate) fn reconcile_short_uncalled_span(
     call: &mut SampleGenotypeCall,
     site: &UnifiedSite,
-    var: &VariantRecord,
+    var: VariantView<'_>,
     ploidy: EffectivePloidy,
     ref_blocks_tail: &[RefBlock],
-    variants_tail: &[VariantRecord],
+    variants: &VariantArena,
+    var_start_idx: usize,
     window_end: u32,
     local_alleles: bool,
     is_pvcf_synthesized: bool,
@@ -2568,7 +2569,8 @@ pub(crate) fn reconcile_short_uncalled_span(
 
     let agg_block = aggregate_ref_blocks_with_variants_scoped(
         ref_blocks_tail,
-        variants_tail,
+        variants,
+        var_start_idx,
         site.pos,
         site.end_pos().min(window_end),
         is_pvcf_synthesized,
@@ -2707,8 +2709,8 @@ pub(crate) fn reconcile_short_uncalled_span(
 pub(crate) fn merge_compound_het_spanning_del(
     call: &mut SampleGenotypeCall,
     site: &UnifiedSite,
-    var: &VariantRecord,
-    span_var: &VariantRecord,
+    var: VariantView<'_>,
+    span_var: VariantView<'_>,
     span_ploidy: EffectivePloidy,
     ploidy: EffectivePloidy,
     local_alleles: bool,
@@ -3205,7 +3207,7 @@ fn record_sample_call_into_merged(
 #[allow(clippy::too_many_arguments)]
 fn apply_active_spanning_deletion<A: FormatAggregator>(
     site: &UnifiedSite,
-    span_var: &VariantRecord,
+    span_var: VariantView<'_>,
     span_ploidy: EffectivePloidy,
     filter_config: &FilterConfig,
     aggregator: &A,
@@ -3249,7 +3251,7 @@ fn genotype_sample_call_into<A: FormatAggregator>(
     evidence: &mut (bool, bool, u32),
     rich_accum: Option<&mut RichInfoAccum>,
     call: &mut SampleGenotypeCall,
-    variants: &[VariantRecord],
+    variants: &VariantArena,
     ref_blocks: &[RefBlock],
     var_cursor: usize,
     var_overlap_cursor: usize,
@@ -3261,15 +3263,15 @@ fn genotype_sample_call_into<A: FormatAggregator>(
     k: usize,
     window_end: u32,
     contig_ploidy: Option<&ContigPloidyContext>,
-    active_span_del: Option<(&VariantRecord, EffectivePloidy)>,
+    active_span_del: Option<(VariantView<'_>, EffectivePloidy)>,
     is_pvcf_synthesized: bool,
     filter_config: &FilterConfig,
     aggregator: &A,
 ) {
     let local_alleles = filter_config.local_alleles;
     let mut pending_evidence: Option<(FilterStatus, EffectivePloidy)> = None;
-    let ploidy = if var_cursor < variants.len() && variants[var_cursor].pos == site_pos {
-        let var = &variants[var_cursor];
+    let ploidy = if var_cursor < variants.len() && variants.at(var_cursor).pos == site_pos {
+        let var = variants.at(var_cursor);
         let ploidy =
             resolve_effective_ploidy(contig_ploidy, s_idx, site_pos, site_end, var.is_haploid());
         let var_has_called_alt = (0..var.alt_count())
@@ -3305,7 +3307,8 @@ fn genotype_sample_call_into<A: FormatAggregator>(
                     var,
                     ploidy,
                     &ref_blocks[ref_cursor..],
-                    &variants[var_overlap_cursor..],
+                    variants,
+                    var_overlap_cursor,
                     window_end,
                     local_alleles,
                     is_pvcf_synthesized,
@@ -3340,7 +3343,8 @@ fn genotype_sample_call_into<A: FormatAggregator>(
         span_ploidy
     } else if let Some(agg_block) = aggregate_ref_blocks_with_variants_scoped(
         &ref_blocks[ref_cursor..],
-        &variants[var_overlap_cursor..],
+        variants,
+        var_overlap_cursor,
         site_pos,
         span_end,
         is_pvcf_synthesized,
@@ -3448,7 +3452,7 @@ fn try_fill_fast_ref_run(
 fn genotype_single_sample_at_site<A: FormatAggregator>(
     slot: &mut TileSlot,
     call: &mut SampleGenotypeCall,
-    variants: &[VariantRecord],
+    variants: &VariantArena,
     ref_blocks: &[RefBlock],
     cur: &mut SampleSweepCursor,
     s_idx: usize,
@@ -3458,14 +3462,14 @@ fn genotype_single_sample_at_site<A: FormatAggregator>(
     k: usize,
     window_end: u32,
     contig_ploidy: Option<&ContigPloidyContext>,
-    active_span_del: Option<(&VariantRecord, EffectivePloidy)>,
+    active_span_del: Option<(VariantView<'_>, EffectivePloidy)>,
     allow_fast_ref: bool,
     is_pvcf_synthesized: bool,
     filter_config: &FilterConfig,
     aggregator: &A,
 ) {
     let needs_rich = filter_config.extra_info.needs_sample_loop();
-    let has_var_at_site = cur.var_cursor < variants.len() && variants[cur.var_cursor].pos == site_pos;
+    let has_var_at_site = cur.var_cursor < variants.len() && variants.at(cur.var_cursor).pos == site_pos;
     if !has_var_at_site && active_span_del.is_none() {
         let no_var_overlap = cur.var_overlap_cursor == cur.var_cursor
             && variants
@@ -3567,11 +3571,11 @@ where
                 let mut var_overlap_cursor = if max_span == 0 {
                     var_cursor
                 } else {
-                    variants[..var_cursor]
+                    variants.headers()[..var_cursor]
                         .partition_point(|v| v.pos < first_pos.saturating_sub(max_span))
                 };
                 while var_overlap_cursor < var_cursor
-                    && variants[var_overlap_cursor].end_pos() < first_pos
+                    && variants.at(var_overlap_cursor).end_pos() < first_pos
                 {
                     var_overlap_cursor += 1;
                 }
@@ -3596,11 +3600,11 @@ where
                 let mut var_overlap_cursor = if max_span == 0 {
                     var_cursor
                 } else {
-                    variants[..var_cursor]
+                    variants.headers()[..var_cursor]
                         .partition_point(|v| v.pos < first_pos.saturating_sub(max_span))
                 };
                 while var_overlap_cursor < var_cursor
-                    && variants[var_overlap_cursor].end_pos() < first_pos
+                    && variants.at(var_overlap_cursor).end_pos() < first_pos
                 {
                     var_overlap_cursor += 1;
                 }
@@ -3654,19 +3658,19 @@ where
                 let variants = &sample_buf.variants;
                 let ref_blocks = &sample_buf.ref_blocks;
 
-                while cur.var_cursor < variants.len() && variants[cur.var_cursor].pos < tile_start_pos
+                while cur.var_cursor < variants.len() && variants.at(cur.var_cursor).pos < tile_start_pos
                 {
                     cur.var_cursor += 1;
                 }
                 while cur.var_overlap_cursor < cur.var_cursor
-                    && variants[cur.var_overlap_cursor].end_pos() < tile_start_pos
+                    && variants.at(cur.var_overlap_cursor).end_pos() < tile_start_pos
                 {
                     cur.var_overlap_cursor += 1;
                 }
 
                 let no_vars_in_tile = cur.var_overlap_cursor == cur.var_cursor
                     && (cur.var_cursor >= variants.len()
-                        || variants[cur.var_cursor].pos > tile_max_end);
+                        || variants.at(cur.var_cursor).pos > tile_max_end);
 
                 if no_vars_in_tile && allow_fast_ref {
                     let mut t = 0usize;
@@ -3796,7 +3800,7 @@ where
                                     .binary_search_by_key(&(s_idx as u32), |c| c.sample_idx)
                                     .ok()
                                     .map(|found| {
-                                        let v = &variants[span_slice[found].var_idx as usize];
+                                        let v = variants.at(span_slice[found].var_idx as usize);
                                         let v_ploidy = resolve_effective_ploidy(
                                             contig_ploidy,
                                             s_idx,
@@ -3807,8 +3811,9 @@ where
                                         (v, v_ploidy)
                                     })
                             } else {
-                                let mut found: Option<(&VariantRecord, EffectivePloidy)> = None;
-                                for v in &variants[cur.var_overlap_cursor..cur.var_cursor] {
+                                let mut found: Option<(VariantView<'_>, EffectivePloidy)> = None;
+                                for vi in cur.var_overlap_cursor..cur.var_cursor {
+                                    let v = variants.at(vi);
                                     if v.end_pos() >= site_pos {
                                         let v_ploidy = resolve_effective_ploidy(
                                             contig_ploidy,
@@ -3967,17 +3972,17 @@ pub(crate) fn resolve_effective_ploidy(
 /// to `site_pos`.
 #[inline]
 pub(crate) fn advance_sample_cursors(
-    variants: &[VariantRecord],
+    variants: &VariantArena,
     ref_blocks: &[RefBlock],
     var_cursor: &mut usize,
     var_overlap_cursor: &mut usize,
     ref_cursor: &mut usize,
     site_pos: u32,
 ) {
-    while *var_cursor < variants.len() && variants[*var_cursor].pos < site_pos {
+    while *var_cursor < variants.len() && variants.at(*var_cursor).pos < site_pos {
         *var_cursor += 1;
     }
-    while *var_overlap_cursor < *var_cursor && variants[*var_overlap_cursor].end_pos() < site_pos {
+    while *var_overlap_cursor < *var_cursor && variants.at(*var_overlap_cursor).end_pos() < site_pos {
         *var_overlap_cursor += 1;
     }
     while *ref_cursor < ref_blocks.len() && ref_blocks[*ref_cursor].end < site_pos {
@@ -4011,8 +4016,9 @@ pub(crate) fn genotype_sample_with_cursors<A: FormatAggregator>(
     // Check if any upstream variant (`pos < site_pos && end_pos >= site_pos`) has a called
     // deletion overlapping `site_pos` (emitted as `*` when `spanning_deletions` is enabled, or
     // masked to missing with `RNC=-` when `--no-spanning-deletions` is set).
-    let mut active_span_del: Option<(&VariantRecord, EffectivePloidy)> = None;
-    for v in &variants[var_overlap_cursor..var_cursor] {
+    let mut active_span_del: Option<(VariantView<'_>, EffectivePloidy)> = None;
+    for vi in var_overlap_cursor..var_cursor {
+        let v = variants.at(vi);
         if v.end_pos() >= site_pos {
             let v_ploidy =
                 resolve_effective_ploidy(ploidy_context, s_idx, site_pos, site_end, v.is_haploid());
@@ -4227,7 +4233,7 @@ pub fn genotype_window_with_config<A: FormatAggregator>(
 mod tests {
     use crate::schema::CompactSlice;
     use super::*;
-    use crate::schema::{AlleleBytes, FilterStatus, VariantStorage};
+    use crate::schema::{AlleleBytes, FilterStatus, VariantRecord, VariantStorage};
     use crate::compact_slice;
 
     #[test]
@@ -4826,8 +4832,8 @@ mod tests {
         merge_compound_het_spanning_del(
             &mut comp_concrete_call,
             &multi_site,
-            &s0.variants[1],
-            &s0.variants[0],
+            s0.variants.at(1),
+            s0.variants.at(0),
             EffectivePloidy::Diploid,
             EffectivePloidy::Diploid,
             false,
@@ -4857,8 +4863,8 @@ mod tests {
         merge_compound_het_spanning_del(
             &mut hom_call,
             &m1.site,
-            &s0.variants[1],
-            &s0.variants[0],
+            s0.variants.at(1),
+            s0.variants.at(0),
             EffectivePloidy::Diploid,
             EffectivePloidy::Diploid,
             false,
@@ -4873,8 +4879,8 @@ mod tests {
         merge_compound_het_spanning_del(
             &mut hom_phased,
             &m1.site,
-            &s0.variants[1],
-            &s0.variants[0],
+            s0.variants.at(1),
+            s0.variants.at(0),
             EffectivePloidy::Diploid,
             EffectivePloidy::Diploid,
             false,
@@ -4899,7 +4905,7 @@ mod tests {
             fn fill_from_variant_record_with_ploidy(
                 &self,
                 site: &UnifiedSite,
-                var: &VariantRecord,
+                var: VariantView<'_>,
                 ploidy: EffectivePloidy,
                 call: &mut SampleGenotypeCall,
             ) {
@@ -4927,7 +4933,7 @@ mod tests {
             fn fill_from_spanning_variant_with_ploidy(
                 &self,
                 site: &UnifiedSite,
-                span_var: &VariantRecord,
+                span_var: VariantView<'_>,
                 ploidy: EffectivePloidy,
                 call: &mut SampleGenotypeCall,
             ) {
@@ -5759,10 +5765,12 @@ mod tests {
             40,
             FilterStatus::Pass,
         );
+        let mut lost_arena = VariantArena::new();
+        lost_arena.push(var_lost);
         let mut lost_call = SampleGenotypeCall::default();
         agg.fill_from_variant_record_with_ploidy(
             &site,
-            &var_lost,
+            lost_arena.at(0),
             EffectivePloidy::Diploid,
             &mut lost_call,
         );
@@ -5781,10 +5789,11 @@ mod tests {
             40,
             FilterStatus::Pass,
         );
+        lost_arena.push(var_conflict);
         let mut conflict_call = SampleGenotypeCall::default();
         agg.fill_from_variant_record_with_ploidy(
             &site,
-            &var_conflict,
+            lost_arena.at(1),
             EffectivePloidy::Haploid,
             &mut conflict_call,
         );
@@ -5803,10 +5812,11 @@ mod tests {
             45,
             FilterStatus::Pass,
         );
+        lost_arena.push(span_del);
         let mut span_call = SampleGenotypeCall::default();
         agg.fill_from_spanning_variant_with_ploidy(
             &site,
-            &span_del,
+            lost_arena.at(2),
             EffectivePloidy::Diploid,
             &mut span_call,
         );
@@ -6212,11 +6222,14 @@ mod tests {
             rnc: [NoCallReason::None; 2],
         };
         let pl_before = already_star_call.pl.clone();
+        let mut ch_arena = VariantArena::new();
+        ch_arena.push_ref(&local_var);
+        ch_arena.push_ref(&het_del_span);
         merge_compound_het_spanning_del(
             &mut already_star_call,
             &site,
-            &local_var,
-            &het_del_span,
+            ch_arena.at(0),
+            ch_arena.at(1),
             EffectivePloidy::Diploid,
             EffectivePloidy::Diploid,
             false,
@@ -6247,11 +6260,12 @@ mod tests {
             ps: Some(500),
             rnc: [NoCallReason::None; 2],
         };
+        ch_arena.push(multiallelic_phased_span);
         merge_compound_het_spanning_del(
             &mut trans_call,
             &site,
-            &local_var,
-            &multiallelic_phased_span,
+            ch_arena.at(0),
+            ch_arena.at(2),
             EffectivePloidy::Diploid,
             EffectivePloidy::Diploid,
             false,
@@ -6279,11 +6293,12 @@ mod tests {
             ps: Some(500),
             rnc: [NoCallReason::None; 2],
         };
+        ch_arena.push(cis_span);
         merge_compound_het_spanning_del(
             &mut cis_call,
             &site,
-            &local_var,
-            &cis_span,
+            ch_arena.at(0),
+            ch_arena.at(3),
             EffectivePloidy::Diploid,
             EffectivePloidy::Diploid,
             false,
@@ -6302,7 +6317,7 @@ mod tests {
         let mut dad_het = PackedWindowBuffer::new();
         dad_het.variants.push(VariantRecord::from_parts(1000, 45.0, FilterStatus::Pass, AlleleBytes::from_slice(b"ACGTA"), compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![450, 0, 450, 500, 500, 990], [GenotypeAllele::REF, GenotypeAllele::allele(1)], false, 40, 30, Some(24), None));
         let mut dad_hom = PackedWindowBuffer::new();
-        let dad_het_var = &dad_het.variants[0];
+        let dad_het_var = dad_het.variants.at(0);
         let dad_alts: Vec<AlleleBytes> = dad_het_var.iter_alts().map(AlleleBytes::from_bytes).collect();
         dad_hom.variants.push(VariantRecord::from_storage(
             dad_het_var.pos,
@@ -6324,10 +6339,10 @@ mod tests {
         ));
         let mut mom_snv = PackedWindowBuffer::new();
         mom_snv.variants.push(VariantRecord::from_parts(1002, 60.0, FilterStatus::Pass, AlleleBytes::from_slice(b"G"), compact_slice![AlleleBytes::from_slice(b"T")], compact_slice![0, 30, 0], compact_slice![1.0, 0.0], compact_slice![600, 60, 0, 600, 60, 990], [GenotypeAllele::allele(1), GenotypeAllele::allele(1)], false, 50, 30, None, None));
-        let mom_snv_var = &mom_snv.variants[0];
+        let mom_snv_var = mom_snv.variants.at(0);
         let mom_alts: Vec<AlleleBytes> = mom_snv_var.iter_alts().map(AlleleBytes::from_bytes).collect();
         let mut kid_comp = dad_het.clone();
-        kid_comp.variants.push(mom_snv_var.clone());
+        kid_comp.variants.push_view(mom_snv_var);
         let mut del_plus_het = dad_het.clone();
         del_plus_het.variants.push(VariantRecord::from_storage(
             mom_snv_var.pos,
@@ -6472,11 +6487,14 @@ mod tests {
             pl: vec![600, 60, 0],
             ..dense.clone()
         };
+        let mut t_arena = VariantArena::new();
+        t_arena.push_ref(&local_snv);
+        t_arena.push_ref(&span_del);
         merge_compound_het_spanning_del(
-            &mut dense, &site, &local_snv, &span_del, EffectivePloidy::Diploid, EffectivePloidy::Diploid, false,
+            &mut dense, &site, t_arena.at(0), t_arena.at(1), EffectivePloidy::Diploid, EffectivePloidy::Diploid, false,
         );
         merge_compound_het_spanning_del(
-            &mut local, &site, &local_snv, &span_del, EffectivePloidy::Diploid, EffectivePloidy::Diploid, true,
+            &mut local, &site, t_arena.at(0), t_arena.at(1), EffectivePloidy::Diploid, EffectivePloidy::Diploid, true,
         );
         assert_eq!(dense.gt, [GenotypeAllele::allele(1), GenotypeAllele::allele(2)]);
         assert!(dense.phased);
@@ -6508,7 +6526,7 @@ mod tests {
             ..dense.clone()
         };
         merge_compound_het_spanning_del(
-            &mut star_first_local, &star_first_site, &local_snv, &span_del, EffectivePloidy::Diploid, EffectivePloidy::Diploid, true,
+            &mut star_first_local, &star_first_site, t_arena.at(0), t_arena.at(1), EffectivePloidy::Diploid, EffectivePloidy::Diploid, true,
         );
         assert_eq!(star_first_local.gt, [GenotypeAllele::allele(1), GenotypeAllele::allele(2)]);
         assert_eq!(star_first_local.laa.as_slice(), &[1, 2]);
@@ -6524,8 +6542,10 @@ mod tests {
                 pl: vec![400, 40, 0, 990, 990, 990],
                 ..SampleGenotypeCall::default()
             };
+            let mut bad_arena = VariantArena::new();
+            bad_arena.push(bad_span);
             merge_compound_het_spanning_del(
-                &mut unchanged, &site, &local_snv, &bad_span, EffectivePloidy::Diploid, EffectivePloidy::Diploid, false,
+                &mut unchanged, &site, t_arena.at(0), bad_arena.at(0), EffectivePloidy::Diploid, EffectivePloidy::Diploid, false,
             );
             assert_eq!(unchanged.gt, [GenotypeAllele::allele(1), GenotypeAllele::allele(1)]);
         }
@@ -6542,7 +6562,7 @@ mod tests {
         m_snv.set_ps(None);
         mom_snv.variants.push(m_snv);
         let mut kid_comp = dad_het.clone();
-        kid_comp.variants.push(mom_snv.variants[0].clone());
+        kid_comp.variants.push_view(mom_snv.variants.at(0));
         let trio = vec![dad_het, mom_snv, kid_comp];
         for local_alleles in [false, true] {
             let recs = genotype_window_with_config(
@@ -6575,7 +6595,7 @@ mod tests {
             fn fill_from_variant_record_with_ploidy(
                 &self,
                 site: &UnifiedSite,
-                var: &VariantRecord,
+                var: VariantView<'_>,
                 ploidy: EffectivePloidy,
                 call: &mut SampleGenotypeCall,
             ) {
@@ -6603,7 +6623,7 @@ mod tests {
             fn fill_from_spanning_variant_with_ploidy(
                 &self,
                 site: &UnifiedSite,
-                span_var: &VariantRecord,
+                span_var: VariantView<'_>,
                 ploidy: EffectivePloidy,
                 call: &mut SampleGenotypeCall,
             ) {
@@ -6910,11 +6930,16 @@ mod tests {
         // 4) Haploid deletion (1), AD & VAF present.
         let hap_del = VariantRecord::from_parts(98, 35.0, FilterStatus::Pass, AlleleBytes::from_slice(b"ATGC"), compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![1, 14, 0], compact_slice![0.93, 0.0], compact_slice![250, 0, 990, 990, 990, 990], [GenotypeAllele::allele(1), GenotypeAllele::NONE], false, 30, 15, None, None);
 
+        let mut del_arena = VariantArena::new();
+        del_arena.push(het_del);
+        del_arena.push(hom_del);
+        del_arena.push(multi_del);
+        del_arena.push(hap_del);
         let cases = [
-            (&het_del, EffectivePloidy::Diploid),
-            (&hom_del, EffectivePloidy::Diploid),
-            (&multi_del, EffectivePloidy::Diploid),
-            (&hap_del, EffectivePloidy::Haploid),
+            (del_arena.at(0), EffectivePloidy::Diploid),
+            (del_arena.at(1), EffectivePloidy::Diploid),
+            (del_arena.at(2), EffectivePloidy::Diploid),
+            (del_arena.at(3), EffectivePloidy::Haploid),
         ];
 
         for site in [&site_2, &site_300] {

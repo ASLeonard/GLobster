@@ -2680,8 +2680,8 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
                 site_pos,
             );
 
-            if var_cursor < variants.len() && variants[var_cursor].pos == site_pos {
-                let var = &variants[var_cursor];
+            if var_cursor < variants.len() && variants.at(var_cursor).pos == site_pos {
+                let var = variants.at(var_cursor);
                 let eff_ploidy = resolve_effective_ploidy(
                     new_ploidy_context,
                     m_idx,
@@ -2809,7 +2809,7 @@ pub fn synthesize_existing_sample_window_buffer(
             if rec.site.pos < win_start {
                 continue;
             }
-            let active_upstream_del = buf.variants.iter().rev().find(|v| {
+            let active_upstream_del = buf.variants.iter().rev().find(|&v| {
                 v.pos < rec.site.pos
                     && v.end_pos() >= rec.site.pos
                     && has_called_spanning_deletion(
@@ -3817,7 +3817,7 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
         };
         let synth = synthesize_existing_sample_window_buffer(&[site_with_00_ad], &[], 0, 1, 1000);
         assert_eq!(synth.variants.len(), 1);
-        assert_eq!(synth.variants[0].qual, 0.0);
+        assert_eq!(synth.variants.at(0).qual, 0.0);
 
         // 3. Clean-site masking of the only PASS carrier leaves LowQual carrier -> FILTER=LowQual
         let clean_base = MergedSiteRecord {
@@ -4119,7 +4119,7 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             5000,
         );
         assert_eq!(synth_s1.variants.len(), 1);
-        assert_eq!(synth_s1.variants[0].ad(), &[15, 0, 15]);
+        assert_eq!(synth_s1.variants.at(0).ad(), &[15, 0, 15]);
         let synth_s2 =
             synthesize_existing_sample_window_buffer(&[local_rec], &[], 1, 1, 5000);
         assert_eq!(synth_s2.ref_blocks.len(), 1);
@@ -4791,6 +4791,7 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=3010\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
         let agg = crate::pl::aggregate_ref_blocks_with_variants_scoped(
             &synth.ref_blocks,
             &synth.variants,
+            0,
             4001,
             4001,
             synth.is_pvcf_synthesized,
@@ -4958,13 +4959,13 @@ chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
         };
         let buf_in = synthesize_existing_sample_window_buffer(&[mk_star_rec(1012)], &[], 0, 1000, 2000);
         assert_eq!(buf_in.variants.len(), 1);
-        assert_eq!(buf_in.variants[0].end_pos(), 1012, "kept *-only record must be 1-bp");
-        assert_eq!(buf_in.variants[0].gt, [GenotypeAllele::allele(1), GenotypeAllele::REF]);
-        assert_eq!(buf_in.variants[0].ps(), Some(900));
-        assert_eq!(buf_in.variants[0].ad(), &[8, 8]);
-        assert_eq!(buf_in.variants[0].vaf(), &[0.5]);
-        assert_eq!(buf_in.variants[0].pl().len(), 6);
-        assert_eq!(&buf_in.variants[0].pl()[..3], &[350, 0, 380]);
+        assert_eq!(buf_in.variants.at(0).end_pos(), 1012, "kept *-only record must be 1-bp");
+        assert_eq!(buf_in.variants.at(0).gt, [GenotypeAllele::allele(1), GenotypeAllele::REF]);
+        assert_eq!(buf_in.variants.at(0).ps(), Some(900));
+        assert_eq!(buf_in.variants.at(0).ad(), &[8, 8]);
+        assert_eq!(buf_in.variants.at(0).vaf(), &[0.5]);
+        assert_eq!(buf_in.variants.at(0).pl().len(), 6);
+        assert_eq!(&buf_in.variants.at(0).pl()[..3], &[350, 0, 380]);
         assert!(
             crate::pl::aggregate_ref_blocks_with_variants(&buf_in.ref_blocks, &buf_in.variants, 1014, 1014).is_none(),
             "compacted *-only record at 1012 must not fabricate 0|0 at downstream gap 1014"
@@ -4984,11 +4985,11 @@ chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
         let hap_rec = MergedSiteRecord { samples: hap_cols, ..mk_star_rec(1012) };
         let buf_hap = synthesize_existing_sample_window_buffer(&[hap_rec], &[], 0, 1000, 2000);
         assert_eq!(buf_hap.variants.len(), 1);
-        assert_eq!(buf_hap.variants[0].gt, [GenotypeAllele::allele(1), GenotypeAllele::NONE]);
-        assert_eq!(buf_hap.variants[0].ad(), &[0, 16]);
-        assert_eq!(buf_hap.variants[0].vaf(), &[1.0]);
-        assert_eq!(buf_hap.variants[0].pl().len(), 3);
-        assert_eq!(&buf_hap.variants[0].pl()[..2], &[350, 0]);
+        assert_eq!(buf_hap.variants.at(0).gt, [GenotypeAllele::allele(1), GenotypeAllele::NONE]);
+        assert_eq!(buf_hap.variants.at(0).ad(), &[0, 16]);
+        assert_eq!(buf_hap.variants.at(0).vaf(), &[1.0]);
+        assert_eq!(buf_hap.variants.at(0).pl().len(), 3);
+        assert_eq!(&buf_hap.variants.at(0).pl()[..2], &[350, 0]);
 
         let buf_pre = synthesize_existing_sample_window_buffer(&[], &[mk_star_rec(998)], 0, 1000, 2000);
         assert!(buf_pre.variants.is_empty(), "*-only record before win_start must be skipped");
@@ -5038,7 +5039,7 @@ chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
         let up_phased = mk_del_rec([GenotypeAllele::REF, GenotypeAllele::allele(1)], true, Some(900));
         let buf_pmiss = synthesize_existing_sample_window_buffer(&[up_phased, pmiss_star], &[], 0, 1000, 2000);
         assert_eq!(buf_pmiss.variants.len(), 2, "phased .|* under 0|1 upstream del must be kept");
-        assert_eq!(buf_pmiss.variants[1].gt, [GenotypeAllele::MISSING, GenotypeAllele::allele(1)]);
+        assert_eq!(buf_pmiss.variants.at(1).gt, [GenotypeAllele::MISSING, GenotypeAllele::allele(1)]);
 
         let mut unphased_cols = SampleColumns::with_capacity(1, 2);
         unphased_cols.push_ref(&SampleGenotypeCall {

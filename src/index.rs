@@ -3750,7 +3750,7 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0].0, 0);
         assert_eq!(windows[0].1.variants.len(), 1);
-        assert_eq!(windows[0].1.variants[0].pos, 1000);
+        assert_eq!(windows[0].1.variants.at(0).pos, 1000);
         assert_eq!(windows[0].1.ref_blocks.len(), 2);
         assert_eq!(windows[0].1.ref_blocks[1].end, 100_000);
 

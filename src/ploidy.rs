@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use crate::index::{TargetInterval, TargetRegions};
-use crate::schema::{PackedWindowBuffer, VariantRecord};
+use crate::schema::{PackedWindowBuffer, VariantView};
 
 /// Biological sex / karyotype of a sample for sex-chromosome (`chrX` / `chrY`) ploidy determination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -245,7 +245,7 @@ impl PloidyConfig {
             && let Some(v) = window
                 .variants
                 .iter()
-                .find(|v| is_heterozygous_diploid_variant(v))
+                .find(|&v| is_heterozygous_diploid_variant(v))
         {
             bail!(
                 "sample '{}' has heterozygous diploid variant record at {}:{} on configured haploid contig '{}' \
@@ -262,7 +262,7 @@ impl PloidyConfig {
             && let Some(v) = window
                 .variants
                 .iter()
-                .find(|v| !self.is_par_pos(contig, v.pos) && is_heterozygous_diploid_variant(v))
+                .find(|&v| !self.is_par_pos(contig, v.pos) && is_heterozygous_diploid_variant(v))
         {
             bail!(
                 "male sample '{}' has heterozygous diploid variant record at {}:{} outside PAR \
@@ -289,7 +289,7 @@ impl PloidyConfig {
 /// (`0/0`, `1/1`, `./.`), which coerces unambiguously to haploid (`0`, `1`, `.`), whereas
 /// heterozygous calls (`0/1`, `1/2`, `0/.`) indicate non-sex-aware upstream calling or missing PAR.
 #[inline]
-fn is_heterozygous_diploid_variant(v: &VariantRecord) -> bool {
+fn is_heterozygous_diploid_variant(v: VariantView<'_>) -> bool {
     if v.is_haploid() {
         return false;
     }

@@ -1663,6 +1663,40 @@ impl RegionWindowPacker {
         }
     }
 
+    /// Inserts a `VariantView` directly into every overlapped Micro-Window without an intermediate `VariantRecord`.
+    #[inline(always)]
+    pub fn push_variant_view(&mut self, record: crate::schema::VariantView<'_>) {
+        let end_pos = record.end_pos();
+        if record.pos >= self.cur_win_start && end_pos <= self.cur_win_end {
+            let variants = &mut self.windows[self.cur_win_idx].variants;
+            if variants.is_empty() && self.variant_cap_hint > 0 {
+                variants.reserve(self.variant_cap_hint);
+            }
+            variants.push_view(record);
+            return;
+        }
+        if end_pos < self.region_start || record.pos > self.region_end {
+            return;
+        }
+        let clamped_start = record.pos.max(self.region_start);
+        let clamped_end = end_pos.min(self.region_end);
+        let first_win = self.div_window(clamped_start - self.region_start) as usize;
+        let last_win = self.div_window(clamped_end - self.region_start) as usize;
+        for w_idx in first_win..=last_win {
+            let variants = &mut self.windows[w_idx].variants;
+            if variants.is_empty() && self.variant_cap_hint > 0 {
+                variants.reserve(self.variant_cap_hint);
+            }
+            variants.push_view(record);
+        }
+        if first_win < self.windows.len() {
+            self.cur_win_idx = first_win;
+            let (ws, we) = self.window_bounds(first_win);
+            self.cur_win_start = ws;
+            self.cur_win_end = we;
+        }
+    }
+
     /// Inserts a `VariantRecord` into every Micro-Window overlapped by `[record.pos, record.end_pos()]`.
     #[inline(always)]
     pub fn push_variant(&mut self, record: VariantRecord) {
@@ -1672,7 +1706,7 @@ impl RegionWindowPacker {
             if variants.is_empty() && self.variant_cap_hint > 0 {
                 variants.reserve(self.variant_cap_hint);
             }
-            variants.push(record);
+            variants.push_ref(&record);
             return;
         }
         self.push_variant_slow(record, end_pos);
@@ -1696,13 +1730,13 @@ impl RegionWindowPacker {
             if variants.is_empty() && self.variant_cap_hint > 0 {
                 variants.reserve(self.variant_cap_hint);
             }
-            variants.push(record.clone());
+            variants.push_ref(&record);
         }
         let last_variants = &mut self.windows[last_win].variants;
         if last_variants.is_empty() && self.variant_cap_hint > 0 {
             last_variants.reserve(self.variant_cap_hint);
         }
-        last_variants.push(record);
+        last_variants.push_ref(&record);
         if first_win < self.windows.len() {
             self.cur_win_idx = first_win;
             let (ws, we) = self.window_bounds(first_win);

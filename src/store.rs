@@ -18,9 +18,8 @@ use crate::index::{
 };
 use crate::parser::RegionWindowPacker;
 use crate::schema::{
-    AlleleBytes, AltIter, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer,
-    REF_FLAG_HAS_PS, RefBlock, SpilledVariantPayload, VariantRecord, VariantStorage,
-    INLINE_BASES_CAP, INLINE_NO_ALT,
+    AlleleBytes, ArenaAltIter, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer,
+    REF_FLAG_HAS_PS, RefBlock,
 };
 
 pub const GLST_FORMAT_NAME: &str = "ornatus";
@@ -661,7 +660,7 @@ fn decode_batch_header(bytes: &[u8], has_raw_headers: bool) -> Result<BatchHeade
 struct DictKeyRef<'a> {
     pos: u32,
     ref_allele: &'a [u8],
-    alt_alleles: AltIter<'a>,
+    alt_alleles: ArenaAltIter<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1293,94 +1292,68 @@ fn decode_tile_blob(
 
                     let ad_len = read_uleb128(&var_raw, &mut vp)? as usize;
                     let mut ad_inline = [0u16; 3];
-                    let ad_heap = if ad_len <= 3 {
+                    let mut ad_heap: Vec<u16> = Vec::new();
+                    let ad_slice: &[u16] = if ad_len <= 3 {
                         for slot in &mut ad_inline[..ad_len] {
                             *slot = read_uleb128(&var_raw, &mut vp)? as u16;
                         }
-                        None
+                        &ad_inline[..ad_len]
                     } else {
-                        Some(CompactSlice::<u16, 10>::try_from_fn(ad_len, |_| {
-                            Ok::<u16, anyhow::Error>(read_uleb128(&var_raw, &mut vp)? as u16)
-                        })?)
+                        ad_heap.reserve(ad_len);
+                        for _ in 0..ad_len {
+                            ad_heap.push(read_uleb128(&var_raw, &mut vp)? as u16);
+                        }
+                        &ad_heap
                     };
                     let vaf_len = read_uleb128(&var_raw, &mut vp)? as usize;
                     let mut vaf_inline = [0.0f32; 2];
-                    let vaf_heap = if vaf_len <= 2 {
+                    let mut vaf_heap: Vec<f32> = Vec::new();
+                    let vaf_slice: &[f32] = if vaf_len <= 2 {
                         for slot in &mut vaf_inline[..vaf_len] {
                             *slot = f32::from_bits(read_u32_le(&var_raw, &mut vp)?);
                         }
-                        None
+                        &vaf_inline[..vaf_len]
                     } else {
-                        Some(CompactSlice::<f32, 5>::try_from_fn(vaf_len, |_| {
-                            Ok::<f32, anyhow::Error>(f32::from_bits(read_u32_le(&var_raw, &mut vp)?))
-                        })?)
+                        vaf_heap.reserve(vaf_len);
+                        for _ in 0..vaf_len {
+                            vaf_heap.push(f32::from_bits(read_u32_le(&var_raw, &mut vp)?));
+                        }
+                        &vaf_heap
                     };
                     let pl_len = read_uleb128(&var_raw, &mut vp)? as usize;
                     let mut pl_inline = [0u16; 6];
-                    let pl_heap = if pl_len <= 6 {
+                    let mut pl_heap: Vec<u16> = Vec::new();
+                    let pl_slice: &[u16] = if pl_len <= 6 {
                         for slot in &mut pl_inline[..pl_len] {
                             *slot = read_uleb128(&var_raw, &mut vp)? as u16;
                         }
-                        None
+                        &pl_inline[..pl_len]
                     } else {
-                        Some(CompactSlice::<u16, 15>::try_from_fn(pl_len, |_| {
-                            Ok::<u16, anyhow::Error>(read_uleb128(&var_raw, &mut vp)? as u16)
-                        })?)
+                        pl_heap.reserve(pl_len);
+                        for _ in 0..pl_len {
+                            pl_heap.push(read_uleb128(&var_raw, &mut vp)? as u16);
+                        }
+                        &pl_heap
                     };
                     let dk = dict
                         .get(dict_id)
                         .ok_or_else(|| anyhow!("invalid variant dict_id {dict_id}"))?;
-                    let alt0_len = dk.alt_alleles.first().map_or(0, AlleleBytes::len);
-                    let storage = if dk.alt_alleles.len() <= 1
-                        && dk.ref_allele.len() + alt0_len <= INLINE_BASES_CAP
-                        && ad_heap.is_none()
-                        && vaf_heap.is_none()
-                        && pl_heap.is_none()
-                    {
-                        let mut bases = [0u8; INLINE_BASES_CAP];
-                        let rb = dk.ref_allele.as_slice();
-                        bases[..rb.len()].copy_from_slice(rb);
-                        let alt_len = if let Some(a0) = dk.alt_alleles.first() {
-                            bases[rb.len()..rb.len() + a0.len()].copy_from_slice(a0.as_slice());
-                            a0.len() as u8
-                        } else {
-                            INLINE_NO_ALT
-                        };
-                        VariantStorage::Inline {
-                            vaf: vaf_inline,
-                            pl: pl_inline,
-                            ad: ad_inline,
-                            bases,
-                            ref_len: rb.len() as u8,
-                            alt_len,
-                            packed_lens: ((ad_len as u8) & 0x03)
-                                | (((vaf_len as u8) & 0x03) << 2)
-                                | (((pl_len as u8) & 0x07) << 4),
-                        }
-                    } else {
-                        VariantStorage::Spill(Box::new(SpilledVariantPayload {
-                            ref_allele: dk.ref_allele.clone(),
-                            alt_alleles: CompactSlice::from_slice(dk.alt_alleles.as_slice()),
-                            ad: ad_heap
-                                .unwrap_or_else(|| CompactSlice::from_slice(&ad_inline[..ad_len])),
-                            vaf: vaf_heap
-                                .unwrap_or_else(|| CompactSlice::from_slice(&vaf_inline[..vaf_len])),
-                            pl: pl_heap
-                                .unwrap_or_else(|| CompactSlice::from_slice(&pl_inline[..pl_len])),
-                        }))
-                    };
-                    out[s_idx].variants.push(VariantRecord::from_storage(
+                    out[s_idx].variants.push_raw(
                         dk.pos,
                         qual,
                         FilterStatus::from_u8(meta & 0x07),
-                        storage,
+                        dk.ref_allele.as_slice(),
+                        dk.alt_alleles.iter().map(AlleleBytes::as_slice),
+                        ad_slice,
+                        vaf_slice,
+                        pl_slice,
                         [gt0, gt1],
                         (meta & (1 << 3)) != 0,
                         gq,
                         dp,
                         min_dp,
                         ps,
-                    ));
+                    );
                 } else {
                     if vp + 4 > var_raw.len() {
                         bail!("corrupt var_raw skipping qual");
@@ -3062,7 +3035,7 @@ impl StoreReader {
                             rb.end = rb.end.min(w_end);
                         }
                         buf.variants
-                            .retain(|v| v.pos <= w_end && v.end_pos() >= w_start);
+                            .retain_headers(|v| v.pos <= w_end && v.end_pos() >= w_start);
                     }
                     table_slice[w_idx][out_s] = buf;
                 }
@@ -3415,7 +3388,7 @@ fn pack_tile_stream_deduped(
             if v.end_pos() > tile_end {
                 pushed_spanning.insert((v.pos, v.end_pos()));
             }
-            packer.push_variant(v.clone());
+            packer.push_variant_view(v);
         }
     }
     packer.into_non_empty_windows()
@@ -3425,7 +3398,7 @@ fn pack_tile_stream_deduped(
 mod tests {
     use super::*;
     use crate::compact_slice;
-    use crate::schema::{REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED};
+    use crate::schema::{REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, VariantRecord};
 
     fn make_sample_input(name: &str, dv_ver: &str, raw_headers: bool) -> StoreSampleInput {
         let mut prov = SampleCallerProvenance::default();
@@ -3646,7 +3619,7 @@ mod tests {
             assert_eq!(loaded_50k.len(), 4);
             // Variant at 99_998 (ref len 6 -> ends 100_003) spans win 1 (50_001..100_000) and win 2 (100_001..150_000)
             assert_eq!(loaded_50k[1][2].variants.len(), 1);
-            assert_eq!(loaded_50k[2][2].variants[0].pos, 99_998);
+            assert_eq!(loaded_50k[2][2].variants.at(0).pos, 99_998);
 
             // Larger window re-tiling (100k -> 200k) must deduplicate spanning variants across tiles
             let region_200k = MacroRegion {
@@ -4055,7 +4028,7 @@ mod tests {
                 1,
                 "expected 1 spanning variant in 50kb window {w_idx}"
             );
-            assert_eq!(full_wins[w_idx][0].variants[0].pos, 98_000);
+            assert_eq!(full_wins[w_idx][0].variants.at(0).pos, 98_000);
         }
 
         // 2. read_dirty_intervals with window_size=50_000 and dirty only in tile 1 (150_001..200_000, 50kb window 3):
@@ -4070,7 +4043,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(dirty_wins[3][0].variants.len(), 1);
-        assert_eq!(dirty_wins[3][0].variants[0].pos, 98_000);
+        assert_eq!(dirty_wins[3][0].variants.at(0).pos, 98_000);
 
         // 3. decode_prefetched_into_table with target_intervals skipping tile 0 (tiles 1 & 2 loaded):
         // Must preserve spanning variant in windows covering tile 1 & 2 and NOT drop or duplicate it!
@@ -4097,7 +4070,7 @@ mod tests {
                 1,
                 "targeted decode_prefetched_into_table window {w_idx} must contain exactly 1 spanning variant"
             );
-            assert_eq!(table[w_idx][0].variants[0].pos, 98_000);
+            assert_eq!(table[w_idx][0].variants.at(0).pos, 98_000);
         }
     }
 

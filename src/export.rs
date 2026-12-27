@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use crate::index::{ContigInfo, SampleCallerProvenance, TargetRegions, plan_macro_regions_with_targets};
 use crate::schema::{
     AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock,
-    VariantRecord,
+    VariantView,
 };
 use crate::store::StoreReader;
 use crate::writer::{
@@ -542,7 +542,7 @@ pub fn format_ref_block_line(
 /// Formats a `VariantRecord` into a single VCF line terminated by `\n`.
 pub fn format_variant_record_line(
     contig_name: &str,
-    v: &VariantRecord,
+    v: VariantView<'_>,
     itoa_buf: &mut itoa::Buffer,
     ryu_buf: &mut ryu::Buffer,
     out: &mut Vec<u8>,
@@ -648,7 +648,7 @@ struct SampleContigState {
 
 impl SampleContigState {
     #[inline]
-    fn contains_spanning(&self, v: &VariantRecord) -> bool {
+    fn contains_spanning(&self, v: VariantView<'_>) -> bool {
         self.active_spanning.iter().any(|(p, r, a)| {
             *p == v.pos
                 && r.as_slice() == v.ref_bytes()
@@ -658,7 +658,7 @@ impl SampleContigState {
     }
 
     #[inline]
-    fn track_spanning(&mut self, v: &VariantRecord, tile_start: u32) {
+    fn track_spanning(&mut self, v: VariantView<'_>, tile_start: u32) {
         self.active_spanning
             .retain(|(p, r, _)| p.saturating_add((r.len() as u32).saturating_sub(1)) >= tile_start);
         if !self.contains_spanning(v) {
@@ -672,7 +672,7 @@ impl SampleContigState {
 #[derive(Clone, Copy)]
 enum ExportRecordRef<'a> {
     Ref(RefBlock, u8),
-    Var(&'a VariantRecord),
+    Var(VariantView<'a>),
 }
 
 #[inline]
@@ -729,7 +729,7 @@ where
 
         loop {
             while v_idx < vars.len() {
-                let v = &vars[v_idx];
+                let v = vars.at(v_idx);
                 if v.pos < tile_start && state.contains_spanning(v) {
                     v_idx += 1;
                 } else {
@@ -738,7 +738,7 @@ where
             }
 
             let take_ref = match (r_idx < rbs.len(), v_idx < vars.len()) {
-                (true, true) => rbs[r_idx].start <= vars[v_idx].pos,
+                (true, true) => rbs[r_idx].start <= vars.at(v_idx).pos,
                 (true, false) => true,
                 (false, true) => false,
                 (false, false) => break,
@@ -760,7 +760,7 @@ where
                 let base = lookup_ref_base(fasta, contig_name, fasta_start, fasta_slice, rb.start)?;
                 state.pending_ref = Some((rb, base));
             } else {
-                let v = &vars[v_idx];
+                let v = vars.at(v_idx);
                 v_idx += 1;
                 if v.end_pos() > tile_end {
                     state.track_spanning(v, tile_start);
@@ -1402,6 +1402,7 @@ pub fn run_export_gvcf_pipeline(config: &ExportGvcfConfig) -> Result<ExportGvcfS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::VariantRecord;
     use crate::schema::{REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED};
     use crate::writer::compress_bgzf_chunk_with_level;
     use std::io::Write;
@@ -1626,7 +1627,9 @@ mod tests {
         let mut out = Vec::new();
 
         let rec = VariantRecord::from_parts(1000, 55.25, FilterStatus::Pass, AlleleBytes::from_slice(b"A"), crate::compact_slice![AlleleBytes::from_slice(b"G")], CompactSlice::from_slice(&[15, 15, 0]), CompactSlice::from_slice(&[0.5, 0.0]), CompactSlice::from_slice(&[500, 0, 480, 550, 520, 990]), [GenotypeAllele::allele(0), GenotypeAllele::allele(1)], true, 48, 30, Some(25), Some(900));
-        format_variant_record_line("chr1", &rec, &mut itoa_buf, &mut ryu_buf, &mut out);
+        let mut rec_arena = crate::schema::VariantArena::new();
+        rec_arena.push(rec);
+        format_variant_record_line("chr1", rec_arena.at(0), &mut itoa_buf, &mut ryu_buf, &mut out);
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "chr1\t1000\t.\tA\tG,<*>\t55.25\tPASS\t.\tGT:GQ:DP:MIN_DP:AD:VAF:PS:PL\t0|1:48:30:25:15,15,0:0.5,0:900:500,0,480,550,520,990\n"

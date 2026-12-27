@@ -1,7 +1,7 @@
 use crate::schema::{
     AlleleBytes, FilterStatus, GenotypeAllele, REF_FLAG_EXACT_SITE_ONLY, REF_FLAG_HAPLOID,
     REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PARTIAL_GAP, REF_FLAG_PHASED, RefBlock,
-    StackVec, VariantRecord,
+    StackVec, VariantArena, VariantView,
 };
 
 /// Number of haploid genotypes (`Number=G`) for `num_alleles` total alleles (including `REF`).
@@ -389,7 +389,7 @@ pub fn aggregate_ref_blocks(
 /// Synthesizes a conservative `RefBlock` representing the coverage and non-`<*>` confidence
 /// of a `VariantRecord` over its reference span `[v.pos, v.end_pos()]`.
 #[inline]
-pub fn variant_to_ref_block(v: &VariantRecord) -> RefBlock {
+pub fn variant_to_ref_block(v: VariantView<'_>) -> RefBlock {
     let start = v.pos;
     let end = v.end_pos();
     let is_haploid = v.is_haploid();
@@ -451,11 +451,11 @@ pub fn variant_to_ref_block(v: &VariantRecord) -> RefBlock {
 /// called `0/0` across `1000..=1003` instead of missing (`./.`).
 pub fn aggregate_ref_blocks_with_variants(
     blocks: &[RefBlock],
-    variants: &[VariantRecord],
+    variants: &VariantArena,
     span_start: u32,
     span_end: u32,
 ) -> Option<RefBlock> {
-    aggregate_ref_blocks_with_variants_scoped(blocks, variants, span_start, span_end, false)
+    aggregate_ref_blocks_with_variants_scoped(blocks, variants, 0, span_start, span_end, false)
 }
 
 /// Like [`aggregate_ref_blocks_with_variants`], with `scope_multibase_missing` set for
@@ -463,7 +463,8 @@ pub fn aggregate_ref_blocks_with_variants(
 /// [`REF_FLAG_EXACT_SITE_ONLY`] without altering raw batch gVCF merges.
 pub(crate) fn aggregate_ref_blocks_with_variants_scoped(
     blocks: &[RefBlock],
-    variants: &[VariantRecord],
+    variants: &VariantArena,
+    var_start_idx: usize,
     span_start: u32,
     span_end: u32,
     scope_multibase_missing: bool,
@@ -471,19 +472,28 @@ pub(crate) fn aggregate_ref_blocks_with_variants_scoped(
     if span_start > span_end {
         return None;
     }
-    if variants.is_empty() || variants[0].pos > span_end {
+    if var_start_idx >= variants.len() || variants.at(var_start_idx).pos > span_end {
         return aggregate_ref_blocks(blocks, span_start, span_end);
     }
     // Fast path when no `VariantRecord` overlaps `[span_start, span_end]`
-    let has_var_overlap = variants
-        .iter()
-        .take_while(|v| v.pos <= span_end)
-        .any(|v| v.end_pos() >= span_start);
+    let mut scan_idx = var_start_idx;
+    let mut has_var_overlap = false;
+    while scan_idx < variants.len() {
+        let v = variants.at(scan_idx);
+        if v.pos > span_end {
+            break;
+        }
+        if v.end_pos() >= span_start {
+            has_var_overlap = true;
+            break;
+        }
+        scan_idx += 1;
+    }
     if !has_var_overlap {
         return aggregate_ref_blocks(blocks, span_start, span_end);
     }
 
-    let push_var_as_ref = |combined: &mut StackVec<RefBlock, 4>, v: &VariantRecord| {
+    let push_var_as_ref = |combined: &mut StackVec<RefBlock, 4>, v: VariantView<'_>| {
         let mut rb = variant_to_ref_block(v);
         if scope_multibase_missing && rb.is_missing() && v.ref_len() > 1 {
             rb.flags |= REF_FLAG_EXACT_SITE_ONLY;
@@ -493,12 +503,12 @@ pub(crate) fn aggregate_ref_blocks_with_variants_scoped(
 
     let mut combined: StackVec<RefBlock, 4> = StackVec::new();
     let mut b_idx = 0usize;
-    let mut v_idx = 0usize;
+    let mut v_idx = scan_idx;
 
     while b_idx < blocks.len() && blocks[b_idx].end < span_start {
         b_idx += 1;
     }
-    while v_idx < variants.len() && variants[v_idx].end_pos() < span_start {
+    while v_idx < variants.len() && variants.at(v_idx).end_pos() < span_start {
         v_idx += 1;
     }
 
@@ -518,8 +528,8 @@ pub(crate) fn aggregate_ref_blocks_with_variants_scoped(
                     v_idx += 1;
                     // Advance past any subsequent variants that ended before `span_start`
                     while v_idx < variants.len()
-                        && variants[v_idx].pos <= span_end
-                        && variants[v_idx].end_pos() < span_start
+                        && variants.at(v_idx).pos <= span_end
+                        && variants.at(v_idx).end_pos() < span_start
                     {
                         v_idx += 1;
                     }
@@ -533,8 +543,8 @@ pub(crate) fn aggregate_ref_blocks_with_variants_scoped(
                 push_var_as_ref(&mut combined, v);
                 v_idx += 1;
                 while v_idx < variants.len()
-                    && variants[v_idx].pos <= span_end
-                    && variants[v_idx].end_pos() < span_start
+                    && variants.at(v_idx).pos <= span_end
+                    && variants.at(v_idx).end_pos() < span_start
                 {
                     v_idx += 1;
                 }
@@ -613,7 +623,7 @@ pub fn project_ref_block_pl_with_ploidy(
 /// Shared PL/GT projection helper given precomputed allele mappings `sample_to_cohort` (`0..=m_s`)
 /// and `cohort_to_sample` (`0..=K`).
 fn project_pl_from_mapping(
-    var: &VariantRecord,
+    var: VariantView<'_>,
     total_cohort_alleles: usize,
     target_ploidy: u8,
     sample_to_cohort: &[GenotypeAllele],
@@ -729,7 +739,7 @@ fn project_pl_from_mapping(
 /// `[cohort_ref, cohort_alts[0], ..., cohort_alts[K-1]]` under `target_ploidy` (`0`, `1`, or `2`),
 /// populating `cohort_to_sample` for downstream `AD`/`VAF` remapping.
 pub(crate) fn project_variant_record_pl_with_mapping(
-    var: &VariantRecord,
+    var: VariantView<'_>,
     cohort_ref: &[u8],
     cohort_alts: &[AlleleBytes],
     target_ploidy: u8,
@@ -787,7 +797,7 @@ pub(crate) fn project_variant_record_pl_with_mapping(
 /// Only alleles that are called in `var.gt` or have positive `AD`/`VAF` support are localized
 /// into `out_laa`, avoiding `O(K)` / `O(K^2)` dense buffer allocations on high-multiallelic sites.
 pub(crate) fn project_variant_local_pl_with_ploidy(
-    var: &VariantRecord,
+    var: VariantView<'_>,
     cohort_ref: &[u8],
     cohort_alts: &[AlleleBytes],
     target_ploidy: u8,
@@ -862,7 +872,7 @@ pub(crate) fn project_variant_local_pl_with_ploidy(
 /// Returns `(remapped_gt, primary_del_local_idx)` where `primary_del_local_idx` (`1..=m_s`)
 /// is the 1-based local alternate allele index in `span_var` that deletes `target_pos`.
 pub fn project_spanning_variant_pl_with_ploidy(
-    span_var: &VariantRecord,
+    span_var: VariantView<'_>,
     target_pos: u32,
     cohort_alts: &[AlleleBytes],
     target_ploidy: u8,
@@ -1074,7 +1084,7 @@ pub fn project_spanning_variant_pl_with_ploidy(
 /// copy-number penalties (`0`, `1`, or `2` deleting haplotype copies) and re-normalizes so
 /// `min(PL) == 0`, clamping entries to `i16::MAX` (`32767`) for BCF `Int16` safety.
 pub fn reproject_compound_het_spanning_pl(
-    span_var: &VariantRecord,
+    span_var: VariantView<'_>,
     target_pos: u32,
     total_cohort_alleles: usize,
     star_cohort_idx: usize,
@@ -1187,7 +1197,7 @@ pub fn reproject_compound_het_spanning_pl(
 mod tests {
     use super::*;
     use crate::compact_slice;
-    use crate::schema::FilterStatus;
+    use crate::schema::{FilterStatus, VariantRecord};
 
     #[test]
     fn test_colexicographical_indexing() {
@@ -1209,7 +1219,9 @@ mod tests {
     ) -> [GenotypeAllele; 2] {
         let mut mapping = StackVec::new();
         let ploidy = if var.is_haploid() { 1 } else { 2 };
-        project_variant_record_pl_with_mapping(var, cohort_ref, cohort_alts, ploidy, out_pl, &mut mapping)
+        let mut arena = VariantArena::new();
+        arena.push_ref(var);
+        project_variant_record_pl_with_mapping(arena.at(0), cohort_ref, cohort_alts, ploidy, out_pl, &mut mapping)
     }
 
     #[test]
@@ -1378,9 +1390,13 @@ mod tests {
         // Upstream het deletion ACGT -> A at pos=1000 overlapping pos=1002
         let span_var = VariantRecord::from_parts(1000, 55.0, FilterStatus::Pass, AlleleBytes::from_slice(b"ACGT"), compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![12, 12, 0], compact_slice![0.5, 0.0], compact_slice![360, 0, 340, 390, 370, 800], [GenotypeAllele::REF, GenotypeAllele::allele(1)], false, 42, 24, None, None);
 
+        let mut sv_arena = VariantArena::new();
+        sv_arena.push(span_var);
+        let span_v = sv_arena.at(0);
+
         // 1. Biallelic + '*' (cohort alleles: [REF, T, *], star_idx = 2)
         let mut pl = vec![300, 0, 280, 330, 310, 750];
-        reproject_compound_het_spanning_pl(&span_var, 1002, 3, 2, &mut pl);
+        reproject_compound_het_spanning_pl(span_v, 1002, 3, 2, &mut pl);
         assert_eq!(pl.as_slice(), &[660, 360, 640, 300, 0, 640]);
         let min_idx = pl.iter().enumerate().min_by_key(|&(_, &v)| v).unwrap().0;
         assert_eq!(min_idx, diploid_pl_index(1, 2)); // argmin == (T, *)
@@ -1393,7 +1409,7 @@ mod tests {
             0, 990, 250, // 0/2, 1/2, 2/2
             450, 990, 420, 990, // 0/3, 1/3, 2/3, 3/3
         ];
-        reproject_compound_het_spanning_pl(&span_var, 1002, 4, 3, &mut multi_pl);
+        reproject_compound_het_spanning_pl(span_v, 1002, 4, 3, &mut multi_pl);
         assert_eq!(multi_pl[diploid_pl_index(2, 3)], 0); // argmin == (2, *)
         assert_eq!(multi_pl[diploid_pl_index(0, 0)], 710); // 350 + 360
         assert_eq!(multi_pl[diploid_pl_index(0, 2)], 360); // 0 + 360 (AQ(*) = 360!)
@@ -1402,11 +1418,11 @@ mod tests {
 
         // 3. Clamping at i16::MAX (32767) and all-zero PL no-op
         let mut big_pl = vec![32700, 0, 32700, 32700, 32700, 32700];
-        reproject_compound_het_spanning_pl(&span_var, 1002, 3, 2, &mut big_pl);
+        reproject_compound_het_spanning_pl(span_v, 1002, 3, 2, &mut big_pl);
         assert!(big_pl.iter().all(|&p| p <= i16::MAX as u16));
 
         let mut zero_pl = vec![0, 0, 0, 0, 0, 0];
-        reproject_compound_het_spanning_pl(&span_var, 1002, 3, 2, &mut zero_pl);
+        reproject_compound_het_spanning_pl(span_v, 1002, 3, 2, &mut zero_pl);
         assert_eq!(zero_pl.as_slice(), &[0, 0, 0, 0, 0, 0]);
     }
 
@@ -1421,9 +1437,11 @@ mod tests {
             AlleleBytes::from_slice(b"AAAAC"),
             AlleleBytes::from_slice(b"*"),
         ];
+        let mut sm_arena = VariantArena::new();
+        sm_arena.push(span_mixed);
         let mut out_pl = Vec::new();
         let (gt, del_idx) = project_spanning_variant_pl_with_ploidy(
-            &span_mixed,
+            sm_arena.at(0),
             34_856_201,
             &cohort_alts,
             2,
@@ -1441,8 +1459,10 @@ mod tests {
                 AlleleBytes::from_slice(b"AC"),
             ], compact_slice![2, 14, 14, 0], compact_slice![0.4667, 0.4667, 0.0], compact_slice![80, 45, 50, 40, 0, 48, 990, 990, 990, 990], [GenotypeAllele::allele(1), GenotypeAllele::allele(2)], false, 40, 30, None, None);
         let cohort_alts_2 = [AlleleBytes::from_slice(b"T"), AlleleBytes::from_slice(b"*")];
+        let mut sb_arena = VariantArena::new();
+        sb_arena.push(span_both_del);
         let (gt2, _) = project_spanning_variant_pl_with_ploidy(
-            &span_both_del,
+            sb_arena.at(0),
             1002,
             &cohort_alts_2,
             2,
@@ -1462,29 +1482,33 @@ mod tests {
         // Raw `variant_to_ref_block` never sets `REF_FLAG_EXACT_SITE_ONLY` (preserving regular
         // batch gVCF coverage like `DP`/`FT`/`RNC=II` inside raw multi-base `NoCall` records).
         let mb_var = mk_missing_var(1000, b"CT"); // 1000..=1001
-        assert!(!variant_to_ref_block(&mb_var).is_exact_site_only());
-        let raw_sub = aggregate_ref_blocks_with_variants(&[], std::slice::from_ref(&mb_var), 1001, 1001).unwrap();
+        let mut mb_arena = VariantArena::new();
+        mb_arena.push(mb_var);
+        assert!(!variant_to_ref_block(mb_arena.at(0)).is_exact_site_only());
+        let raw_sub = aggregate_ref_blocks_with_variants(&[], &mb_arena, 1001, 1001).unwrap();
         assert!(raw_sub.is_missing() && raw_sub.dp == 5 && raw_sub.filter == FilterStatus::LowQual as u8);
 
         // When `scope_multibase_missing` is true (`--pVCF`), partial overlaps do not poison `0/0`,
         // while exact matches and wholly contained interior spans (`3001..=3002` in `3000..=3002`)
         // still apply.
-        let exact = aggregate_ref_blocks_with_variants_scoped(&[], std::slice::from_ref(&mb_var), 1000, 1001, true).unwrap();
+        let exact = aggregate_ref_blocks_with_variants_scoped(&[], &mb_arena, 0, 1000, 1001, true).unwrap();
         assert!(exact.is_missing() && exact.dp == 5);
-        assert!(aggregate_ref_blocks_with_variants_scoped(&[], std::slice::from_ref(&mb_var), 1001, 1001, true).is_none());
+        assert!(aggregate_ref_blocks_with_variants_scoped(&[], &mb_arena, 0, 1001, 1001, true).is_none());
 
         let homref = RefBlock::new(1001, 1005, 25, 40, 400, 40, 0);
-        let dn = aggregate_ref_blocks_with_variants_scoped(&[homref], &[mb_var], 1001, 1001, true).unwrap();
+        let dn = aggregate_ref_blocks_with_variants_scoped(&[homref], &mb_arena, 0, 1001, 1001, true).unwrap();
         assert!(!dn.is_missing() && dn.gq == 40);
 
-        let up_miss = mk_missing_var(2006, b"TTCTTCTTC"); // 2006..=2014
+        let mut up_arena = VariantArena::new();
+        up_arena.push(mk_missing_var(2006, b"TTCTTCTTC")); // 2006..=2014
         let up_ref = RefBlock::new(2000, 2007, 25, 40, 400, 40, 0);
-        let up = aggregate_ref_blocks_with_variants_scoped(&[up_ref], &[up_miss], 2000, 2007, true).unwrap();
+        let up = aggregate_ref_blocks_with_variants_scoped(&[up_ref], &up_arena, 0, 2000, 2007, true).unwrap();
         assert!(!up.is_missing() && up.gq == 40);
 
-        let interior = mk_missing_var(3001, b"CT"); // 3001..=3002
+        let mut int_arena = VariantArena::new();
+        int_arena.push(mk_missing_var(3001, b"CT")); // 3001..=3002
         let pre = RefBlock::new(3000, 3000, 25, 40, 400, 40, 0);
-        let spanned = aggregate_ref_blocks_with_variants_scoped(&[pre], &[interior], 3000, 3002, true).unwrap();
+        let spanned = aggregate_ref_blocks_with_variants_scoped(&[pre], &int_arena, 0, 3000, 3002, true).unwrap();
         assert!(spanned.is_missing());
         assert_eq!(spanned.dp, 5);
         assert_eq!(spanned.filter, FilterStatus::LowQual as u8);

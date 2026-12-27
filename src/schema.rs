@@ -1854,11 +1854,715 @@ impl PartialEq for VariantRecord {
     }
 }
 
+/// Fixed `52 B` `Copy` metadata header stored per variant in [`VariantArena`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArenaVariantMeta {
+    pub pos: u32,
+    pub qual: f32,
+    pub ps_raw: u32,
+    pub base_off: u32,
+    pub ref_len: u32,
+    /// When `num_alts == 1`: byte length of ALT 0 directly.
+    /// When `num_alts >= 2`: start index into `VariantArena::multi_alt_lens` (cumulative ends relative to alt start).
+    pub alt_len_or_off: u32,
+    pub u16_off: u32,
+    pub vaf_off: u32,
+    pub gt: [GenotypeAllele; 2],
+    pub dp: u16,
+    pub min_dp_raw: u16,
+    pub num_alts: u16,
+    pub ad_len: u16,
+    pub vaf_len: u16,
+    pub pl_len: u16,
+    pub gq: u8,
+    pub filter: FilterStatus,
+    pub flags: u8,
+    pub _pad: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<ArenaVariantMeta>() == 52);
+
+impl ArenaVariantMeta {
+    #[inline(always)]
+    pub const fn phased(&self) -> bool {
+        (self.flags & VAR_FLAG_PHASED) != 0
+    }
+
+    #[inline(always)]
+    pub fn set_phased(&mut self, v: bool) {
+        if v {
+            self.flags |= VAR_FLAG_PHASED;
+        } else {
+            self.flags &= !VAR_FLAG_PHASED;
+        }
+    }
+
+    #[inline(always)]
+    pub const fn min_dp(&self) -> Option<u16> {
+        if (self.flags & VAR_FLAG_HAS_MIN_DP) != 0 {
+            Some(self.min_dp_raw)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub const fn ps(&self) -> Option<u32> {
+        if (self.flags & VAR_FLAG_HAS_PS) != 0 {
+            Some(self.ps_raw)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_ps(&mut self, v: Option<u32>) {
+        match v {
+            Some(p) => {
+                self.flags |= VAR_FLAG_HAS_PS;
+                self.ps_raw = p;
+            }
+            None => {
+                self.flags &= !VAR_FLAG_HAS_PS;
+                self.ps_raw = 0;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub const fn ref_len(&self) -> usize {
+        self.ref_len as usize
+    }
+
+    #[inline(always)]
+    pub const fn alt_count(&self) -> usize {
+        self.num_alts as usize
+    }
+
+    #[inline(always)]
+    pub const fn total_gvcf_alleles(&self) -> usize {
+        1 + (self.num_alts as usize) + 1
+    }
+
+    #[inline(always)]
+    pub const fn end_pos(&self) -> u32 {
+        self.pos + self.ref_len.saturating_sub(1)
+    }
+
+    #[inline(always)]
+    pub const fn is_haploid(&self) -> bool {
+        self.gt[1].is_none()
+    }
+}
+
+/// Zero-alloc `Copy` iterator over alternate alleles inside a [`VariantArena`].
+#[derive(Debug, Clone, Copy)]
+pub enum ArenaAltIter<'a> {
+    Empty,
+    One(&'a [u8]),
+    Multi {
+        bases: &'a [u8],
+        alt_base_start: usize,
+        ends: &'a [u32],
+        front: usize,
+        back: usize,
+    },
+}
+
+impl<'a> Iterator for ArenaAltIter<'a> {
+    type Item = &'a [u8];
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(b) => {
+                let out = *b;
+                *self = Self::Empty;
+                Some(out)
+            }
+            Self::Multi {
+                bases,
+                alt_base_start,
+                ends,
+                front,
+                back,
+            } => {
+                if *front >= *back {
+                    return None;
+                }
+                let i = *front;
+                *front += 1;
+                let rel_start = if i == 0 { 0 } else { ends[i - 1] as usize };
+                let rel_end = ends[i] as usize;
+                Some(&bases[*alt_base_start + rel_start..*alt_base_start + rel_end])
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a> DoubleEndedIterator for ArenaAltIter<'a> {
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(b) => {
+                let out = *b;
+                *self = Self::Empty;
+                Some(out)
+            }
+            Self::Multi {
+                bases,
+                alt_base_start,
+                ends,
+                front,
+                back,
+            } => {
+                if *front >= *back {
+                    return None;
+                }
+                *back -= 1;
+                let i = *back;
+                let rel_start = if i == 0 { 0 } else { ends[i - 1] as usize };
+                let rel_end = ends[i] as usize;
+                Some(&bases[*alt_base_start + rel_start..*alt_base_start + rel_end])
+            }
+        }
+    }
+}
+
+impl<'a> ExactSizeIterator for ArenaAltIter<'a> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Multi { front, back, .. } => back.saturating_sub(*front),
+        }
+    }
+}
+
+impl<'a> PartialEq for ArenaAltIter<'a> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && (*self).zip(*other).all(|(a, b)| a == b)
+    }
+}
+
+impl<'a> Eq for ArenaAltIter<'a> {}
+
+impl<'a> PartialOrd for ArenaAltIter<'a> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<'a> Ord for ArenaAltIter<'a> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        Iterator::cmp(*self, *other)
+    }
+}
+
+impl<'a> Hash for ArenaAltIter<'a> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.len().hash(state);
+        for a in *self {
+            a.hash(state);
+        }
+    }
+}
+
+/// Zero-copy `Copy` view handle for a single variant stored in a [`VariantArena`].
+#[derive(Debug, Clone, Copy)]
+pub struct VariantView<'a> {
+    meta: &'a ArenaVariantMeta,
+    arena: &'a VariantArena,
+}
+
+impl<'a> Deref for VariantView<'a> {
+    type Target = ArenaVariantMeta;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.meta
+    }
+}
+
+impl<'a> VariantView<'a> {
+    #[inline(always)]
+    pub fn ref_bytes(self) -> &'a [u8] {
+        let s = self.meta.base_off as usize;
+        &self.arena.bases[s..s + self.meta.ref_len as usize]
+    }
+
+    #[inline(always)]
+    pub fn alt_bytes(self, idx: usize) -> &'a [u8] {
+        let num = self.meta.num_alts as usize;
+        assert!(idx < num, "alt index {idx} out of bounds for len {num}");
+        let alt_start = self.meta.base_off as usize + self.meta.ref_len as usize;
+        if num == 1 {
+            &self.arena.bases[alt_start..alt_start + self.meta.alt_len_or_off as usize]
+        } else {
+            let off = self.meta.alt_len_or_off as usize;
+            let ends = &self.arena.multi_alt_lens[off..off + num];
+            let rel_s = if idx == 0 { 0 } else { ends[idx - 1] as usize };
+            let rel_e = ends[idx] as usize;
+            &self.arena.bases[alt_start + rel_s..alt_start + rel_e]
+        }
+    }
+
+    #[inline(always)]
+    pub fn iter_alts(self) -> ArenaAltIter<'a> {
+        let num = self.meta.num_alts as usize;
+        let alt_base_start = self.meta.base_off as usize + self.meta.ref_len as usize;
+        if num == 0 {
+            ArenaAltIter::Empty
+        } else if num == 1 {
+            ArenaAltIter::One(
+                &self.arena.bases[alt_base_start..alt_base_start + self.meta.alt_len_or_off as usize],
+            )
+        } else {
+            let off = self.meta.alt_len_or_off as usize;
+            ArenaAltIter::Multi {
+                bases: &self.arena.bases,
+                alt_base_start,
+                ends: &self.arena.multi_alt_lens[off..off + num],
+                front: 0,
+                back: num,
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn ad(self) -> &'a [u16] {
+        let s = self.meta.u16_off as usize;
+        &self.arena.u16_data[s..s + self.meta.ad_len as usize]
+    }
+
+    #[inline(always)]
+    pub fn pl(self) -> &'a [u16] {
+        let s = self.meta.u16_off as usize + self.meta.ad_len as usize;
+        &self.arena.u16_data[s..s + self.meta.pl_len as usize]
+    }
+
+    #[inline(always)]
+    pub fn vaf(self) -> &'a [f32] {
+        let s = self.meta.vaf_off as usize;
+        &self.arena.vaf_data[s..s + self.meta.vaf_len as usize]
+    }
+}
+
+impl<'a, 'b> PartialEq<VariantView<'b>> for VariantView<'a> {
+    #[inline]
+    fn eq(&self, other: &VariantView<'b>) -> bool {
+        self.meta.pos == other.meta.pos
+            && self.meta.qual == other.meta.qual
+            && self.meta.filter == other.meta.filter
+            && self.meta.gt == other.meta.gt
+            && self.meta.phased() == other.meta.phased()
+            && self.meta.gq == other.meta.gq
+            && self.meta.dp == other.meta.dp
+            && self.meta.min_dp() == other.meta.min_dp()
+            && self.meta.ps() == other.meta.ps()
+            && self.ref_bytes() == other.ref_bytes()
+            && self.iter_alts() == other.iter_alts()
+            && self.ad() == other.ad()
+            && self.vaf() == other.vaf()
+            && self.pl() == other.pl()
+    }
+}
+
+/// Iterator over [`VariantView<'a>`] entries in a [`VariantArena`].
+pub struct VariantArenaIter<'a> {
+    arena: &'a VariantArena,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for VariantArenaIter<'a> {
+    type Item = VariantView<'a>;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        let idx = self.front;
+        self.front += 1;
+        Some(VariantView {
+            meta: &self.arena.records[idx],
+            arena: self.arena,
+        })
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a> DoubleEndedIterator for VariantArenaIter<'a> {
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(VariantView {
+            meta: &self.arena.records[self.back],
+            arena: self.arena,
+        })
+    }
+}
+
+impl<'a> ExactSizeIterator for VariantArenaIter<'a> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.back.saturating_sub(self.front)
+    }
+}
+
+/// Per-window flat columnar arena storing all variants for a sample window with zero
+/// per-variant heap allocations and `O(1)` drop.
+#[derive(Debug, Default, Clone)]
+pub struct VariantArena {
+    records: Vec<ArenaVariantMeta>,
+    bases: Vec<u8>,
+    multi_alt_lens: Vec<u32>,
+    u16_data: Vec<u16>,
+    vaf_data: Vec<f32>,
+}
+
+impl VariantArena {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.records.capacity()
+    }
+
+    #[inline]
+    pub fn retain_headers<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&ArenaVariantMeta) -> bool,
+    {
+        self.records.retain(|m| f(m));
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.bases.clear();
+        self.multi_alt_lens.clear();
+        self.u16_data.clear();
+        self.vaf_data.clear();
+    }
+
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        self.records.reserve(additional);
+        self.bases.reserve(additional.saturating_mul(4));
+        self.u16_data.reserve(additional.saturating_mul(9));
+        self.vaf_data.reserve(additional.saturating_mul(2));
+    }
+
+    #[inline]
+    pub fn shrink_to_fit(&mut self) {
+        self.records.shrink_to_fit();
+        self.bases.shrink_to_fit();
+        self.multi_alt_lens.shrink_to_fit();
+        self.u16_data.shrink_to_fit();
+        self.vaf_data.shrink_to_fit();
+    }
+
+    #[inline(always)]
+    pub fn at(&self, idx: usize) -> VariantView<'_> {
+        VariantView {
+            meta: &self.records[idx],
+            arena: self,
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, idx: usize) -> Option<VariantView<'_>> {
+        self.records.get(idx).map(|meta| VariantView {
+            meta,
+            arena: self,
+        })
+    }
+
+    #[inline]
+    pub fn partition_point<P>(&self, pred: P) -> usize
+    where
+        P: FnMut(&ArenaVariantMeta) -> bool,
+    {
+        self.records.partition_point(pred)
+    }
+
+    #[inline]
+    pub fn headers(&self) -> &[ArenaVariantMeta] {
+        &self.records
+    }
+
+    #[inline]
+    pub fn headers_mut(&mut self) -> &mut [ArenaVariantMeta] {
+        &mut self.records
+    }
+
+    #[inline]
+    pub fn iter(&self) -> VariantArenaIter<'_> {
+        VariantArenaIter {
+            arena: self,
+            front: 0,
+            back: self.records.len(),
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn append_meta<'a, I>(
+        &mut self,
+        pos: u32,
+        qual: f32,
+        filter: FilterStatus,
+        ref_bytes: &[u8],
+        alts: I,
+        ad: &[u16],
+        vaf: &[f32],
+        pl: &[u16],
+        gt: [GenotypeAllele; 2],
+        phased: bool,
+        gq: u8,
+        dp: u16,
+        min_dp: Option<u16>,
+        ps: Option<u32>,
+    ) -> ArenaVariantMeta
+    where
+        I: ExactSizeIterator<Item = &'a [u8]>,
+    {
+        let base_off = u32::try_from(self.bases.len()).expect("VariantArena bases overflow u32");
+        self.bases.extend_from_slice(ref_bytes);
+        let alt_start = self.bases.len();
+        let num_alts = alts.len();
+        let alt_len_or_off = if num_alts == 0 {
+            0
+        } else if num_alts == 1 {
+            let mut it = alts;
+            let a0 = it.next().unwrap();
+            self.bases.extend_from_slice(a0);
+            u32::try_from(a0.len()).expect("VariantArena alt len overflow u32")
+        } else {
+            let off = u32::try_from(self.multi_alt_lens.len())
+                .expect("VariantArena multi_alt_lens overflow u32");
+            for alt in alts {
+                self.bases.extend_from_slice(alt);
+                let rel_end = u32::try_from(self.bases.len() - alt_start)
+                    .expect("VariantArena alt offset overflow u32");
+                self.multi_alt_lens.push(rel_end);
+            }
+            off
+        };
+        let u16_off =
+            u32::try_from(self.u16_data.len()).expect("VariantArena u16_data overflow u32");
+        self.u16_data.extend_from_slice(ad);
+        self.u16_data.extend_from_slice(pl);
+        let vaf_off =
+            u32::try_from(self.vaf_data.len()).expect("VariantArena vaf_data overflow u32");
+        self.vaf_data.extend_from_slice(vaf);
+
+        let (flags, min_dp_raw, ps_raw) = pack_var_flags(phased, min_dp, ps);
+        ArenaVariantMeta {
+            pos,
+            qual,
+            ps_raw,
+            base_off,
+            ref_len: u32::try_from(ref_bytes.len()).expect("VariantArena ref_len overflow u32"),
+            alt_len_or_off,
+            u16_off,
+            vaf_off,
+            gt,
+            dp,
+            min_dp_raw,
+            num_alts: u16::try_from(num_alts).expect("VariantArena num_alts overflow u16"),
+            ad_len: u16::try_from(ad.len()).expect("VariantArena ad_len overflow u16"),
+            vaf_len: u16::try_from(vaf.len()).expect("VariantArena vaf_len overflow u16"),
+            pl_len: u16::try_from(pl.len()).expect("VariantArena pl_len overflow u16"),
+            gq,
+            filter,
+            flags,
+            _pad: 0,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_raw<'a, I>(
+        &mut self,
+        pos: u32,
+        qual: f32,
+        filter: FilterStatus,
+        ref_bytes: &[u8],
+        alts: I,
+        ad: &[u16],
+        vaf: &[f32],
+        pl: &[u16],
+        gt: [GenotypeAllele; 2],
+        phased: bool,
+        gq: u8,
+        dp: u16,
+        min_dp: Option<u16>,
+        ps: Option<u32>,
+    ) where
+        I: ExactSizeIterator<Item = &'a [u8]>,
+    {
+        let meta = self.append_meta(
+            pos, qual, filter, ref_bytes, alts, ad, vaf, pl, gt, phased, gq, dp, min_dp, ps,
+        );
+        self.records.push(meta);
+    }
+
+    #[inline]
+    pub fn push_ref(&mut self, rec: &VariantRecord) {
+        self.push_raw(
+            rec.pos,
+            rec.qual,
+            rec.filter,
+            rec.ref_bytes(),
+            rec.iter_alts(),
+            rec.ad(),
+            rec.vaf(),
+            rec.pl(),
+            rec.gt,
+            rec.phased(),
+            rec.gq,
+            rec.dp,
+            rec.min_dp(),
+            rec.ps(),
+        );
+    }
+
+    #[inline]
+    pub fn push_view(&mut self, v: VariantView<'_>) {
+        let meta = *v.meta;
+        let base_off = u32::try_from(self.bases.len()).expect("VariantArena bases overflow u32");
+        self.bases.extend_from_slice(v.ref_bytes());
+        let alt_start = self.bases.len();
+        let num_alts = meta.num_alts as usize;
+        let alt_len_or_off = if num_alts == 0 {
+            0
+        } else if num_alts == 1 {
+            let a0 = v.alt_bytes(0);
+            self.bases.extend_from_slice(a0);
+            u32::try_from(a0.len()).expect("VariantArena alt len overflow u32")
+        } else {
+            let off = u32::try_from(self.multi_alt_lens.len())
+                .expect("VariantArena multi_alt_lens overflow u32");
+            for alt in v.iter_alts() {
+                self.bases.extend_from_slice(alt);
+                let rel_end = u32::try_from(self.bases.len() - alt_start)
+                    .expect("VariantArena alt offset overflow u32");
+                self.multi_alt_lens.push(rel_end);
+            }
+            off
+        };
+        let u16_off =
+            u32::try_from(self.u16_data.len()).expect("VariantArena u16_data overflow u32");
+        self.u16_data.extend_from_slice(v.ad());
+        self.u16_data.extend_from_slice(v.pl());
+        let vaf_off =
+            u32::try_from(self.vaf_data.len()).expect("VariantArena vaf_data overflow u32");
+        self.vaf_data.extend_from_slice(v.vaf());
+        self.records.push(ArenaVariantMeta {
+            base_off,
+            alt_len_or_off,
+            u16_off,
+            vaf_off,
+            ..meta
+        });
+    }
+
+    #[inline]
+    pub fn push(&mut self, rec: VariantRecord) {
+        self.push_ref(&rec);
+    }
+
+    #[inline]
+    pub fn insert(&mut self, idx: usize, rec: VariantRecord) {
+        let meta = self.append_meta(
+            rec.pos,
+            rec.qual,
+            rec.filter,
+            rec.ref_bytes(),
+            rec.iter_alts(),
+            rec.ad(),
+            rec.vaf(),
+            rec.pl(),
+            rec.gt,
+            rec.phased(),
+            rec.gq,
+            rec.dp,
+            rec.min_dp(),
+            rec.ps(),
+        );
+        self.records.insert(idx, meta);
+    }
+}
+
+impl PartialEq for VariantArena {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)
+    }
+}
+
+impl<'a> IntoIterator for &'a VariantArena {
+    type Item = VariantView<'a>;
+    type IntoIter = VariantArenaIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut VariantArena {
+    type Item = &'a mut ArenaVariantMeta;
+    type IntoIter = std::slice::IterMut<'a, ArenaVariantMeta>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.iter_mut()
+    }
+}
+
 /// All DeepVariant records for a single sample within a single Micro-Window (e.g., 131,072 bp).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PackedWindowBuffer {
     pub ref_blocks: Vec<RefBlock>,
-    pub variants: Vec<VariantRecord>,
+    pub variants: VariantArena,
     /// True when synthesized from an existing `--pVCF` cohort rather than a raw gVCF.
     pub is_pvcf_synthesized: bool,
 }
@@ -1912,6 +2616,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<CompactSlice<AlleleBytes, 1>>(), 32);
         assert_eq!(std::mem::size_of::<VariantStorage>(), 40);
         assert_eq!(std::mem::size_of::<VariantRecord>(), 64);
+        assert_eq!(std::mem::size_of::<ArenaVariantMeta>(), 52);
 
         use std::collections::hash_map::DefaultHasher;
         let hash_of = |a: &AlleleBytes| {

@@ -310,7 +310,7 @@ impl WindowBoundaryWarnings {
 }
 
 fn trimmed_qualifying_ref_len(
-    var: &crate::schema::VariantRecord,
+    var: crate::schema::VariantView<'_>,
     eff_ploidy: crate::ploidy::EffectivePloidy,
 ) -> usize {
     let ref_bytes = var.ref_bytes();
