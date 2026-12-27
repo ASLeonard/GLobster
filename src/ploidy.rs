@@ -430,10 +430,10 @@ impl ContigPloidyContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compact_slice;
     use crate::schema::{
         AlleleBytes, FilterStatus, GenotypeAllele, REF_FLAG_HAPLOID, RefBlock, VariantRecord,
     };
-    use smallvec::smallvec;
     use std::fs;
     use tempfile::tempdir;
 
@@ -526,20 +526,20 @@ HG005,unknown
             qual: 50.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 40,
             dp: 20,
             min_dp: None,
-            ad: smallvec![10, 10, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![400, 0, 400, 450, 450, 900],
+            ad: compact_slice![10, 10, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![400, 0, 400, 450, 450, 900],
             ps: None,
         };
         let hom_diploid_var = VariantRecord {
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-            pl: smallvec![52, 99, 0, 990, 990, 990],
+            pl: compact_slice![52, 99, 0, 990, 990, 990],
             ..het_diploid_var.clone()
         };
         let missing_diploid_var = VariantRecord {
@@ -551,17 +551,17 @@ HG005,unknown
             ..het_diploid_var.clone()
         };
         let multiallelic_het_var = VariantRecord {
-            alt_alleles: smallvec![
+            alt_alleles: compact_slice![
                 AlleleBytes::from_slice(b"G"),
                 AlleleBytes::from_slice(b"T")
             ],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
-            pl: smallvec![400, 350, 400, 350, 0, 400, 990, 990, 990, 990],
+            pl: compact_slice![400, 350, 400, 350, 0, 400, 990, 990, 990, 990],
             ..het_diploid_var.clone()
         };
         let haploid_var = VariantRecord {
             gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
-            pl: smallvec![400, 0, 900],
+            pl: compact_slice![400, 0, 900],
             ..het_diploid_var.clone()
         };
 

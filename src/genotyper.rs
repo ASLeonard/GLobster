@@ -6,15 +6,16 @@ use crate::pl::{
     project_variant_local_pl_with_ploidy, project_variant_record_pl_with_mapping,
     reproject_compound_het_spanning_pl,
 };
-use crate::schema::AlleleBytes;
 use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, EffectivePloidy, PloidyConfig};
-use crate::schema::{FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock, VariantRecord};
+use crate::schema::{
+    AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock,
+    StackVec, VariantRecord,
+};
 use crate::unifier::{
     UnifiedSite, UnifiedWindow, has_called_spanning_deletion, is_local_allele_called,
     unify_window_sites_with_carriers,
 };
 use anyhow::{Result, bail};
-use smallvec::SmallVec;
 use std::cell::RefCell;
 
 /// Site-level `FILTER` status for a merged population VCF/BCF record.
@@ -455,26 +456,43 @@ pub struct RichInfoFields {
     pub flags: ExtraInfoFlags,
     pub maf: Option<f32>,
     pub f_missing: Option<f32>,
-    pub ac_hom: SmallVec<[u32; 2]>,
-    pub ac_het: SmallVec<[u32; 2]>,
-    pub ac_hemi: SmallVec<[u32; 2]>,
-    pub hwe: SmallVec<[f32; 2]>,
-    pub exc_het: SmallVec<[f32; 2]>,
-    pub ab: SmallVec<[Option<f32>; 2]>,
-    pub pass_ac: SmallVec<[u32; 2]>,
+    pub ac_hom: Vec<u32>,
+    pub ac_het: Vec<u32>,
+    pub ac_hemi: Vec<u32>,
+    pub hwe: Vec<f32>,
+    pub exc_het: Vec<f32>,
+    pub ab: Vec<Option<f32>>,
+    pub pass_ac: Vec<u32>,
     pub hp: Option<u32>,
+}
+
+impl RichInfoFields {
+    #[inline]
+    pub fn clear(&mut self) {
+        self.flags = ExtraInfoFlags::NONE;
+        self.maf = None;
+        self.f_missing = None;
+        self.ac_hom.clear();
+        self.ac_het.clear();
+        self.ac_hemi.clear();
+        self.hwe.clear();
+        self.exc_het.clear();
+        self.ab.clear();
+        self.pass_ac.clear();
+        self.hp = None;
+    }
 }
 
 /// Per-site scratch accumulators for opt-in rich `INFO` annotations.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RichInfoAccum {
     pub n_diploid_called: u32,
-    pub ac_hom: SmallVec<[u32; 2]>,
-    pub ac_het: SmallVec<[u32; 2]>,
-    pub ac_hemi: SmallVec<[u32; 2]>,
-    pub pass_ac: SmallVec<[u32; 2]>,
-    pub ab_sum: SmallVec<[f64; 2]>,
-    pub ab_cnt: SmallVec<[u32; 2]>,
+    pub ac_hom: Vec<u32>,
+    pub ac_het: Vec<u32>,
+    pub ac_hemi: Vec<u32>,
+    pub pass_ac: Vec<u32>,
+    pub ab_sum: Vec<f64>,
+    pub ab_cnt: Vec<u32>,
 }
 
 impl RichInfoAccum {
@@ -591,13 +609,13 @@ pub struct SampleGenotypeCall {
     /// Minimum read depth across a reference block (`FORMAT/MIN_DP`), `None` if not applicable/missing (`.`).
     pub min_dp: Option<u16>,
     /// 1-based localized alternate allele indices (`FORMAT/LAA`) when VCF v4.5 Local Alleles are enabled; empty otherwise.
-    pub laa: SmallVec<[u16; 2]>,
+    pub laa: Vec<u16>,
     /// Allelic depths (`FORMAT/AD` or `FORMAT/LAD`); empty if missing (`.`).
-    pub ad: SmallVec<[u16; 3]>,
+    pub ad: Vec<u16>,
     /// Variant allele frequencies (`FORMAT/VAF` or `FORMAT/LVAF`); empty if missing (`.`).
-    pub vaf: SmallVec<[f32; 2]>,
+    pub vaf: Vec<f32>,
     /// Projected Phred-scaled genotype likelihoods (`FORMAT/PL` or `FORMAT/LPL`).
-    pub pl: SmallVec<[u16; 6]>,
+    pub pl: Vec<u16>,
     /// Phase set identifier (`FORMAT/PS`), `None` if unphased or not present (`.`).
     pub ps: Option<u32>,
     /// Reason for no-call (`FORMAT/RNC`) per haplotype slot (`NoCallReason::None` when called).
@@ -613,10 +631,10 @@ impl Default for SampleGenotypeCall {
             gq: None,
             dp: None,
             min_dp: None,
-            laa: SmallVec::new(),
-            ad: SmallVec::new(),
-            vaf: SmallVec::new(),
-            pl: SmallVec::new(),
+            laa: Vec::new(),
+            ad: Vec::new(),
+            vaf: Vec::new(),
+            pl: Vec::new(),
             ps: None,
             rnc: [NoCallReason::None; 2],
         }
@@ -1572,10 +1590,10 @@ impl SampleColumns {
             gq,
             dp,
             min_dp,
-            laa: SmallVec::from_slice(self.laa_slice(idx)),
-            ad: SmallVec::from_slice(self.ad_slice(idx)),
-            vaf: SmallVec::from_slice(self.vaf_slice(idx)),
-            pl: SmallVec::from_slice(self.pl_slice(idx)),
+            laa: self.laa_slice(idx).to_vec(),
+            ad: self.ad_slice(idx).to_vec(),
+            vaf: self.vaf_slice(idx).to_vec(),
+            pl: self.pl_slice(idx).to_vec(),
             ps,
             rnc,
         }
@@ -1605,11 +1623,11 @@ pub struct MergedSiteRecord {
     /// Total number of called alleles across all samples (`INFO/AN`).
     pub info_an: u32,
     /// Alternate allele counts for each cohort ALT allele (`INFO/AC`).
-    pub info_ac: SmallVec<[u32; 2]>,
+    pub info_ac: Vec<u32>,
     /// Alternate allele frequencies (`AC / AN`) for each cohort ALT allele (`INFO/AF`).
-    pub info_af: SmallVec<[f32; 2]>,
+    pub info_af: Vec<f32>,
     /// Phred-scaled per-allele quality scores (`INFO/AQ`) for each cohort ALT allele.
-    pub info_aq: SmallVec<[u32; 2]>,
+    pub info_aq: Vec<u32>,
     /// Combined read depth across all samples (`INFO/DP`).
     pub info_dp: u32,
     /// Opt-in rich cohort `INFO` annotations (`--info`).
@@ -1726,7 +1744,7 @@ pub trait FormatAggregator: Sync {
 /// Converts a dense cohort [`SampleGenotypeCall`] into VCF v4.5 Local Alleles form (`LAA`, `LAD`,
 /// `LVAF`, `LPL`) in place.
 pub(crate) fn localize_dense_call(call: &mut SampleGenotypeCall) {
-    let mut laa: SmallVec<[u16; 2]> = SmallVec::new();
+    let mut laa: Vec<u16> = Vec::new();
     for g in call.gt {
         if let Some(idx) = g.index()
             && idx >= 1
@@ -1759,7 +1777,7 @@ pub(crate) fn localize_dense_call(call: &mut SampleGenotypeCall) {
     }
 
     if !call.ad.is_empty() {
-        let mut new_ad = SmallVec::with_capacity(1 + laa.len());
+        let mut new_ad = Vec::with_capacity(1 + laa.len());
         new_ad.push(call.ad[0]);
         for &a in &laa {
             new_ad.push(call.ad.get(a as usize).copied().unwrap_or(0));
@@ -1768,7 +1786,7 @@ pub(crate) fn localize_dense_call(call: &mut SampleGenotypeCall) {
     }
 
     if !call.vaf.is_empty() {
-        let mut new_vaf = SmallVec::with_capacity(laa.len());
+        let mut new_vaf = Vec::with_capacity(laa.len());
         for &a in &laa {
             new_vaf.push(call.vaf.get(a as usize - 1).copied().unwrap_or(0.0));
         }
@@ -1776,7 +1794,7 @@ pub(crate) fn localize_dense_call(call: &mut SampleGenotypeCall) {
     }
 
     if !call.pl.is_empty() {
-        let mut new_pl = SmallVec::new();
+        let mut new_pl = Vec::new();
         let is_missing_gt =
             call.gt[0].is_missing() && (call.is_haploid() || call.gt[1].is_missing());
         if laa.is_empty() && is_missing_gt {
@@ -1788,7 +1806,7 @@ pub(crate) fn localize_dense_call(call: &mut SampleGenotypeCall) {
             }
             call.pl = new_pl;
         } else {
-            let mut indices: SmallVec<[usize; 4]> = SmallVec::with_capacity(1 + laa.len());
+            let mut indices: StackVec<usize, 4> = StackVec::with_capacity(1 + laa.len());
             indices.push(0);
             for &a in &laa {
                 indices.push(a as usize);
@@ -1822,7 +1840,8 @@ pub(crate) fn expand_local_call_to_dense(
         return;
     }
 
-    let mut global_to_local: SmallVec<[Option<usize>; 8]> = smallvec::smallvec![None; num_alts + 1];
+    let mut global_to_local: StackVec<Option<usize>, 8> = StackVec::new();
+    global_to_local.resize(num_alts + 1, None);
     global_to_local[0] = Some(0);
     for (loc_i, &g_idx) in call.laa.iter().enumerate() {
         let g = g_idx as usize;
@@ -1832,7 +1851,7 @@ pub(crate) fn expand_local_call_to_dense(
     }
 
     if !call.ad.is_empty() {
-        let mut dense_ad = smallvec::smallvec![0u16; 1 + num_alts];
+        let mut dense_ad = vec![0u16; 1 + num_alts];
         dense_ad[0] = call.ad[0];
         for (loc_i, &g_idx) in call.laa.iter().enumerate() {
             let g = g_idx as usize;
@@ -1844,7 +1863,7 @@ pub(crate) fn expand_local_call_to_dense(
     }
 
     if !call.vaf.is_empty() {
-        let mut dense_vaf = smallvec::smallvec![0.0f32; num_alts];
+        let mut dense_vaf = vec![0.0f32; num_alts];
         for (loc_i, &g_idx) in call.laa.iter().enumerate() {
             let g = g_idx as usize;
             if g >= 1 && g <= num_alts {
@@ -1856,7 +1875,7 @@ pub(crate) fn expand_local_call_to_dense(
 
     let total_alleles = 1 + num_alts;
     let is_missing_gt = call.gt[0].is_missing() && (call.is_haploid() || call.gt[1].is_missing());
-    let mut dense_pl = SmallVec::new();
+    let mut dense_pl = Vec::new();
     if call.pl.is_empty() {
         if is_missing_gt {
             let len = if ploidy == EffectivePloidy::Haploid {
@@ -2004,7 +2023,7 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             return;
         }
 
-        let mut cohort_to_sample: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut cohort_to_sample: StackVec<usize, 8> = StackVec::new();
         call.gt = project_variant_record_pl_with_mapping(
             var,
             &site.ref_allele,
@@ -2176,7 +2195,7 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             return;
         }
 
-        let mut local_to_sample: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut local_to_sample: StackVec<usize, 4> = StackVec::new();
         call.gt = project_variant_local_pl_with_ploidy(
             var,
             &site.ref_allele,
@@ -2348,7 +2367,7 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
             // `*` is absent (or unrepresentable in `u16` `GenotypeAllele`/`LAA`). In dense mode,
             // `project_spanning_variant_pl_with_ploidy` maps every non-`*` cohort ALT identically,
             // so evaluating a <=1-ALT proxy site and localizing matches dense bit-for-bit in O(1).
-            let mut proxy_alts = SmallVec::new();
+            let mut proxy_alts = CompactSlice::new();
             if !site.alt_alleles.is_empty() {
                 proxy_alts.push(AlleleBytes::from_slice(b"N"));
             }
@@ -2356,7 +2375,7 @@ impl FormatAggregator for DefaultDeepVariantAggregator {
                 pos: site.pos,
                 ref_allele: site.ref_allele.clone(),
                 alt_alleles: proxy_alts,
-                uncalled_alts: SmallVec::new(),
+                uncalled_alts: CompactSlice::new(),
                 qual: site.qual,
             };
             self.fill_from_spanning_variant_with_ploidy(&proxy_site, span_var, ploidy, call);
@@ -2595,7 +2614,7 @@ pub(crate) fn reconcile_short_uncalled_span(
                 && !call.pl.is_empty()
                 && call.pl.len() == diploid_pl_count(total_local)
             {
-                let mut allele_present: SmallVec<[bool; 8]> = SmallVec::with_capacity(total_local);
+                let mut allele_present: StackVec<bool, 8> = StackVec::with_capacity(total_local);
                 allele_present.push(true);
                 for &c_idx_u16 in &call.laa {
                     let present = site
@@ -2638,7 +2657,7 @@ pub(crate) fn reconcile_short_uncalled_span(
             if ploidy == EffectivePloidy::Diploid
                 && call.pl.len() == diploid_pl_count(total_alleles)
             {
-                let mut allele_present: SmallVec<[bool; 8]> = SmallVec::with_capacity(total_alleles);
+                let mut allele_present: StackVec<bool, 8> = StackVec::with_capacity(total_alleles);
                 allele_present.push(true); // REF
                 for c_alt in &site.alt_alleles {
                     let present = var.alt_alleles.iter().any(|s_alt| {
@@ -2817,8 +2836,8 @@ pub(crate) fn merge_compound_het_spanning_del(
                 if ins_pos == old_laa_len {
                     call.pl.resize(diploid_pl_count(new_total_local), 0);
                 } else {
-                    let mut expanded_pl: SmallVec<[u16; 6]> =
-                        SmallVec::with_capacity(diploid_pl_count(new_total_local));
+                    let mut expanded_pl: Vec<u16> =
+                        Vec::with_capacity(diploid_pl_count(new_total_local));
                     for nk in 0..new_total_local {
                         for nj in 0..=nk {
                             if nj == star_local_idx || nk == star_local_idx {
@@ -2882,7 +2901,7 @@ pub(crate) fn merge_compound_het_spanning_del(
 /// Missing sample genotypes (`./.` or `.`) always contribute `0` so uncertain `<*>` reference
 /// blocks cannot falsely inflate `INFO/AQ` for cohort alternate alleles.
 #[inline]
-fn update_sample_allele_aq(
+pub(crate) fn update_sample_allele_aq(
     call: &SampleGenotypeCall,
     num_cohort_alts: usize,
     local_alleles: bool,
@@ -2980,16 +2999,6 @@ fn update_sample_allele_aq(
     }
 }
 
-pub(crate) fn compute_sample_allele_aq(
-    call: &SampleGenotypeCall,
-    num_cohort_alts: usize,
-    local_alleles: bool,
-) -> SmallVec<[u32; 2]> {
-    let mut info_aq = smallvec::smallvec![0; num_cohort_alts];
-    update_sample_allele_aq(call, num_cohort_alts, local_alleles, &mut info_aq);
-    info_aq
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 struct SampleSweepCursor {
     var_cursor: usize,
@@ -3056,17 +3065,17 @@ impl TileSlot {
             merged: MergedSiteRecord {
                 site: UnifiedSite {
                     pos: 0,
-                    ref_allele: SmallVec::new(),
-                    alt_alleles: SmallVec::new(),
-                    uncalled_alts: SmallVec::new(),
+                    ref_allele: AlleleBytes::new(),
+                    alt_alleles: CompactSlice::new(),
+                    uncalled_alts: CompactSlice::new(),
                     qual: 0.0,
                 },
                 filter: SiteFilter::PASS,
                 info_ns: 0,
                 info_an: 0,
-                info_ac: SmallVec::new(),
-                info_af: SmallVec::new(),
-                info_aq: SmallVec::new(),
+                info_ac: Vec::new(),
+                info_af: Vec::new(),
+                info_aq: Vec::new(),
                 info_dp: 0,
                 rich_info: RichInfoFields::default(),
                 samples: SampleColumns::with_capacity(num_samples, 1),
@@ -3096,7 +3105,7 @@ impl TileSlot {
         self.merged.info_af.resize(k, 0.0);
         self.merged.info_aq.clear();
         self.merged.info_aq.resize(k, 0);
-        self.merged.rich_info = RichInfoFields::default();
+        self.merged.rich_info.clear();
         self.merged.samples.prepare_for_site_with_options(
             num_samples,
             k,
@@ -4211,9 +4220,10 @@ pub fn genotype_window_with_config<A: FormatAggregator>(
 
 #[cfg(test)]
 mod tests {
+    use crate::schema::CompactSlice;
     use super::*;
     use crate::schema::{AlleleBytes, FilterStatus};
-    use smallvec::smallvec;
+    use crate::compact_slice;
 
     #[test]
     fn test_two_pointer_window_genotyping() {
@@ -4225,15 +4235,15 @@ mod tests {
             qual: 35.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: true,
             gq: 35,
             dp: 30,
             min_dp: None,
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![350, 0, 320, 400, 380, 900],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![350, 0, 320, 400, 380, 900],
             ps: Some(1000),
         });
         s0.ref_blocks.push(RefBlock::new_full(
@@ -4269,15 +4279,15 @@ mod tests {
             qual: 60.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
             phased: false,
             gq: 60,
             dp: 22,
             min_dp: None,
-            ad: smallvec![0, 22, 0],
-            vaf: smallvec![1.0, 0.0],
-            pl: smallvec![600, 60, 0, 620, 80, 900],
+            ad: compact_slice![0, 22, 0],
+            vaf: compact_slice![1.0, 0.0],
+            pl: compact_slice![600, 60, 0, 620, 80, 900],
             ps: None,
         });
 
@@ -4354,15 +4364,15 @@ mod tests {
             qual: 12.0,
             filter: FilterStatus::LowQual,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 12,
             dp: 8,
             min_dp: None,
-            ad: smallvec![4, 4, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![120, 0, 100, 150, 130, 300],
+            ad: compact_slice![4, 4, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![120, 0, 100, 150, 130, 300],
             ps: None,
         });
         s0.variants.push(VariantRecord {
@@ -4370,15 +4380,15 @@ mod tests {
             qual: 25.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
             gt: [GenotypeAllele::REF, GenotypeAllele::REF],
             phased: false,
             gq: 25,
             dp: 20,
             min_dp: None,
-            ad: smallvec![20, 0, 0],
-            vaf: smallvec![0.0, 0.0],
-            pl: smallvec![0, 25, 250, 30, 260, 300],
+            ad: compact_slice![20, 0, 0],
+            vaf: compact_slice![0.0, 0.0],
+            pl: compact_slice![0, 25, 250, 30, 260, 300],
             ps: None,
         });
         s0.variants.push(VariantRecord {
@@ -4386,15 +4396,15 @@ mod tests {
             qual: 50.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 45,
             dp: 25,
             min_dp: None,
-            ad: smallvec![12, 13, 0],
-            vaf: smallvec![0.52, 0.0],
-            pl: smallvec![500, 0, 480, 550, 520, 990],
+            ad: compact_slice![12, 13, 0],
+            vaf: compact_slice![0.52, 0.0],
+            pl: compact_slice![500, 0, 480, 550, 520, 990],
             ps: None,
         });
 
@@ -4408,7 +4418,7 @@ mod tests {
             qual: 45.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"CA"),
-            alt_alleles: smallvec![
+            alt_alleles: compact_slice![
                 AlleleBytes::from_slice(b"C"),
                 AlleleBytes::from_slice(b"CAA")
             ],
@@ -4417,9 +4427,9 @@ mod tests {
             gq: 40,
             dp: 22,
             min_dp: None,
-            ad: smallvec![10, 12, 0, 0],
-            vaf: smallvec![0.5455, 0.0, 0.0],
-            pl: smallvec![350, 0, 320, 360, 340, 700, 400, 380, 720, 900],
+            ad: compact_slice![10, 12, 0, 0],
+            vaf: compact_slice![0.5455, 0.0, 0.0],
+            pl: compact_slice![350, 0, 320, 360, 340, 700, 400, 380, 720, 900],
             ps: None,
         });
         s1.ref_blocks.push(RefBlock::new(212, 219, 6, 30, 300, 30, 0));
@@ -4428,7 +4438,7 @@ mod tests {
             qual: 45.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: smallvec![
+            alt_alleles: compact_slice![
                 AlleleBytes::from_slice(b"CA"),
                 AlleleBytes::from_slice(b"CAA")
             ],
@@ -4437,9 +4447,9 @@ mod tests {
             gq: 40,
             dp: 22,
             min_dp: None,
-            ad: smallvec![2, 10, 10, 0],
-            vaf: smallvec![0.4545, 0.4545, 0.0],
-            pl: smallvec![380, 350, 360, 370, 0, 340, 420, 400, 410, 990],
+            ad: compact_slice![2, 10, 10, 0],
+            vaf: compact_slice![0.4545, 0.4545, 0.0],
+            pl: compact_slice![380, 350, 360, 370, 0, 340, 420, 400, 410, 990],
             ps: None,
         });
         s1.ref_blocks
@@ -4560,7 +4570,7 @@ mod tests {
             qual: 48.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ACGT"),
-            alt_alleles: smallvec![
+            alt_alleles: compact_slice![
                 AlleleBytes::from_slice(b"GCGT"),
                 AlleleBytes::from_slice(b"A")
             ],
@@ -4569,9 +4579,9 @@ mod tests {
             gq: 48,
             dp: 30,
             min_dp: None,
-            ad: smallvec![14, 15, 1, 0],
-            vaf: smallvec![0.5, 0.0333, 0.0],
-            pl: smallvec![400, 0, 380, 410, 420, 800, 430, 440, 850, 990],
+            ad: compact_slice![14, 15, 1, 0],
+            vaf: compact_slice![0.5, 0.0333, 0.0],
+            pl: compact_slice![400, 0, 380, 410, 420, 800, 430, 440, 850, 990],
             ps: None,
         });
 
@@ -4635,15 +4645,15 @@ mod tests {
             qual: 60.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ACGT"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: true,
             gq: 48,
             dp: 30,
             min_dp: None,
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![400, 0, 380, 420, 430, 900],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![400, 0, 380, 420, 430, 900],
             ps: Some(1000),
         });
 
@@ -4666,15 +4676,15 @@ mod tests {
             qual: 50.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 45,
             dp: 26,
             min_dp: None,
-            ad: smallvec![13, 13, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![350, 0, 320, 400, 380, 900],
+            ad: compact_slice![13, 13, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![350, 0, 320, 400, 380, 900],
             ps: None,
         });
         s1.ref_blocks.push(RefBlock::new_full(
@@ -4697,15 +4707,15 @@ mod tests {
             qual: 80.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ACGT"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
             phased: false,
             gq: 60,
             dp: 28,
             min_dp: None,
-            ad: smallvec![0, 28, 0],
-            vaf: smallvec![1.0, 0.0],
-            pl: smallvec![800, 80, 0, 820, 90, 990],
+            ad: compact_slice![0, 28, 0],
+            vaf: compact_slice![1.0, 0.0],
+            pl: compact_slice![800, 80, 0, 820, 90, 990],
             ps: None,
         });
 
@@ -4716,15 +4726,15 @@ mod tests {
             qual: 55.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ACGT"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 42,
             dp: 24,
             min_dp: None,
-            ad: smallvec![12, 12, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![360, 0, 340, 390, 370, 800],
+            ad: compact_slice![12, 12, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![360, 0, 340, 390, 370, 800],
             ps: None,
         });
         s3.variants.push(VariantRecord {
@@ -4732,15 +4742,15 @@ mod tests {
             qual: 45.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 40,
             dp: 24,
             min_dp: None,
-            ad: smallvec![0, 12, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![300, 0, 280, 330, 310, 750],
+            ad: compact_slice![0, 12, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![300, 0, 280, 330, 310, 750],
             ps: None,
         });
 
@@ -4835,15 +4845,15 @@ mod tests {
             qual: 24.6,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 22,
             dp: 497,
             min_dp: None,
-            ad: smallvec![344, 153, 0],
-            vaf: smallvec![0.3078, 0.0],
-            pl: smallvec![24, 0, 25, 990, 990, 990],
+            ad: compact_slice![344, 153, 0],
+            vaf: compact_slice![0.3078, 0.0],
+            pl: compact_slice![24, 0, 25, 990, 990, 990],
             ps: None,
         });
 
@@ -4868,15 +4878,15 @@ mod tests {
             qual: 1.2,
             filter: FilterStatus::NoCall,
             ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
             phased: false,
             gq: 6,
             dp: 259,
             min_dp: None,
-            ad: smallvec![210, 49, 0],
-            vaf: smallvec![0.1892, 0.0],
-            pl: smallvec![0, 4, 33, 990, 990, 990],
+            ad: compact_slice![210, 49, 0],
+            vaf: compact_slice![0.1892, 0.0],
+            pl: compact_slice![0, 4, 33, 990, 990, 990],
             ps: None,
         });
 
@@ -4888,7 +4898,7 @@ mod tests {
             qual: 99.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"CGAGAGA"),
-            alt_alleles: smallvec![
+            alt_alleles: compact_slice![
                 AlleleBytes::from_slice(b"C"),
                 AlleleBytes::from_slice(b"CGAGA")
             ],
@@ -4897,9 +4907,9 @@ mod tests {
             gq: 61,
             dp: 28,
             min_dp: None,
-            ad: smallvec![6, 12, 10, 0],
-            vaf: smallvec![0.4286, 0.3571, 0.0],
-            pl: smallvec![99, 62, 71, 74, 0, 76, 990, 990, 990, 990],
+            ad: compact_slice![6, 12, 10, 0],
+            vaf: compact_slice![0.4286, 0.3571, 0.0],
+            pl: compact_slice![99, 62, 71, 74, 0, 76, 990, 990, 990, 990],
             ps: None,
         });
 
@@ -4908,15 +4918,15 @@ mod tests {
             qual: 0.0,
             filter: FilterStatus::RefCall,
             ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"CGA")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"CGA")],
             gt: [GenotypeAllele::REF, GenotypeAllele::REF],
             phased: false,
             gq: 22,
             dp: 25,
             min_dp: None,
-            ad: smallvec![21, 3, 0],
-            vaf: smallvec![0.12, 0.0],
-            pl: smallvec![0, 22, 41, 990, 990, 990],
+            ad: compact_slice![21, 3, 0],
+            vaf: compact_slice![0.12, 0.0],
+            pl: compact_slice![0, 22, 41, 990, 990, 990],
             ps: None,
         });
         s1.ref_blocks
@@ -4931,15 +4941,15 @@ mod tests {
             qual: 0.6,
             filter: FilterStatus::NoCall,
             ref_allele: AlleleBytes::from_slice(b"CGA"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"C")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"C")],
             gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
             phased: false,
             gq: 9,
             dp: 10,
             min_dp: None,
-            ad: smallvec![8, 2, 0],
-            vaf: smallvec![0.2, 0.0],
-            pl: smallvec![0, 8, 36, 990, 990, 990],
+            ad: compact_slice![8, 2, 0],
+            vaf: compact_slice![0.2, 0.0],
+            pl: compact_slice![0, 8, 36, 990, 990, 990],
             ps: None,
         });
         s2.ref_blocks
@@ -5005,15 +5015,15 @@ mod tests {
             qual: 60.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ACGT"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::REF],
             phased: true,
             gq: 48,
             dp: 30,
             min_dp: None,
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![400, 0, 380, 420, 430, 900],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![400, 0, 380, 420, 430, 900],
             ps: Some(100),
         });
         s0.variants.push(VariantRecord {
@@ -5021,15 +5031,15 @@ mod tests {
             qual: 50.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: true,
             gq: 42,
             dp: 28,
             min_dp: None,
-            ad: smallvec![0, 14, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![350, 0, 320, 400, 380, 900],
+            ad: compact_slice![0, 14, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![350, 0, 320, 400, 380, 900],
             ps: Some(100),
         });
 
@@ -5040,15 +5050,15 @@ mod tests {
             qual: 60.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ACGT"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::REF],
             phased: true,
             gq: 48,
             dp: 30,
             min_dp: None,
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![400, 0, 380, 420, 430, 900],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![400, 0, 380, 420, 430, 900],
             ps: Some(100),
         });
         s1.variants.push(VariantRecord {
@@ -5056,15 +5066,15 @@ mod tests {
             qual: 50.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: true,
             gq: 42,
             dp: 28,
             min_dp: None,
-            ad: smallvec![0, 14, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![350, 0, 320, 400, 380, 900],
+            ad: compact_slice![0, 14, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![350, 0, 320, 400, 380, 900],
             ps: Some(900),
         });
 
@@ -5077,15 +5087,15 @@ mod tests {
             qual: 50.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::REF],
             phased: false,
             gq: 40,
             dp: 25,
             min_dp: None,
-            ad: smallvec![12, 13, 0],
-            vaf: smallvec![0.52, 0.0],
-            pl: smallvec![350, 0, 320, 400, 380, 900],
+            ad: compact_slice![12, 13, 0],
+            vaf: compact_slice![0.52, 0.0],
+            pl: compact_slice![350, 0, 320, 400, 380, 900],
             ps: Some(500),
         });
 
@@ -5133,7 +5143,7 @@ mod tests {
         // Edge case 1: local 1/2 (two distinct concrete ALTs) overlapped by upstream het deletion
         // must NOT have GT/AD/GQ/PL mutated.
         let mut multi_site = m1.site.clone();
-        multi_site.alt_alleles = smallvec![
+        multi_site.alt_alleles = compact_slice![
             AlleleBytes::from_slice(b"T"),
             AlleleBytes::from_slice(b"C"),
             AlleleBytes::from_slice(b"*"),
@@ -5145,10 +5155,10 @@ mod tests {
             gq: Some(60),
             dp: Some(30),
             min_dp: None,
-            laa: smallvec::SmallVec::new(),
-            ad: smallvec![0, 15, 15, 0],
-            vaf: smallvec![0.5, 0.5, 0.0],
-            pl: smallvec![800, 400, 300, 400, 0, 300, 900, 500, 500, 990],
+            laa: Vec::new(),
+            ad: vec![0, 15, 15, 0],
+            vaf: vec![0.5, 0.5, 0.0],
+            pl: vec![800, 400, 300, 400, 0, 300, 900, 500, 500, 990],
             ps: None,
             rnc: [NoCallReason::None; 2],
         };
@@ -5173,10 +5183,10 @@ mod tests {
             gq: Some(60),
             dp: Some(30),
             min_dp: None,
-            laa: smallvec::SmallVec::new(),
-            ad: smallvec![0, 30, 0],
-            vaf: smallvec![1.0, 0.0],
-            pl: smallvec![800, 90, 0, 900, 100, 990],
+            laa: Vec::new(),
+            ad: vec![0, 30, 0],
+            vaf: vec![1.0, 0.0],
+            pl: vec![800, 90, 0, 900, 100, 990],
             ps: None,
             rnc: [NoCallReason::None; 2],
         };
@@ -5288,19 +5298,19 @@ mod tests {
             dp: 30,
             min_dp: Some(25),
             ad: if alts.len() == 1 {
-                smallvec![15, 15, 0]
+                compact_slice![15, 15, 0]
             } else {
-                smallvec![10, 10, 10, 0]
+                compact_slice![10, 10, 10, 0]
             },
             vaf: if alts.len() == 1 {
-                smallvec![0.5, 0.0]
+                compact_slice![0.5, 0.0]
             } else {
-                smallvec![0.3333, 0.3333, 0.0]
+                compact_slice![0.3333, 0.3333, 0.0]
             },
             pl: if alts.len() == 1 {
-                smallvec![300, 0, 280, 350, 340, 900]
+                compact_slice![300, 0, 280, 350, 340, 900]
             } else {
-                smallvec![400, 100, 200, 50, 0, 180, 410, 390, 420, 950]
+                compact_slice![400, 100, 200, 50, 0, 180, 410, 390, 420, 950]
             },
             ps,
         };
@@ -5693,15 +5703,15 @@ mod tests {
                 alt_alleles: (0..num_alts)
                     .map(|i| vec![b'C', b'A' + (i as u8)].into())
                     .collect(),
-                uncalled_alts: smallvec::smallvec![],
+                uncalled_alts: compact_slice![],
                 qual: 42.0,
             },
             filter: SiteFilter::PASS,
             info_ns: cols.len() as u32,
             info_an: (cols.len() as u32) * 2,
-            info_ac: smallvec::smallvec![1; num_alts],
-            info_af: smallvec::smallvec![0.1; num_alts],
-            info_aq: smallvec::smallvec![30; num_alts],
+            info_ac: vec![1; num_alts],
+            info_af: vec![0.1; num_alts],
+            info_aq: vec![30; num_alts],
             info_dp: 100,
             rich_info: RichInfoFields::default(),
             samples: cols,
@@ -5723,10 +5733,10 @@ mod tests {
                         gq: Some(9),
                         dp: Some(11),
                         min_dp: Some(7),
-                        laa: smallvec::SmallVec::new(),
-                        ad: smallvec::smallvec![1; 1 + num_alts],
-                        vaf: smallvec::smallvec![0.25; num_alts],
-                        pl: smallvec::smallvec![99; diploid_pl_count(1 + num_alts)],
+                        laa: Vec::new(),
+                        ad: vec![1; 1 + num_alts],
+                        vaf: vec![0.25; num_alts],
+                        pl: vec![99; diploid_pl_count(1 + num_alts)],
                         ps: Some(500),
                         rnc: [NoCallReason::MissingData, NoCallReason::None],
                     },
@@ -5765,19 +5775,19 @@ mod tests {
                 gq: Some(45),
                 dp: Some(32),
                 min_dp: None,
-                laa: smallvec::SmallVec::new(),
+                laa: Vec::new(),
                 ad: if trigger_widen {
-                    smallvec::smallvec![10, 11, 2, 1]
+                    vec![10, 11, 2, 1]
                 } else {
-                    let mut ad = smallvec::smallvec![16; 1 + num_alts];
+                    let mut ad = vec![16; 1 + num_alts];
                     ad[1] = 15;
                     ad
                 },
-                vaf: smallvec::smallvec![0.48; num_alts],
+                vaf: vec![0.48; num_alts],
                 pl: if trigger_widen {
-                    smallvec::smallvec![200, 0, 150, 990, 990, 990]
+                    vec![200, 0, 150, 990, 990, 990]
                 } else {
-                    smallvec::smallvec![180; diploid_pl_count(1 + num_alts)]
+                    vec![180; diploid_pl_count(1 + num_alts)]
                 },
                 ps: Some(12345),
                 rnc: [NoCallReason::None; 2],
@@ -5797,7 +5807,7 @@ mod tests {
                             PreparedAutosomalRef::from_block(b),
                             num_alts,
                         );
-                        let mut pl = smallvec::smallvec![b.pl_11; pl_count];
+                        let mut pl = vec![b.pl_11; pl_count];
                         pl[0] = 0;
                         let mut idx = 1;
                         for k in 1..(1 + num_alts) {
@@ -5811,9 +5821,9 @@ mod tests {
                             gq: Some(b.gq),
                             dp: Some(b.dp),
                             min_dp: Some(b.min_dp),
-                            laa: smallvec::SmallVec::new(),
-                            ad: smallvec::SmallVec::new(),
-                            vaf: smallvec::SmallVec::new(),
+                            laa: Vec::new(),
+                            ad: Vec::new(),
+                            vaf: Vec::new(),
                             pl,
                             ps: None,
                             rnc: [NoCallReason::None; 2],
@@ -5876,15 +5886,15 @@ mod tests {
             },
             filter,
             ref_allele: AlleleBytes::from_slice(ref_b),
-            alt_alleles: smallvec![AlleleBytes::from_slice(alt_b)],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(alt_b)],
             gt,
             phased: false,
             gq,
             dp,
             min_dp: None,
-            ad: smallvec![dp / 2, dp - dp / 2],
-            vaf: smallvec![0.5],
-            pl: smallvec![500, 0, 500],
+            ad: compact_slice![dp / 2, dp - dp / 2],
+            vaf: compact_slice![0.5],
+            pl: compact_slice![500, 0, 500],
             ps: None,
         };
 
@@ -6104,9 +6114,9 @@ mod tests {
         let agg = DefaultDeepVariantAggregator;
         let site = crate::unifier::UnifiedSite {
             pos: 1000,
-            ref_allele: smallvec![b'A'],
-            alt_alleles: smallvec![smallvec![b'G']],
-            uncalled_alts: smallvec![],
+            ref_allele: compact_slice![b'A'],
+            alt_alleles: compact_slice![compact_slice![b'G']],
+            uncalled_alts: compact_slice![],
             qual: 50.0,
         };
         // Variant with ALT="T" called as 0/1 -> unrepresented at cohort site A->G => LostAllele ('L')
@@ -6190,15 +6200,15 @@ mod tests {
             qual: 50.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: true,
             gq: 20, // Fails min_sample_gq = 30 -> 'Q'
             dp: 25, // Passes min_sample_dp = 10
             min_dp: None,
-            ad: smallvec![12, 13],
-            vaf: smallvec![0.52],
-            pl: smallvec![200, 0, 220],
+            ad: compact_slice![12, 13],
+            vaf: compact_slice![0.52],
+            pl: compact_slice![200, 0, 220],
             ps: Some(1000),
         });
 
@@ -6337,15 +6347,15 @@ mod tests {
             qual: 60.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"AA")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"AA")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 50,
             dp: 40,
             min_dp: None,
-            ad: smallvec![10, 30],
-            vaf: smallvec![0.75],
-            pl: smallvec![500, 0, 400],
+            ad: compact_slice![10, 30],
+            vaf: compact_slice![0.75],
+            pl: compact_slice![500, 0, 400],
             ps: None,
         });
         let mut s1 = PackedWindowBuffer::new();
@@ -6354,15 +6364,15 @@ mod tests {
             qual: 10.0,
             filter: FilterStatus::RefCall,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"AA")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"AA")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
             phased: false,
             gq: 15,
             dp: 20,
             min_dp: None,
-            ad: smallvec![0, 20],
-            vaf: smallvec![1.0],
-            pl: smallvec![400, 50, 0],
+            ad: compact_slice![0, 20],
+            vaf: compact_slice![1.0],
+            pl: compact_slice![400, 50, 0],
             ps: None,
         });
         let mut s2 = PackedWindowBuffer::new();
@@ -6371,15 +6381,15 @@ mod tests {
             qual: 50.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"AA")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"AA")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
             phased: false,
             gq: 40,
             dp: 20,
             min_dp: None,
-            ad: smallvec![0, 20],
-            vaf: smallvec![1.0],
-            pl: smallvec![400, 0],
+            ad: compact_slice![0, 20],
+            vaf: compact_slice![1.0],
+            pl: compact_slice![400, 0],
             ps: None,
         });
         let s3 = PackedWindowBuffer::new();
@@ -6422,7 +6432,7 @@ mod tests {
                 qual: 50.0,
                 filter: FilterStatus::Pass,
                 ref_allele: AlleleBytes::from_slice(b"A"),
-                alt_alleles: smallvec![
+                alt_alleles: compact_slice![
                     AlleleBytes::from_slice(b"G"),
                     AlleleBytes::from_slice(b"T")
                 ],
@@ -6431,9 +6441,9 @@ mod tests {
                 gq: 40,
                 dp: 20,
                 min_dp: None,
-                ad: smallvec![],
-                vaf: smallvec![],
-                pl: smallvec![],
+                ad: compact_slice![],
+                vaf: compact_slice![],
+                pl: compact_slice![],
                 ps: None,
             });
             b
@@ -6485,7 +6495,7 @@ mod tests {
             qual: 91.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
-            alt_alleles: smallvec![
+            alt_alleles: compact_slice![
                 AlleleBytes::from_slice(b"A"),
                 AlleleBytes::from_slice(b"AAACAAAAAAAC"),
             ],
@@ -6494,9 +6504,9 @@ mod tests {
             gq: 48,
             dp: 33,
             min_dp: None,
-            ad: smallvec![6, 11, 15, 0],
-            vaf: smallvec![0.333333, 0.454545, 0.0],
-            pl: smallvec![72, 36, 66, 30, 0, 58, 990, 990, 990, 990],
+            ad: compact_slice![6, 11, 15, 0],
+            vaf: compact_slice![0.333333, 0.454545, 0.0],
+            pl: compact_slice![72, 36, 66, 30, 0, 58, 990, 990, 990, 990],
             ps: Some(34_825_202),
         });
         s0.ref_blocks
@@ -6509,7 +6519,7 @@ mod tests {
             qual: 80.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
-            alt_alleles: smallvec![
+            alt_alleles: compact_slice![
                 AlleleBytes::from_slice(b"A"),
                 AlleleBytes::from_slice(b"AA"),
             ],
@@ -6518,9 +6528,9 @@ mod tests {
             gq: 40,
             dp: 30,
             min_dp: None,
-            ad: smallvec![2, 14, 14, 0],
-            vaf: smallvec![0.4667, 0.4667, 0.0],
-            pl: smallvec![80, 45, 50, 40, 0, 48, 990, 990, 990, 990],
+            ad: compact_slice![2, 14, 14, 0],
+            vaf: compact_slice![0.4667, 0.4667, 0.0],
+            pl: compact_slice![80, 45, 50, 40, 0, 48, 990, 990, 990, 990],
             ps: None,
         });
         s1.ref_blocks
@@ -6534,15 +6544,15 @@ mod tests {
             qual: 50.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"AAAAC")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"AAAAC")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 36,
             dp: 29,
             min_dp: None,
-            ad: smallvec![23, 5, 0],
-            vaf: smallvec![0.1724, 0.0],
-            pl: smallvec![15, 0, 23, 990, 990, 990],
+            ad: compact_slice![23, 5, 0],
+            vaf: compact_slice![0.1724, 0.0],
+            pl: compact_slice![15, 0, 23, 990, 990, 990],
             ps: None,
         });
         s2.ref_blocks
@@ -6601,15 +6611,15 @@ mod tests {
             qual: 52.5,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
             phased: false,
             gq: 52,
             dp: 28,
             min_dp: None,
-            ad: smallvec![0, 28, 0],
-            vaf: smallvec![1.0, 0.0],
-            pl: smallvec![52, 99, 0, 990, 990, 990],
+            ad: compact_slice![0, 28, 0],
+            vaf: compact_slice![1.0, 0.0],
+            pl: compact_slice![52, 99, 0, 990, 990, 990],
             ps: None,
         });
         male.ref_blocks
@@ -6627,15 +6637,15 @@ mod tests {
             qual: 45.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 40,
             dp: 30,
             min_dp: None,
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![400, 0, 420, 450, 450, 900],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![400, 0, 420, 450, 450, 900],
             ps: None,
         });
         female.variants.push(VariantRecord {
@@ -6643,15 +6653,15 @@ mod tests {
             qual: 45.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 40,
             dp: 30,
             min_dp: None,
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![400, 0, 420, 450, 450, 900],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![400, 0, 420, 450, 450, 900],
             ps: None,
         });
         female
@@ -6662,15 +6672,15 @@ mod tests {
             qual: 50.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 42,
             dp: 30,
             min_dp: None,
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![420, 0, 440, 460, 460, 900],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![420, 0, 440, 460, 460, 900],
             ps: None,
         });
         female
@@ -6681,15 +6691,15 @@ mod tests {
             qual: 45.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"T"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"C")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"C")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 40,
             dp: 30,
             min_dp: None,
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![400, 0, 420, 450, 450, 900],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![400, 0, 420, 450, 450, 900],
             ps: None,
         });
         // Also place a female variant at 2781600 to probe male's ambiguous PL=0,990,0 RefBlock
@@ -6700,15 +6710,15 @@ mod tests {
                 qual: 45.0,
                 filter: FilterStatus::Pass,
                 ref_allele: AlleleBytes::from_slice(b"A"),
-                alt_alleles: smallvec![AlleleBytes::from_slice(b"C")],
+                alt_alleles: compact_slice![AlleleBytes::from_slice(b"C")],
                 gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
                 phased: false,
                 gq: 40,
                 dp: 30,
                 min_dp: None,
-                ad: smallvec![15, 15, 0],
-                vaf: smallvec![0.5, 0.0],
-                pl: smallvec![400, 0, 420, 450, 450, 900],
+                ad: compact_slice![15, 15, 0],
+                vaf: compact_slice![0.5, 0.0],
+                pl: compact_slice![400, 0, 420, 450, 450, 900],
                 ps: None,
             },
         );
@@ -6756,11 +6766,11 @@ mod tests {
         let site = UnifiedSite {
             pos: 34_856_201,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![
+            alt_alleles: compact_slice![
                 AlleleBytes::from_slice(b"G"),
                 AlleleBytes::from_slice(b"*"),
             ],
-            uncalled_alts: smallvec![],
+            uncalled_alts: compact_slice![],
             qual: 60.0,
         };
         let local_var = VariantRecord {
@@ -6768,15 +6778,15 @@ mod tests {
             qual: 50.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: true,
             gq: 40,
             dp: 30,
             min_dp: None,
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![400, 0, 420, 450, 450, 900],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![400, 0, 420, 450, 450, 900],
             ps: Some(500),
         };
 
@@ -6786,15 +6796,15 @@ mod tests {
             qual: 80.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::REF],
             phased: true,
             gq: 45,
             dp: 32,
             min_dp: None,
-            ad: smallvec![16, 16, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![360, 0, 340, 390, 370, 800],
+            ad: compact_slice![16, 16, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![360, 0, 340, 390, 370, 800],
             ps: Some(500),
         };
         let mut already_star_call = SampleGenotypeCall {
@@ -6804,10 +6814,10 @@ mod tests {
             gq: Some(45),
             dp: Some(32),
             min_dp: None,
-            laa: smallvec::SmallVec::new(),
-            ad: smallvec![16, 0, 16],
-            vaf: smallvec![0.0, 0.5],
-            pl: smallvec![360, 990, 990, 0, 990, 340],
+            laa: Vec::new(),
+            ad: vec![16, 0, 16],
+            vaf: vec![0.0, 0.5],
+            pl: vec![360, 990, 990, 0, 990, 340],
             ps: None,
             rnc: [NoCallReason::None; 2],
         };
@@ -6834,7 +6844,7 @@ mod tests {
             qual: 91.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"AAAAAAAAC"),
-            alt_alleles: smallvec![
+            alt_alleles: compact_slice![
                 AlleleBytes::from_slice(b"A"),
                 AlleleBytes::from_slice(b"AAACAAAAAAAC"),
             ],
@@ -6843,9 +6853,9 @@ mod tests {
             gq: 48,
             dp: 33,
             min_dp: None,
-            ad: smallvec![6, 11, 15, 0],
-            vaf: smallvec![0.3333, 0.4545, 0.0],
-            pl: smallvec![72, 36, 66, 30, 0, 58, 990, 990, 990, 990],
+            ad: compact_slice![6, 11, 15, 0],
+            vaf: compact_slice![0.3333, 0.4545, 0.0],
+            pl: compact_slice![72, 36, 66, 30, 0, 58, 990, 990, 990, 990],
             ps: Some(500),
         };
         let mut trans_call = SampleGenotypeCall {
@@ -6855,10 +6865,10 @@ mod tests {
             gq: Some(40),
             dp: Some(30),
             min_dp: None,
-            laa: smallvec::SmallVec::new(),
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![400, 0, 420, 450, 450, 900],
+            laa: Vec::new(),
+            ad: vec![15, 15, 0],
+            vaf: vec![0.5, 0.0],
+            pl: vec![400, 0, 420, 450, 450, 900],
             ps: Some(500),
             rnc: [NoCallReason::None; 2],
         };
@@ -6887,10 +6897,10 @@ mod tests {
             gq: Some(40),
             dp: Some(30),
             min_dp: None,
-            laa: smallvec::SmallVec::new(),
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![400, 0, 420, 450, 450, 900],
+            laa: Vec::new(),
+            ad: vec![15, 15, 0],
+            vaf: vec![0.5, 0.0],
+            pl: vec![400, 0, 420, 450, 450, 900],
             ps: Some(500),
             rnc: [NoCallReason::None; 2],
         };
@@ -6920,22 +6930,22 @@ mod tests {
             qual: 45.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ACGTA"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 40,
             dp: 30,
             min_dp: Some(24),
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![450, 0, 450, 500, 500, 990],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![450, 0, 450, 500, 500, 990],
             ps: None,
         });
         let mut dad_hom = PackedWindowBuffer::new();
         dad_hom.variants.push(VariantRecord {
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
             gq: 50,
-            pl: smallvec![600, 60, 0, 600, 60, 990],
+            pl: compact_slice![600, 60, 0, 600, 60, 990],
             ..dad_het.variants[0].clone()
         });
         let mut mom_snv = PackedWindowBuffer::new();
@@ -6944,15 +6954,15 @@ mod tests {
             qual: 60.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
             phased: false,
             gq: 50,
             dp: 30,
             min_dp: None,
-            ad: smallvec![0, 30, 0],
-            vaf: smallvec![1.0, 0.0],
-            pl: smallvec![600, 60, 0, 600, 60, 990],
+            ad: compact_slice![0, 30, 0],
+            vaf: compact_slice![1.0, 0.0],
+            pl: compact_slice![600, 60, 0, 600, 60, 990],
             ps: None,
         });
         let mut kid_comp = dad_het.clone();
@@ -6960,9 +6970,9 @@ mod tests {
         let mut del_plus_het = dad_het.clone();
         del_plus_het.variants.push(VariantRecord {
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![450, 0, 450, 500, 500, 990],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![450, 0, 450, 500, 500, 990],
             ..mom_snv.variants[0].clone()
         });
         let mut del_plus_refcall = dad_het.clone();
@@ -6971,15 +6981,15 @@ mod tests {
             filter: FilterStatus::RefCall,
             gt: [GenotypeAllele::REF, GenotypeAllele::REF],
             gq: 30,
-            ad: smallvec![28, 2, 0],
-            vaf: smallvec![0.07, 0.0],
-            pl: smallvec![0, 30, 300, 40, 310, 990],
+            ad: compact_slice![28, 2, 0],
+            vaf: compact_slice![0.07, 0.0],
+            pl: compact_slice![0, 30, 300, 40, 310, 990],
             ..mom_snv.variants[0].clone()
         });
         let mut hap_del = PackedWindowBuffer::new();
         hap_del.variants.push(VariantRecord {
             gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
-            pl: smallvec![400, 0, 900],
+            pl: compact_slice![400, 0, 900],
             ..dad_het.variants[0].clone()
         });
         let trio = vec![
@@ -7042,15 +7052,15 @@ mod tests {
             qual: 45.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ACGTA"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: true,
             gq: 40,
             dp: 30,
             min_dp: None,
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![450, 0, 450, 500, 500, 990],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![450, 0, 450, 500, 500, 990],
             ps: Some(1000),
         };
         let local_snv = VariantRecord {
@@ -7058,22 +7068,22 @@ mod tests {
             qual: 60.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
             phased: true,
             gq: 50,
             dp: 30,
             min_dp: None,
-            ad: smallvec![0, 30, 0],
-            vaf: smallvec![1.0, 0.0],
-            pl: smallvec![600, 60, 0, 600, 60, 990],
+            ad: compact_slice![0, 30, 0],
+            vaf: compact_slice![1.0, 0.0],
+            pl: compact_slice![600, 60, 0, 600, 60, 990],
             ps: Some(1000),
         };
         let site = UnifiedSite {
             pos: 1002,
             ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T"), AlleleBytes::from_slice(b"*")],
-            uncalled_alts: smallvec![],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T"), AlleleBytes::from_slice(b"*")],
+            uncalled_alts: compact_slice![],
             qual: 60.0,
         };
 
@@ -7085,18 +7095,18 @@ mod tests {
             gq: Some(50),
             dp: Some(30),
             min_dp: None,
-            laa: smallvec::SmallVec::new(),
-            ad: smallvec![0, 30, 0],
-            vaf: smallvec![1.0, 0.0],
-            pl: smallvec![600, 60, 0, 990, 990, 990],
+            laa: Vec::new(),
+            ad: vec![0, 30, 0],
+            vaf: vec![1.0, 0.0],
+            pl: vec![600, 60, 0, 990, 990, 990],
             ps: Some(1000),
             rnc: [NoCallReason::None; 2],
         };
         let mut local = SampleGenotypeCall {
-            laa: smallvec![1],
-            ad: smallvec![0, 30],
-            vaf: smallvec![1.0],
-            pl: smallvec![600, 60, 0],
+            laa: vec![1],
+            ad: vec![0, 30],
+            vaf: vec![1.0],
+            pl: vec![600, 60, 0],
             ..dense.clone()
         };
         merge_compound_het_spanning_del(
@@ -7121,16 +7131,16 @@ mod tests {
         // 2) `local_alleles` with `*` before concrete ALT (`alt_alleles = ["*", "T"]`, 2/2 -> 1/2):
         //    exercises non-tail PL insertion and unphased canonicalization.
         let star_first_site = UnifiedSite {
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"*"), AlleleBytes::from_slice(b"T")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"*"), AlleleBytes::from_slice(b"T")],
             ..site.clone()
         };
         let mut star_first_local = SampleGenotypeCall {
             gt: [GenotypeAllele::allele(2), GenotypeAllele::allele(2)],
             phased: false,
-            laa: smallvec![2],
-            ad: smallvec![0, 30],
-            vaf: smallvec![1.0],
-            pl: smallvec![600, 60, 0],
+            laa: vec![2],
+            ad: vec![0, 30],
+            vaf: vec![1.0],
+            pl: vec![600, 60, 0],
             ps: None,
             ..dense.clone()
         };
@@ -7148,7 +7158,7 @@ mod tests {
         ] {
             let mut unchanged = SampleGenotypeCall {
                 gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-                pl: smallvec![400, 40, 0, 990, 990, 990],
+                pl: vec![400, 40, 0, 990, 990, 990],
                 ..SampleGenotypeCall::default()
             };
             merge_compound_het_spanning_del(
@@ -7245,15 +7255,15 @@ mod tests {
             qual: 85.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ACGTA"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: true,
             gq: 48,
             dp: 30,
             min_dp: None,
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![480, 0, 450, 500, 490, 990],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![480, 0, 450, 500, 490, 990],
             ps: Some(100),
         });
         s0.ref_blocks
@@ -7263,15 +7273,15 @@ mod tests {
             qual: 70.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T"), AlleleBytes::from_slice(b"G")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T"), AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 42,
             dp: 32,
             min_dp: None,
-            ad: smallvec![14, 15, 3, 0],
-            vaf: smallvec![0.4688, 0.0938, 0.0],
-            pl: smallvec![420, 0, 400, 380, 350, 900, 500, 480, 950, 990],
+            ad: compact_slice![14, 15, 3, 0],
+            vaf: compact_slice![0.4688, 0.0938, 0.0],
+            pl: compact_slice![420, 0, 400, 380, 350, 900, 500, 480, 950, 990],
             ps: None,
         });
 
@@ -7284,15 +7294,15 @@ mod tests {
             qual: 80.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ACGTA"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::REF],
             phased: true,
             gq: 45,
             dp: 32,
             min_dp: None,
-            ad: smallvec![16, 16, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![450, 0, 430, 500, 490, 990],
+            ad: compact_slice![16, 16, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![450, 0, 430, 500, 490, 990],
             ps: Some(100),
         });
         s1.variants.push(VariantRecord {
@@ -7300,15 +7310,15 @@ mod tests {
             qual: 75.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"G"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"T")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"T")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: true,
             gq: 40,
             dp: 30,
             min_dp: None,
-            ad: smallvec![15, 15, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![400, 0, 420, 450, 450, 900],
+            ad: compact_slice![15, 15, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![400, 0, 420, 450, 450, 900],
             ps: Some(100),
         });
         s1.ref_blocks
@@ -7318,15 +7328,15 @@ mod tests {
             qual: 65.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
             phased: false,
             gq: 55,
             dp: 28,
             min_dp: None,
-            ad: smallvec![0, 28, 0],
-            vaf: smallvec![1.0, 0.0],
-            pl: smallvec![700, 84, 0, 750, 90, 990],
+            ad: compact_slice![0, 28, 0],
+            vaf: compact_slice![1.0, 0.0],
+            pl: compact_slice![700, 84, 0, 750, 90, 990],
             ps: None,
         });
 
@@ -7337,15 +7347,15 @@ mod tests {
             qual: 1.0,
             filter: FilterStatus::RefCall,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::REF, GenotypeAllele::REF],
             phased: false,
             gq: 35,
             dp: 25,
             min_dp: None,
-            ad: smallvec![25, 0, 0],
-            vaf: smallvec![0.0, 0.0],
-            pl: smallvec![0, 35, 350, 40, 380, 990],
+            ad: compact_slice![25, 0, 0],
+            vaf: compact_slice![0.0, 0.0],
+            pl: compact_slice![0, 35, 350, 40, 380, 990],
             ps: None,
         });
         s2.ref_blocks
@@ -7371,15 +7381,15 @@ mod tests {
             qual: 50.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"C"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
             phased: false,
             gq: 38,
             dp: 20,
             min_dp: None,
-            ad: smallvec![0, 20, 0],
-            vaf: smallvec![1.0, 0.0],
-            pl: smallvec![400, 0, 990],
+            ad: compact_slice![0, 20, 0],
+            vaf: compact_slice![1.0, 0.0],
+            pl: compact_slice![400, 0, 990],
             ps: None,
         });
         // Wait: make haploid variant record `is_haploid()` explicit via REF_FLAG_HAPLOID? VariantRecord::is_haploid checks gt[1].is_none(), which is already true!
@@ -7514,15 +7524,15 @@ mod tests {
                 qual: 40.0,
                 filter: FilterStatus::Pass,
                 ref_allele: AlleleBytes::from_slice(b"A"),
-                alt_alleles: smallvec![AlleleBytes::from_slice(&alt)],
+                alt_alleles: compact_slice![AlleleBytes::from_slice(&alt)],
                 gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
                 phased: false,
                 gq: 40,
                 dp: 30,
                 min_dp: None,
-                ad: smallvec![15, 15, 0],
-                vaf: smallvec![0.5, 0.0],
-                pl: smallvec![200, 0, 250, 990, 990, 990],
+                ad: compact_slice![15, 15, 0],
+                vaf: compact_slice![0.5, 0.0],
+                pl: compact_slice![200, 0, 250, 990, 990, 990],
                 ps: None,
             });
             samples.push(s);
@@ -7603,11 +7613,11 @@ mod tests {
         let site_2 = UnifiedSite {
             pos: 100,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"C"), AlleleBytes::from_slice(b"G")],
-            uncalled_alts: SmallVec::new(),
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"C"), AlleleBytes::from_slice(b"G")],
+            uncalled_alts: CompactSlice::new(),
             qual: 30.0,
         };
-        let mut alts_300 = SmallVec::new();
+        let mut alts_300 = CompactSlice::new();
         for i in 0..300usize {
             let mut alt = vec![b'A'];
             alt.extend(std::iter::repeat_n(b'T', i + 1));
@@ -7617,7 +7627,7 @@ mod tests {
             pos: 100,
             ref_allele: AlleleBytes::from_slice(b"A"),
             alt_alleles: alts_300,
-            uncalled_alts: SmallVec::new(),
+            uncalled_alts: CompactSlice::new(),
             qual: 30.0,
         };
 
@@ -7627,23 +7637,23 @@ mod tests {
             qual: 35.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ATGC"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 32,
             dp: 24,
             min_dp: Some(20),
-            ad: smallvec![12, 12, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![180, 0, 210, 990, 990, 990],
+            ad: compact_slice![12, 12, 0],
+            vaf: compact_slice![0.5, 0.0],
+            pl: compact_slice![180, 0, 210, 990, 990, 990],
             ps: None,
         };
         // 2) Diploid hom deletion (1/1), empty AD/VAF.
         let hom_del = VariantRecord {
             gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-            ad: SmallVec::new(),
-            vaf: SmallVec::new(),
-            pl: smallvec![350, 25, 0, 990, 990, 990],
+            ad: CompactSlice::new(),
+            vaf: CompactSlice::new(),
+            pl: compact_slice![350, 25, 0, 990, 990, 990],
             ..het_del.clone()
         };
         // 3) Diploid multiallelic (1/2: alt 1 deletes pos=100, alt 2 is non-deleting SNV at pos=98).
@@ -7652,7 +7662,7 @@ mod tests {
             qual: 40.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ATGC"),
-            alt_alleles: smallvec![
+            alt_alleles: compact_slice![
                 AlleleBytes::from_slice(b"A"),
                 AlleleBytes::from_slice(b"TTGC"),
             ],
@@ -7661,9 +7671,9 @@ mod tests {
             gq: 28,
             dp: 30,
             min_dp: None,
-            ad: smallvec![5, 10, 15, 0],
-            vaf: smallvec![0.33, 0.50, 0.0],
-            pl: smallvec![200, 110, 120, 40, 0, 50, 990, 990, 990, 990],
+            ad: compact_slice![5, 10, 15, 0],
+            vaf: compact_slice![0.33, 0.50, 0.0],
+            pl: compact_slice![200, 110, 120, 40, 0, 50, 990, 990, 990, 990],
             ps: Some(98),
         };
         // 4) Haploid deletion (1), AD & VAF present.
@@ -7672,15 +7682,15 @@ mod tests {
             qual: 35.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ATGC"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
             phased: false,
             gq: 30,
             dp: 15,
             min_dp: None,
-            ad: smallvec![1, 14, 0],
-            vaf: smallvec![0.93, 0.0],
-            pl: smallvec![250, 0, 990, 990, 990, 990],
+            ad: compact_slice![1, 14, 0],
+            vaf: compact_slice![0.93, 0.0],
+            pl: compact_slice![250, 0, 990, 990, 990, 990],
             ps: None,
         };
 
@@ -7722,15 +7732,15 @@ mod tests {
             qual: 45.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"ATGC"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
             phased: false,
             gq: 42,
             dp: 25,
             min_dp: None,
-            ad: smallvec![0, 25, 0],
-            vaf: smallvec![1.0, 0.0],
-            pl: smallvec![300, 0],
+            ad: compact_slice![0, 25, 0],
+            vaf: compact_slice![1.0, 0.0],
+            pl: compact_slice![300, 0],
             ps: None,
         });
 
@@ -7740,15 +7750,15 @@ mod tests {
             qual: 0.0,
             filter: FilterStatus::NoCall,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
             phased: false,
             gq: 0,
             dp: 0,
             min_dp: None,
-            ad: SmallVec::new(),
-            vaf: SmallVec::new(),
-            pl: smallvec![0, 0, 0, 0, 0, 0],
+            ad: CompactSlice::new(),
+            vaf: CompactSlice::new(),
+            pl: compact_slice![0, 0, 0, 0, 0, 0],
             ps: None,
         });
         s_female

@@ -22,12 +22,12 @@ use noodles::vcf::variant::record_buf::samples::sample::value::{
     Array as SampleArray, Value as SampleValue,
 };
 use rayon::prelude::*;
-use smallvec::SmallVec;
 
+use crate::compact_slice;
 use crate::genotyper::{
     BCF_U16_EOV, BCF_U16_MISSING, FilterConfig, FormatAggregator, MergedSiteRecord, NoCallReason,
     RichInfoAccum, RichInfoFields, SOA_FT_MISSING, SampleColumns, SampleGenotypeCall, SiteFilter,
-    advance_sample_cursors, apply_sample_masking, compute_sample_allele_aq,
+    advance_sample_cursors, apply_sample_masking, update_sample_allele_aq,
     expand_local_call_to_dense, finalize_merged_site, genotype_sample_with_cursors,
     localize_dense_call, record_site_evidence, resolve_effective_ploidy,
 };
@@ -44,8 +44,9 @@ use crate::parser::{
 use crate::pl::{allele_deletes_pos, allele_matches_padded, diploid_pl_index};
 use crate::ploidy::{ContigPloidyContext, EffectivePloidy};
 use crate::schema::{
-    AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_EXACT_SITE_ONLY,
-    REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock,
+    AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer,
+    REF_FLAG_EXACT_SITE_ONLY, REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT,
+    REF_FLAG_PHASED, RefBlock,
     VariantRecord,
 };
 use crate::unifier::{
@@ -1084,7 +1085,7 @@ fn decode_raw_bcf_record(
 
     // ALTs
     let k = n_allele - 1;
-    let mut alt_alleles: SmallVec<[AlleleBytes; 2]> = SmallVec::with_capacity(k);
+    let mut alt_alleles: CompactSlice<AlleleBytes, 2> = CompactSlice::new();
     for _ in 0..k {
         let (a_ty, a_len) = read_bcf_typed_header(shared, &mut pos_cur)?;
         let a_bytes = bcf_slice(shared, &mut pos_cur, a_len * bcf_elem_size(a_ty)?)?;
@@ -1110,10 +1111,10 @@ fn decode_raw_bcf_record(
     let mut info_dp_opt: Option<u32> = None;
     let mut info_ns_opt: Option<u32> = None;
     let mut info_an_opt: Option<u32> = None;
-    let mut info_ac: SmallVec<[u32; 2]> = SmallVec::new();
-    let mut info_af: SmallVec<[f32; 2]> = SmallVec::new();
-    let mut info_aq: SmallVec<[u32; 2]> = SmallVec::new();
-    let mut uncalled_alts: SmallVec<[AlleleBytes; 1]> = SmallVec::new();
+    let mut info_ac: Vec<u32> = Vec::new();
+    let mut info_af: Vec<f32> = Vec::new();
+    let mut info_aq: Vec<u32> = Vec::new();
+    let mut uncalled_alts: CompactSlice<AlleleBytes, 1> = CompactSlice::new();
 
     for _ in 0..n_info {
         let key_id = read_bcf_scalar_int(shared, &mut pos_cur)?;
@@ -1538,7 +1539,7 @@ fn decode_raw_bcf_record(
     let mut derived_dp = 0u32;
     let mut derived_ns = 0u32;
     let mut derived_an = 0u32;
-    let mut derived_ac = smallvec::smallvec![0u32; k];
+    let mut derived_ac = vec![0u32; k];
     if need_derived_counts {
         for s_idx in 0..n_sample {
             if cols.dp[s_idx] != i32::MIN {
@@ -1559,13 +1560,11 @@ fn decode_raw_bcf_record(
         info_af.resize(k, 0.0);
     }
     if info_aq.len() != k {
-        info_aq = smallvec::smallvec![0u32; k];
+        info_aq.clear();
+        info_aq.resize(k, 0);
         for s_idx in 0..n_sample {
             let call = cols.get(s_idx);
-            let s_aq = compute_sample_allele_aq(&call, k, local_alleles);
-            for (slot, &val) in info_aq.iter_mut().zip(s_aq.iter()) {
-                *slot = (*slot).max(val);
-            }
+            update_sample_allele_aq(&call, k, local_alleles, &mut info_aq);
         }
     }
 
@@ -1802,7 +1801,7 @@ fn parse_rnc_bytes(v: &[u8]) -> [NoCallReason; 2] {
     }
 }
 
-fn parse_laa_slice(v: &[u8], out: &mut SmallVec<[u16; 2]>) {
+fn parse_laa_slice(v: &[u8], out: &mut Vec<u16>) {
     out.clear();
     if v.is_empty() || v == b"." {
         return;
@@ -1814,19 +1813,19 @@ fn parse_laa_slice(v: &[u8], out: &mut SmallVec<[u16; 2]>) {
     }
 }
 
-fn parse_pvcf_sample_col(format_col: &[u8], sample_col: &[u8]) -> SampleGenotypeCall {
-    let mut gt = [GenotypeAllele::MISSING, GenotypeAllele::MISSING];
-    let mut phased = false;
-    let mut gq: Option<u8> = None;
-    let mut dp: Option<u16> = None;
-    let mut min_dp: Option<u16> = None;
-    let mut laa: SmallVec<[u16; 2]> = SmallVec::new();
-    let mut ad: SmallVec<[u16; 3]> = SmallVec::new();
-    let mut vaf: SmallVec<[f32; 2]> = SmallVec::new();
-    let mut pl: SmallVec<[u16; 6]> = SmallVec::new();
-    let mut ft: Option<FilterStatus> = None;
-    let mut ps: Option<u32> = None;
-    let mut rnc = [NoCallReason::None; 2];
+fn parse_pvcf_sample_col_into(format_col: &[u8], sample_col: &[u8], out: &mut SampleGenotypeCall) {
+    out.gt = [GenotypeAllele::MISSING, GenotypeAllele::MISSING];
+    out.phased = false;
+    out.ft = None;
+    out.gq = None;
+    out.dp = None;
+    out.min_dp = None;
+    out.laa.clear();
+    out.ad.clear();
+    out.vaf.clear();
+    out.pl.clear();
+    out.ps = None;
+    out.rnc = [NoCallReason::None; 2];
 
     for (k, v) in format_col
         .split(|&b| b == b':')
@@ -1834,35 +1833,29 @@ fn parse_pvcf_sample_col(format_col: &[u8], sample_col: &[u8]) -> SampleGenotype
     {
         match k {
             b"GT" => {
-                (gt, phased, _) = parse_gt(v);
+                (out.gt, out.phased, _) = parse_gt(v);
             }
-            b"GQ" => gq = parse_u8_clamped(v),
-            b"DP" => dp = parse_u16_clamped(v),
-            b"MIN_DP" => min_dp = parse_u16_clamped(v),
-            b"LAA" => parse_laa_slice(v, &mut laa),
-            b"AD" | b"LAD" => parse_ad_slice(v, &mut ad),
-            b"VAF" | b"LVAF" => parse_vaf_slice(v, &mut vaf),
-            b"PL" | b"LPL" => parse_pl_slice(v, &mut pl),
-            b"FT" => ft = parse_sample_ft(v),
-            b"PS" => ps = parse_u32_fast(v),
-            b"RNC" => rnc = parse_rnc_bytes(v),
+            b"GQ" => out.gq = parse_u8_clamped(v),
+            b"DP" => out.dp = parse_u16_clamped(v),
+            b"MIN_DP" => out.min_dp = parse_u16_clamped(v),
+            b"LAA" => parse_laa_slice(v, &mut out.laa),
+            b"AD" | b"LAD" => {
+                out.ad.clear();
+                parse_ad_slice(v, &mut out.ad);
+            }
+            b"VAF" | b"LVAF" => {
+                out.vaf.clear();
+                parse_vaf_slice(v, &mut out.vaf);
+            }
+            b"PL" | b"LPL" => {
+                out.pl.clear();
+                parse_pl_slice(v, &mut out.pl);
+            }
+            b"FT" => out.ft = parse_sample_ft(v),
+            b"PS" => out.ps = parse_u32_fast(v),
+            b"RNC" => out.rnc = parse_rnc_bytes(v),
             _ => {}
         }
-    }
-
-    SampleGenotypeCall {
-        gt,
-        phased,
-        ft,
-        gq,
-        dp,
-        min_dp,
-        laa,
-        ad,
-        vaf,
-        pl,
-        ps,
-        rnc,
     }
 }
 
@@ -1901,7 +1894,7 @@ pub fn parse_pvcf_line(line: &[u8], expected_num_samples: usize) -> Result<Merge
 
     let pos = parse_u32_fast(pos_b).ok_or_else(|| anyhow!("invalid POS in --pvcf"))?;
     let ref_allele = AlleleBytes::from_slice(ref_b);
-    let mut alt_alleles: SmallVec<[AlleleBytes; 2]> = SmallVec::new();
+    let mut alt_alleles: CompactSlice<AlleleBytes, 2> = CompactSlice::new();
     if alt_b != b"." && !alt_b.is_empty() {
         for alt in alt_b.split(|&b| b == b',') {
             alt_alleles.push(AlleleBytes::from_slice(alt));
@@ -1914,10 +1907,10 @@ pub fn parse_pvcf_line(line: &[u8], expected_num_samples: usize) -> Result<Merge
     let mut info_dp_opt: Option<u32> = None;
     let mut info_ns_opt: Option<u32> = None;
     let mut info_an_opt: Option<u32> = None;
-    let mut info_ac: SmallVec<[u32; 2]> = SmallVec::new();
-    let mut info_af: SmallVec<[f32; 2]> = SmallVec::new();
-    let mut info_aq: SmallVec<[u32; 2]> = SmallVec::new();
-    let mut uncalled_alts: SmallVec<[AlleleBytes; 1]> = SmallVec::new();
+    let mut info_ac: Vec<u32> = Vec::new();
+    let mut info_af: Vec<f32> = Vec::new();
+    let mut info_aq: Vec<u32> = Vec::new();
+    let mut uncalled_alts: CompactSlice<AlleleBytes, 1> = CompactSlice::new();
 
     if info_b != b"." && !info_b.is_empty() {
         for item in info_b.split(|&b| b == b';') {
@@ -1948,21 +1941,58 @@ pub fn parse_pvcf_line(line: &[u8], expected_num_samples: usize) -> Result<Merge
     let local_alleles = format_b
         .split(|&b| b == b':')
         .any(|tok| matches!(tok, b"LAA" | b"LAD" | b"LVAF" | b"LPL"));
-    let mut samples = Vec::with_capacity(expected_num_samples);
-    for sample_col in samples_rest.split(|&b| b == b'\t') {
-        samples.push(parse_pvcf_sample_col(format_b, sample_col));
+    let need_derived_counts = info_dp_opt.is_none()
+        || info_ns_opt.is_none()
+        || info_an_opt.is_none()
+        || info_ac.len() != k;
+    let need_derived_aq = info_aq.len() != k;
+    let mut derived_dp = 0u32;
+    let mut derived_ns = 0u32;
+    let mut derived_an = 0u32;
+    let mut derived_ac = if need_derived_counts {
+        vec![0u32; k]
+    } else {
+        Vec::new()
+    };
+    if need_derived_aq {
+        info_aq.clear();
+        info_aq.resize(k, 0);
     }
-    if samples.len() != expected_num_samples {
+
+    let mut cols = SampleColumns::with_capacity_with_mode(expected_num_samples, k, local_alleles);
+    let mut call_buf = SampleGenotypeCall::default();
+    let mut sample_count = 0usize;
+    for sample_col in samples_rest.split(|&b| b == b'\t') {
+        parse_pvcf_sample_col_into(format_b, sample_col, &mut call_buf);
+        if need_derived_counts {
+            if let Some(dp) = call_buf.dp {
+                derived_dp = derived_dp.saturating_add(dp as u32);
+            }
+            accumulate_gt_counts(call_buf.gt, &mut derived_ns, &mut derived_an, &mut derived_ac);
+        }
+        if need_derived_aq {
+            update_sample_allele_aq(&call_buf, k, local_alleles, &mut info_aq);
+        }
+        cols.push_ref(&call_buf);
+        sample_count += 1;
+    }
+    if sample_count != expected_num_samples {
         bail!(
             "--pvcf record at pos {} has {} sample columns, expected {}",
             pos,
-            samples.len(),
+            sample_count,
             expected_num_samples
         );
     }
+    if info_ac.len() != k {
+        info_ac = derived_ac;
+    }
+    if info_af.len() != k {
+        info_af.resize(k, 0.0);
+    }
 
-    finalize_parsed_merged_record(
-        UnifiedSite {
+    Ok(MergedSiteRecord {
+        site: UnifiedSite {
             pos,
             ref_allele,
             alt_alleles,
@@ -1970,19 +2000,18 @@ pub fn parse_pvcf_line(line: &[u8], expected_num_samples: usize) -> Result<Merge
             qual,
         },
         filter,
-        info_dp_opt,
-        info_ns_opt,
-        info_an_opt,
+        info_ns: info_ns_opt.unwrap_or(derived_ns),
+        info_an: info_an_opt.unwrap_or(derived_an),
         info_ac,
         info_af,
         info_aq,
-        samples,
-        k,
-        local_alleles,
-    )
+        info_dp: info_dp_opt.unwrap_or(derived_dp),
+        rich_info: RichInfoFields::default(),
+        samples: cols,
+    })
 }
 
-fn push_uncalled_tokens(out: &mut SmallVec<[AlleleBytes; 1]>, raw: &[u8]) {
+fn push_uncalled_tokens(out: &mut CompactSlice<AlleleBytes, 1>, raw: &[u8]) {
     for tok in raw.split(|&b| b == b',') {
         if !tok.is_empty() && tok != b"." {
             out.push(AlleleBytes::from_slice(tok));
@@ -2007,8 +2036,8 @@ fn bcf_record_buf_to_merged(
     fn info_u32_vec(
         info: &noodles::vcf::variant::record_buf::Info,
         key: &str,
-    ) -> SmallVec<[u32; 2]> {
-        let mut out = SmallVec::new();
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
         match info.get(key).and_then(|v| v) {
             Some(InfoValue::Integer(v)) => out.push((*v).max(0) as u32),
             Some(InfoValue::Array(InfoArray::Integer(vals))) => {
@@ -2030,11 +2059,11 @@ fn bcf_record_buf_to_merged(
         }
     }
 
-    fn sample_u16_vec<const N: usize>(
+    fn sample_u16_vec(
         sample: &noodles::vcf::variant::record_buf::samples::Sample<'_>,
         key: &str,
-    ) -> SmallVec<[u16; N]> {
-        let mut out = SmallVec::new();
+    ) -> Vec<u16> {
+        let mut out = Vec::new();
         match sample.get(key).and_then(|v| v) {
             Some(SampleValue::Integer(v)) if *v >= 0 => out.push((*v).min(u16::MAX as i32) as u16),
             Some(SampleValue::Array(SampleArray::Integer(vals))) => {
@@ -2067,7 +2096,7 @@ fn bcf_record_buf_to_merged(
         .map(|p| usize::from(p) as u32)
         .ok_or_else(|| anyhow!("BCF record missing POS"))?;
     let ref_allele = AlleleBytes::from_slice(rec_buf.reference_bases().as_bytes());
-    let mut alt_alleles: SmallVec<[AlleleBytes; 2]> = SmallVec::new();
+    let mut alt_alleles: CompactSlice<AlleleBytes, 2> = CompactSlice::new();
     for alt in rec_buf.alternate_bases().as_ref() {
         let alt_str = alt
             .as_deref()
@@ -2089,7 +2118,7 @@ fn bcf_record_buf_to_merged(
     let info_ac = info_u32_vec(info, "AC");
     let info_aq = info_u32_vec(info, "AQ");
 
-    let mut info_af: SmallVec<[f32; 2]> = SmallVec::new();
+    let mut info_af: Vec<f32> = Vec::new();
     match info.get("AF").and_then(|v| v) {
         Some(InfoValue::Float(v)) => info_af.push(*v),
         Some(InfoValue::Array(InfoArray::Float(vals))) => {
@@ -2098,7 +2127,7 @@ fn bcf_record_buf_to_merged(
         _ => {}
     }
 
-    let mut uncalled_alts: SmallVec<[AlleleBytes; 1]> = SmallVec::new();
+    let mut uncalled_alts: CompactSlice<AlleleBytes, 1> = CompactSlice::new();
     match info.get("UNCALLED").and_then(|v| v) {
         Some(InfoValue::String(s)) => push_uncalled_tokens(&mut uncalled_alts, s.as_bytes()),
         Some(InfoValue::Array(InfoArray::String(vals))) => {
@@ -2142,12 +2171,12 @@ fn bcf_record_buf_to_merged(
         let laa = if local_alleles {
             sample_u16_vec(&sample, "LAA")
         } else {
-            SmallVec::new()
+            Vec::new()
         };
         let ad = sample_u16_vec(&sample, if local_alleles { "LAD" } else { "AD" });
         let pl = sample_u16_vec(&sample, if local_alleles { "LPL" } else { "PL" });
 
-        let mut vaf: SmallVec<[f32; 2]> = SmallVec::new();
+        let mut vaf: Vec<f32> = Vec::new();
         let vaf_key = if local_alleles { "LVAF" } else { "VAF" };
         match sample.get(vaf_key).and_then(|v| v) {
             Some(SampleValue::Float(v)) => vaf.push(*v),
@@ -2228,6 +2257,7 @@ fn accumulate_gt_counts(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn finalize_parsed_merged_record(
     site: UnifiedSite,
@@ -2235,9 +2265,9 @@ fn finalize_parsed_merged_record(
     info_dp_opt: Option<u32>,
     info_ns_opt: Option<u32>,
     info_an_opt: Option<u32>,
-    mut info_ac: SmallVec<[u32; 2]>,
-    mut info_af: SmallVec<[f32; 2]>,
-    mut info_aq: SmallVec<[u32; 2]>,
+    mut info_ac: Vec<u32>,
+    mut info_af: Vec<f32>,
+    mut info_aq: Vec<u32>,
     samples: Vec<SampleGenotypeCall>,
     k: usize,
     local_alleles: bool,
@@ -2249,7 +2279,7 @@ fn finalize_parsed_merged_record(
     let mut derived_dp = 0u32;
     let mut derived_ns = 0u32;
     let mut derived_an = 0u32;
-    let mut derived_ac = smallvec::smallvec![0u32; k];
+    let mut derived_ac = vec![0u32; k];
     if need_derived_counts {
         for call in &samples {
             if let Some(dp) = call.dp {
@@ -2266,12 +2296,10 @@ fn finalize_parsed_merged_record(
         info_af.resize(k, 0.0);
     }
     if info_aq.len() != k {
-        info_aq = smallvec::smallvec![0u32; k];
+        info_aq.clear();
+        info_aq.resize(k, 0);
         for call in &samples {
-            let s_aq = compute_sample_allele_aq(call, k, local_alleles);
-            for (slot, &val) in info_aq.iter_mut().zip(s_aq.iter()) {
-                *slot = (*slot).max(val);
-            }
+            update_sample_allele_aq(call, k, local_alleles, &mut info_aq);
         }
     }
 
@@ -2942,20 +2970,20 @@ pub fn synthesize_existing_sample_window_buffer(
                     }
                 }
                 let compact_ad = if call.ad.len() > si {
-                    smallvec::smallvec![call.ad[0], call.ad[si]]
+                    compact_slice![call.ad[0], call.ad[si]]
                 } else {
-                    smallvec::SmallVec::new()
+                    CompactSlice::new()
                 };
                 let compact_vaf = if call.vaf.len() >= si {
-                    smallvec::smallvec![call.vaf[si - 1]]
+                    compact_slice![call.vaf[si - 1]]
                 } else {
-                    smallvec::SmallVec::new()
+                    CompactSlice::new()
                 };
                 let non_ref = k + 1;
                 let compact_pl = if call.is_haploid() && pl.len() > non_ref {
-                    smallvec::smallvec![pl[0], pl[si], pl[non_ref]]
+                    compact_slice![pl[0], pl[si], pl[non_ref]]
                 } else if !call.is_haploid() && pl.len() > diploid_pl_index(non_ref, non_ref) {
-                    smallvec::smallvec![
+                    compact_slice![
                         pl[diploid_pl_index(0, 0)],
                         pl[diploid_pl_index(0, si)],
                         pl[diploid_pl_index(si, si)],
@@ -2964,11 +2992,11 @@ pub fn synthesize_existing_sample_window_buffer(
                         pl[diploid_pl_index(non_ref, non_ref)],
                     ]
                 } else {
-                    smallvec::SmallVec::new()
+                    CompactSlice::new()
                 };
                 (
                     AlleleBytes::from_slice(&rec.site.ref_allele[..1]),
-                    smallvec::smallvec![AlleleBytes::from_slice(b"*")],
+                    compact_slice![AlleleBytes::from_slice(b"*")],
                     compact_gt,
                     compact_ad,
                     compact_vaf,
@@ -2979,9 +3007,9 @@ pub fn synthesize_existing_sample_window_buffer(
                     rec.site.ref_allele.clone(),
                     rec.site.alt_alleles.iter().cloned().collect(),
                     call.gt,
-                    call.ad.clone(),
-                    call.vaf.clone(),
-                    pl,
+                    CompactSlice::from_vec(call.ad),
+                    CompactSlice::from_vec(call.vaf),
+                    CompactSlice::from_vec(pl),
                 )
             };
             buf.variants.push(VariantRecord {
@@ -3046,6 +3074,7 @@ pub fn preserve_base_pvcf_uncalled_alts(
 
 #[cfg(test)]
 mod tests {
+    use crate::schema::CompactSlice;
     use super::*;
     use crate::genotyper::{DefaultDeepVariantAggregator, VariantIdMode};
     use crate::index::write_indexed_gvcf_from_str;
@@ -3053,7 +3082,7 @@ mod tests {
         BcfStringMap, CohortVcfWriter, DEFAULT_BGZF_COMPRESSION_LEVEL, HeaderMetadata,
         OutputIndexFormat, encode_indexed_window_records_for_format_with_options,
     };
-    use smallvec::smallvec;
+    use crate::compact_slice;
     use tempfile::tempdir;
 
     #[test]
@@ -3072,17 +3101,17 @@ mod tests {
         let rec = MergedSiteRecord {
             site: UnifiedSite {
                 pos: 1000,
-                ref_allele: smallvec![b'A'],
-                alt_alleles: smallvec![smallvec![b'G']],
-                uncalled_alts: smallvec![smallvec![b'T']],
+                ref_allele: compact_slice![b'A'],
+                alt_alleles: compact_slice![compact_slice![b'G']],
+                uncalled_alts: compact_slice![compact_slice![b'T']],
                 qual: 55.0,
             },
             filter: SiteFilter::PASS,
             info_ns: 2,
             info_an: 4,
-            info_ac: smallvec![1],
-            info_af: smallvec![0.25],
-            info_aq: smallvec![500],
+            info_ac: vec![1],
+            info_af: vec![0.25],
+            info_aq: vec![500],
             info_dp: 58,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls(
@@ -3095,10 +3124,10 @@ mod tests {
                         gq: Some(48),
                         dp: Some(30),
                         min_dp: None,
-                        laa: smallvec![],
-                        ad: smallvec![15, 15],
-                        vaf: smallvec![0.5],
-                        pl: smallvec![500, 0, 480],
+                        laa: vec![],
+                        ad: vec![15, 15],
+                        vaf: vec![0.5],
+                        pl: vec![500, 0, 480],
                         ps: Some(900),
                         rnc: [NoCallReason::None; 2],
                     },
@@ -3109,10 +3138,10 @@ mod tests {
                         gq: Some(45),
                         dp: Some(28),
                         min_dp: Some(24),
-                        laa: smallvec![],
-                        ad: smallvec![],
-                        vaf: smallvec![],
-                        pl: smallvec![0, 45, 450],
+                        laa: vec![],
+                        ad: vec![],
+                        vaf: vec![],
+                        pl: vec![0, 45, 450],
                         ps: None,
                         rnc: [NoCallReason::None; 2],
                     },
@@ -3186,17 +3215,17 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
             MergedSiteRecord {
                 site: UnifiedSite {
                     pos: 1000,
-                    ref_allele: smallvec![b'A'],
-                    alt_alleles: smallvec![smallvec![b'G']],
-                    uncalled_alts: smallvec![],
+                    ref_allele: compact_slice![b'A'],
+                    alt_alleles: compact_slice![compact_slice![b'G']],
+                    uncalled_alts: compact_slice![],
                     qual: 50.0,
                 },
                 filter: SiteFilter::PASS,
                 info_ns: 2,
                 info_an: 4,
-                info_ac: smallvec![1],
-                info_af: smallvec![0.25],
-                info_aq: smallvec![500],
+                info_ac: vec![1],
+                info_af: vec![0.25],
+                info_aq: vec![500],
                 info_dp: 50,
                 rich_info: RichInfoFields::default(),
                 samples: SampleColumns::from_calls(
@@ -3209,10 +3238,10 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
                             gq: Some(45),
                             dp: Some(25),
                             min_dp: None,
-                            laa: smallvec![],
-                            ad: smallvec![13, 12],
-                            vaf: smallvec![0.48],
-                            pl: smallvec![500, 0, 480],
+                            laa: vec![],
+                            ad: vec![13, 12],
+                            vaf: vec![0.48],
+                            pl: vec![500, 0, 480],
                             ps: None,
                             rnc: [NoCallReason::None; 2],
                         },
@@ -3223,10 +3252,10 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
                             gq: Some(45),
                             dp: Some(25),
                             min_dp: Some(20),
-                            laa: smallvec![],
-                            ad: smallvec![],
-                            vaf: smallvec![],
-                            pl: smallvec![0, 45, 450],
+                            laa: vec![],
+                            ad: vec![],
+                            vaf: vec![],
+                            pl: vec![0, 45, 450],
                             ps: None,
                             rnc: [NoCallReason::None; 2],
                         },
@@ -3236,17 +3265,17 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
             MergedSiteRecord {
                 site: UnifiedSite {
                     pos: 2000,
-                    ref_allele: smallvec![b'C'],
-                    alt_alleles: smallvec![smallvec![b'T']],
-                    uncalled_alts: smallvec![],
+                    ref_allele: compact_slice![b'C'],
+                    alt_alleles: compact_slice![compact_slice![b'T']],
+                    uncalled_alts: compact_slice![],
                     qual: 45.0,
                 },
                 filter: SiteFilter::PASS,
                 info_ns: 2,
                 info_an: 4,
-                info_ac: smallvec![1],
-                info_af: smallvec![0.25],
-                info_aq: smallvec![450],
+                info_ac: vec![1],
+                info_af: vec![0.25],
+                info_aq: vec![450],
                 info_dp: 52,
                 rich_info: RichInfoFields::default(),
                 samples: SampleColumns::from_calls(
@@ -3259,10 +3288,10 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
                             gq: Some(42),
                             dp: Some(26),
                             min_dp: None,
-                            laa: smallvec![],
-                            ad: smallvec![13, 13],
-                            vaf: smallvec![0.5],
-                            pl: smallvec![450, 0, 420],
+                            laa: vec![],
+                            ad: vec![13, 13],
+                            vaf: vec![0.5],
+                            pl: vec![450, 0, 420],
                             ps: None,
                             rnc: [NoCallReason::None; 2],
                         },
@@ -3273,10 +3302,10 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
                             gq: Some(48),
                             dp: Some(26),
                             min_dp: Some(22),
-                            laa: smallvec![],
-                            ad: smallvec![],
-                            vaf: smallvec![],
-                            pl: smallvec![0, 48, 480],
+                            laa: vec![],
+                            ad: vec![],
+                            vaf: vec![],
+                            pl: vec![0, 48, 480],
                             ps: None,
                             rnc: [NoCallReason::None; 2],
                         },
@@ -3381,10 +3410,10 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=5000\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,50,500
             gq: Some(48),
             dp: Some(30),
             min_dp: None,
-            laa: smallvec![],
-            ad: smallvec![15, 15],
-            vaf: smallvec![0.5],
-            pl: smallvec![500, 0, 480],
+            laa: vec![],
+            ad: vec![15, 15],
+            vaf: vec![0.5],
+            pl: vec![500, 0, 480],
             ps: None,
             rnc: [NoCallReason::None; 2],
         });
@@ -3395,10 +3424,10 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=5000\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,50,500
             gq: Some(15),
             dp: Some(10),
             min_dp: Some(10),
-            laa: smallvec![],
-            ad: smallvec![],
-            vaf: smallvec![],
-            pl: smallvec![0, 0, 0],
+            laa: vec![],
+            ad: vec![],
+            vaf: vec![],
+            pl: vec![0, 0, 0],
             ps: None,
             rnc: [NoCallReason::InputUncalled, NoCallReason::InputUncalled],
         });
@@ -3406,29 +3435,29 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=5000\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,50,500
         let rec = MergedSiteRecord {
             site: UnifiedSite {
                 pos: 1000,
-                ref_allele: smallvec![b'A'],
-                alt_alleles: smallvec![smallvec![b'G']],
-                uncalled_alts: smallvec![],
+                ref_allele: compact_slice![b'A'],
+                alt_alleles: compact_slice![compact_slice![b'G']],
+                uncalled_alts: compact_slice![],
                 qual: 55.0,
             },
             filter: SiteFilter::PASS,
             info_ns: 1,
             info_an: 2,
-            info_ac: smallvec![1],
-            info_af: smallvec![0.5],
-            info_aq: smallvec![500],
+            info_ac: vec![1],
+            info_af: vec![0.5],
+            info_aq: vec![500],
             info_dp: 40,
             rich_info: RichInfoFields {
                 flags: ExtraInfoFlags::ALL,
                 maf: Some(0.5),
                 f_missing: Some(0.5),
-                ac_hom: smallvec![0],
-                ac_het: smallvec![1],
-                ac_hemi: smallvec![0],
-                hwe: smallvec![1.0],
-                exc_het: smallvec![1.0],
-                ab: smallvec![Some(0.5)],
-                pass_ac: smallvec![1],
+                ac_hom: vec![0],
+                ac_het: vec![1],
+                ac_hemi: vec![0],
+                hwe: vec![1.0],
+                exc_het: vec![1.0],
+                ab: vec![Some(0.5)],
+                pass_ac: vec![1],
                 hp: Some(0),
             },
             samples: base_cols,
@@ -3685,17 +3714,17 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
         let base_rec = MergedSiteRecord {
             site: UnifiedSite {
                 pos: 100,
-                ref_allele: smallvec![b'A'],
-                alt_alleles: smallvec![smallvec![b'T']],
-                uncalled_alts: smallvec![smallvec![b'G'], smallvec![b'C']],
+                ref_allele: compact_slice![b'A'],
+                alt_alleles: compact_slice![compact_slice![b'T']],
+                uncalled_alts: compact_slice![compact_slice![b'G'], compact_slice![b'C']],
                 qual: 50.0,
             },
             filter: SiteFilter::PASS,
             info_ns: 1,
             info_an: 2,
-            info_ac: smallvec![1],
-            info_af: smallvec![0.5],
-            info_aq: smallvec![400],
+            info_ac: vec![1],
+            info_af: vec![0.5],
+            info_aq: vec![400],
             info_dp: 20,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls(
@@ -3707,17 +3736,17 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                     gq: Some(40),
                     dp: Some(20),
                     min_dp: None,
-                    laa: smallvec![],
-                    ad: smallvec![10, 10],
-                    vaf: smallvec![0.5],
-                    pl: smallvec![400, 0, 420],
+                    laa: vec![],
+                    ad: vec![10, 10],
+                    vaf: vec![0.5],
+                    pl: vec![400, 0, 420],
                     ps: None,
                     rnc: [NoCallReason::None; 2],
                 }],
             ),
         };
         let mut dirty_rec = base_rec.clone();
-        dirty_rec.site.alt_alleles.push(smallvec![b'G']); // G promoted to ALT
+        dirty_rec.site.alt_alleles.push(compact_slice![b'G']); // G promoted to ALT
         dirty_rec.site.uncalled_alts.clear();
         dirty_rec.info_ac.push(1);
         preserve_base_pvcf_uncalled_alts(std::slice::from_mut(&mut dirty_rec), &[base_rec]);
@@ -3728,17 +3757,17 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
         let site_with_00_ad = MergedSiteRecord {
             site: UnifiedSite {
                 pos: 200,
-                ref_allele: smallvec![b'C'],
-                alt_alleles: smallvec![smallvec![b'A']],
-                uncalled_alts: smallvec![],
+                ref_allele: compact_slice![b'C'],
+                alt_alleles: compact_slice![compact_slice![b'A']],
+                uncalled_alts: compact_slice![],
                 qual: 80.0,
             },
             filter: SiteFilter::PASS,
             info_ns: 1,
             info_an: 2,
-            info_ac: smallvec![0],
-            info_af: smallvec![0.0],
-            info_aq: smallvec![0],
+            info_ac: vec![0],
+            info_af: vec![0.0],
+            info_aq: vec![0],
             info_dp: 25,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls(
@@ -3750,10 +3779,10 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                     gq: Some(35),
                     dp: Some(25),
                     min_dp: None,
-                    laa: smallvec![],
-                    ad: smallvec![25, 0],
-                    vaf: smallvec![0.0],
-                    pl: smallvec![0, 35, 350],
+                    laa: vec![],
+                    ad: vec![25, 0],
+                    vaf: vec![0.0],
+                    pl: vec![0, 35, 350],
                     ps: None,
                     rnc: [NoCallReason::None; 2],
                 }],
@@ -3767,17 +3796,17 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
         let clean_base = MergedSiteRecord {
             site: UnifiedSite {
                 pos: 300,
-                ref_allele: smallvec![b'G'],
-                alt_alleles: smallvec![smallvec![b'T']],
-                uncalled_alts: smallvec![],
+                ref_allele: compact_slice![b'G'],
+                alt_alleles: compact_slice![compact_slice![b'T']],
+                uncalled_alts: compact_slice![],
                 qual: 45.0,
             },
             filter: SiteFilter::PASS,
             info_ns: 2,
             info_an: 4,
-            info_ac: smallvec![2],
-            info_af: smallvec![0.5],
-            info_aq: smallvec![300],
+            info_ac: vec![2],
+            info_af: vec![0.5],
+            info_aq: vec![300],
             info_dp: 35,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls(
@@ -3790,10 +3819,10 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                         gq: Some(30),
                         dp: Some(5), // Masked by min_sample_dp = 20
                         min_dp: None,
-                        laa: smallvec![],
-                        ad: smallvec![2, 3],
-                        vaf: smallvec![0.6],
-                        pl: smallvec![100, 0, 90],
+                        laa: vec![],
+                        ad: vec![2, 3],
+                        vaf: vec![0.6],
+                        pl: vec![100, 0, 90],
                         ps: None,
                         rnc: [NoCallReason::None; 2],
                     },
@@ -3804,10 +3833,10 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                         gq: Some(35),
                         dp: Some(30), // Unmasked, LowQual
                         min_dp: None,
-                        laa: smallvec![],
-                        ad: smallvec![15, 15],
-                        vaf: smallvec![0.5],
-                        pl: smallvec![300, 0, 280],
+                        laa: vec![],
+                        ad: vec![15, 15],
+                        vaf: vec![0.5],
+                        pl: vec![300, 0, 280],
                         ps: None,
                         rnc: [NoCallReason::None; 2],
                     },
@@ -3861,17 +3890,17 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
         let local_rec = MergedSiteRecord {
             site: UnifiedSite {
                 pos: 1000,
-                ref_allele: smallvec![b'A'],
-                alt_alleles: smallvec![smallvec![b'C'], smallvec![b'G']],
-                uncalled_alts: smallvec![],
+                ref_allele: compact_slice![b'A'],
+                alt_alleles: compact_slice![compact_slice![b'C'], compact_slice![b'G']],
+                uncalled_alts: compact_slice![],
                 qual: 70.0,
             },
             filter: SiteFilter::PASS,
             info_ns: 2,
             info_an: 4,
-            info_ac: smallvec![0, 1],
-            info_af: smallvec![0.0, 0.25],
-            info_aq: smallvec![0, 400],
+            info_ac: vec![0, 1],
+            info_af: vec![0.0, 0.25],
+            info_aq: vec![0, 400],
             info_dp: 55,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls_with_mode(
@@ -3882,10 +3911,10 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                         ft: Some(FilterStatus::Pass),
                         gq: Some(45),
                         dp: Some(30),
-                        laa: smallvec![2],
-                        ad: smallvec![15, 15],
-                        vaf: smallvec![0.5],
-                        pl: smallvec![400, 0, 420],
+                        laa: vec![2],
+                        ad: vec![15, 15],
+                        vaf: vec![0.5],
+                        pl: vec![400, 0, 420],
                         ..SampleGenotypeCall::default()
                     },
                     SampleGenotypeCall {
@@ -4018,9 +4047,9 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                         ft: Some(FilterStatus::Pass),
                         gq: Some(45),
                         dp: Some(30),
-                        ad: smallvec![15, 0, 15],
-                        vaf: smallvec![0.0, 0.5],
-                        pl: smallvec![400, 990, 990, 0, 990, 420],
+                        ad: vec![15, 0, 15],
+                        vaf: vec![0.0, 0.5],
+                        pl: vec![400, 990, 990, 0, 990, 420],
                         ..SampleGenotypeCall::default()
                     },
                     SampleGenotypeCall {
@@ -4029,7 +4058,7 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                         gq: Some(40),
                         dp: Some(25),
                         min_dp: Some(20),
-                        pl: smallvec![0, 40, 400, 40, 400, 400],
+                        pl: vec![0, 40, 400, 40, 400, 400],
                         ..SampleGenotypeCall::default()
                     },
                 ],
@@ -4081,17 +4110,17 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
         let local_rec = MergedSiteRecord {
             site: UnifiedSite {
                 pos: 1000,
-                ref_allele: smallvec![b'A'],
-                alt_alleles: smallvec![smallvec![b'C'], smallvec![b'G']],
-                uncalled_alts: smallvec![],
+                ref_allele: compact_slice![b'A'],
+                alt_alleles: compact_slice![compact_slice![b'C'], compact_slice![b'G']],
+                uncalled_alts: compact_slice![],
                 qual: 60.0,
             },
             filter: SiteFilter::PASS,
             info_ns: 2,
             info_an: 2,
-            info_ac: smallvec![1, 0],
-            info_af: smallvec![0.5, 0.0],
-            info_aq: smallvec![400, 0],
+            info_ac: vec![1, 0],
+            info_af: vec![0.5, 0.0],
+            info_aq: vec![400, 0],
             info_dp: 50,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls_with_mode(
@@ -4102,10 +4131,10 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                         ft: Some(FilterStatus::Pass),
                         gq: Some(45),
                         dp: Some(25),
-                        laa: smallvec![1],
-                        ad: smallvec![0, 25],
-                        vaf: smallvec![1.0],
-                        pl: smallvec![400, 0],
+                        laa: vec![1],
+                        ad: vec![0, 25],
+                        vaf: vec![1.0],
+                        pl: vec![400, 0],
                         ..SampleGenotypeCall::default()
                     },
                     SampleGenotypeCall {
@@ -4277,26 +4306,26 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
         let sample_names = vec!["S0".to_string(), "S1".to_string(), "S2".to_string()];
 
         // Build diverse records: phased/diploid, haploid, spanning deletion, FT, RNC, >62 ALTs
-        let many_alts: SmallVec<[AlleleBytes; 2]> = (0..66)
+        let many_alts: CompactSlice<AlleleBytes, 2> = (0..66)
             .map(|i| AlleleBytes::from_slice(format!("A{}", "C".repeat((i % 7) + 1) + &"G".repeat(i / 7 + 1)).as_bytes()))
             .collect();
         let rec_dense = MergedSiteRecord {
             site: UnifiedSite {
                 pos: 500,
                 ref_allele: AlleleBytes::from_slice(b"ACGT"),
-                alt_alleles: smallvec::smallvec![
+                alt_alleles: compact_slice![
                     AlleleBytes::from_slice(b"A"),
                     AlleleBytes::from_slice(b"*"),
                 ],
-                uncalled_alts: smallvec::smallvec![AlleleBytes::from_slice(b"T")],
+                uncalled_alts: compact_slice![AlleleBytes::from_slice(b"T")],
                 qual: 55.3,
             },
             filter: SiteFilter::LOW_QUAL,
             info_ns: 3,
             info_an: 5,
-            info_ac: smallvec::smallvec![1, 1],
-            info_af: smallvec::smallvec![0.2, 0.2],
-            info_aq: smallvec::smallvec![45, 30],
+            info_ac: vec![1, 1],
+            info_af: vec![0.2, 0.2],
+            info_aq: vec![45, 30],
             info_dp: 42,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls_with_mode(
@@ -4309,10 +4338,10 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                         gq: Some(45),
                         dp: Some(20),
                         min_dp: None,
-                        laa: SmallVec::new(),
-                        ad: smallvec::smallvec![10, 10, 0],
-                        vaf: smallvec::smallvec![0.5, 0.0],
-                        pl: smallvec::smallvec![45, 0, 50, 99, 99, 99],
+                        laa: Vec::new(),
+                        ad: vec![10, 10, 0],
+                        vaf: vec![0.5, 0.0],
+                        pl: vec![45, 0, 50, 99, 99, 99],
                         ps: Some(500),
                         rnc: [NoCallReason::None; 2],
                     },
@@ -4323,10 +4352,10 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                         gq: Some(30),
                         dp: Some(12),
                         min_dp: Some(10),
-                        laa: SmallVec::new(),
-                        ad: smallvec::smallvec![0, 0, 12],
-                        vaf: smallvec::smallvec![0.0, 1.0],
-                        pl: smallvec::smallvec![80, 70, 0],
+                        laa: Vec::new(),
+                        ad: vec![0, 0, 12],
+                        vaf: vec![0.0, 1.0],
+                        pl: vec![80, 70, 0],
                         ps: None,
                         rnc: [NoCallReason::None; 2],
                     },
@@ -4337,10 +4366,10 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                         gq: Some(0),
                         dp: Some(10),
                         min_dp: Some(8),
-                        laa: SmallVec::new(),
-                        ad: SmallVec::new(),
-                        vaf: SmallVec::new(),
-                        pl: SmallVec::new(),
+                        laa: Vec::new(),
+                        ad: Vec::new(),
+                        vaf: Vec::new(),
+                        pl: Vec::new(),
                         ps: None,
                         rnc: [NoCallReason::LowDepth, NoCallReason::LowGq],
                     },
@@ -4354,23 +4383,23 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                 pos: 900,
                 ref_allele: AlleleBytes::from_slice(b"A"),
                 alt_alleles: many_alts,
-                uncalled_alts: SmallVec::new(),
+                uncalled_alts: CompactSlice::new(),
                 qual: 90.0,
             },
             filter: SiteFilter::PASS,
             info_ns: 3,
             info_an: 6,
             info_ac: {
-                let mut ac = smallvec::smallvec![0; 66];
+                let mut ac = vec![0; 66];
                 ac[64] = 1;
                 ac
             },
             info_af: {
-                let mut af = smallvec::smallvec![0.0; 66];
+                let mut af = vec![0.0; 66];
                 af[64] = 1.0 / 6.0;
                 af
             },
-            info_aq: smallvec::smallvec![60; 66],
+            info_aq: vec![60; 66],
             info_dp: 60,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls_with_mode(
@@ -4383,10 +4412,10 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                         gq: Some(60),
                         dp: Some(20),
                         min_dp: None,
-                        laa: smallvec::smallvec![65],
-                        ad: smallvec::smallvec![10, 10],
-                        vaf: smallvec::smallvec![0.5],
-                        pl: smallvec::smallvec![60, 0, 80],
+                        laa: vec![65],
+                        ad: vec![10, 10],
+                        vaf: vec![0.5],
+                        pl: vec![60, 0, 80],
                         ps: None,
                         rnc: [NoCallReason::None; 2],
                     },
@@ -4397,10 +4426,10 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                         gq: Some(50),
                         dp: Some(20),
                         min_dp: Some(18),
-                        laa: SmallVec::new(),
-                        ad: SmallVec::new(),
-                        vaf: SmallVec::new(),
-                        pl: smallvec::smallvec![0, 50, 500],
+                        laa: Vec::new(),
+                        ad: Vec::new(),
+                        vaf: Vec::new(),
+                        pl: vec![0, 50, 500],
                         ps: None,
                         rnc: [NoCallReason::None; 2],
                     },
@@ -4411,10 +4440,10 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
                         gq: Some(0),
                         dp: Some(20),
                         min_dp: None,
-                        laa: SmallVec::new(),
-                        ad: SmallVec::new(),
-                        vaf: SmallVec::new(),
-                        pl: SmallVec::new(),
+                        laa: Vec::new(),
+                        ad: Vec::new(),
+                        vaf: Vec::new(),
+                        pl: Vec::new(),
                         ps: None,
                         rnc: [NoCallReason::MissingData, NoCallReason::MissingData],
                     },
@@ -4658,16 +4687,16 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=3010\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
                 site: UnifiedSite {
                     pos,
                     ref_allele: AlleleBytes::from_slice(ref_b),
-                    alt_alleles: smallvec![AlleleBytes::from_slice(alt_b)],
-                    uncalled_alts: smallvec![],
+                    alt_alleles: compact_slice![AlleleBytes::from_slice(alt_b)],
+                    uncalled_alts: compact_slice![],
                     qual: 40.0,
                 },
                 filter: SiteFilter::PASS,
                 info_ns: 0,
                 info_an: 0,
-                info_ac: smallvec![0],
-                info_af: smallvec![0.0],
-                info_aq: smallvec![0],
+                info_ac: vec![0],
+                info_af: vec![0.0],
+                info_aq: vec![0],
                 info_dp: u32::from(call.dp.unwrap_or(0)),
                 rich_info: RichInfoFields::default(),
                 samples,
@@ -4686,7 +4715,7 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=3010\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
                 gq: Some(0),
                 dp: Some(12),
                 min_dp: Some(12),
-                pl: smallvec![0, 0, 0],
+                pl: vec![0, 0, 0],
                 ..SampleGenotypeCall::default()
             },
         );
@@ -4705,9 +4734,9 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=3010\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
                 ft: Some(FilterStatus::NoCall),
                 gq: Some(0),
                 dp: Some(9),
-                ad: smallvec![6, 3],
-                vaf: smallvec![0.33],
-                pl: smallvec![0, 0, 0],
+                ad: vec![6, 3],
+                vaf: vec![0.33],
+                pl: vec![0, 0, 0],
                 ..SampleGenotypeCall::default()
             },
         );
@@ -4721,7 +4750,7 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=3010\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
                 gq: Some(27),
                 dp: Some(9),
                 min_dp: Some(9),
-                pl: smallvec![0, 27, 270],
+                pl: vec![0, 27, 270],
                 ..SampleGenotypeCall::default()
             },
         );
@@ -4875,27 +4904,27 @@ chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
             gq: Some(35),
             dp: Some(16),
             min_dp: None,
-            laa: smallvec![],
-            ad: smallvec![8, 0, 8],
-            vaf: smallvec![0.0, 0.5],
-            pl: smallvec![350, 400, 990, 0, 420, 380],
+            laa: vec![],
+            ad: vec![8, 0, 8],
+            vaf: vec![0.0, 0.5],
+            pl: vec![350, 400, 990, 0, 420, 380],
             ps: Some(900),
             rnc: [NoCallReason::None; 2],
         });
         let mk_star_rec = |pos: u32| MergedSiteRecord {
             site: UnifiedSite {
                 pos,
-                ref_allele: smallvec![b'A', b'T', b'G', b'C', b'G'],
-                alt_alleles: smallvec![smallvec![b'A'], smallvec![b'*']],
-                uncalled_alts: smallvec![],
+                ref_allele: compact_slice![b'A', b'T', b'G', b'C', b'G'],
+                alt_alleles: compact_slice![compact_slice![b'A'], compact_slice![b'*']],
+                uncalled_alts: compact_slice![],
                 qual: 50.0,
             },
             filter: SiteFilter::PASS,
             info_ns: 1,
             info_an: 2,
-            info_ac: smallvec![0, 1],
-            info_af: smallvec![0.0, 0.5],
-            info_aq: smallvec![0, 350],
+            info_ac: vec![0, 1],
+            info_af: vec![0.0, 0.5],
+            info_aq: vec![0, 350],
             info_dp: 16,
             rich_info: RichInfoFields::default(),
             samples: star_cols.clone(),
@@ -4920,9 +4949,9 @@ chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
             ft: Some(FilterStatus::Pass),
             gq: Some(35),
             dp: Some(16),
-            ad: smallvec![0, 0, 16],
-            vaf: smallvec![0.0, 1.0],
-            pl: smallvec![350, 400, 0],
+            ad: vec![0, 0, 16],
+            vaf: vec![0.0, 1.0],
+            pl: vec![350, 400, 0],
             ..SampleGenotypeCall::default()
         });
         let hap_rec = MergedSiteRecord { samples: hap_cols, ..mk_star_rec(1012) };
@@ -4952,17 +4981,17 @@ chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
             MergedSiteRecord {
                 site: UnifiedSite {
                     pos: 1010,
-                    ref_allele: smallvec![b'A', b'T', b'G', b'C', b'G'],
-                    alt_alleles: smallvec![smallvec![b'A']],
-                    uncalled_alts: smallvec![],
+                    ref_allele: compact_slice![b'A', b'T', b'G', b'C', b'G'],
+                    alt_alleles: compact_slice![compact_slice![b'A']],
+                    uncalled_alts: compact_slice![],
                     qual: 50.0,
                 },
                 filter: SiteFilter::PASS,
                 info_ns: 1,
                 info_an: 2,
-                info_ac: smallvec![1],
-                info_af: smallvec![0.5],
-                info_aq: smallvec![400],
+                info_ac: vec![1],
+                info_af: vec![0.5],
+                info_aq: vec![400],
                 info_dp: 20,
                 rich_info: RichInfoFields::default(),
                 samples: cols,

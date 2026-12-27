@@ -1,9 +1,8 @@
 use crate::schema::{
-    AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
-    REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, VariantRecord,
+    AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
+    REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, StackVec, VariantRecord,
 };
 use anyhow::{Result, bail};
-use smallvec::SmallVec;
 
 /// A single parsed line from a DeepVariant gVCF.
 #[derive(Debug, Clone, PartialEq)]
@@ -797,8 +796,8 @@ fn parse_ref_block_gt_flags(gt_b: &[u8]) -> u8 {
 #[cold]
 #[inline(never)]
 fn parse_ref_block_pl_slow(mut pl_b: &[u8], is_haploid: bool) -> (u16, u16, u16) {
-    let mut vals: SmallVec<[u16; 3]> = SmallVec::new();
-    parse_u16_list::<3, true>(&mut pl_b, &mut vals);
+    let mut vals: StackVec<u16, 4> = StackVec::new();
+    parse_u16_list::<_, true>(&mut pl_b, &mut vals);
     let pl_00 = vals.first().copied().unwrap_or(0);
     let pl_01 = vals.get(1).copied().unwrap_or(0);
     let pl_11 = match vals.get(2).copied() {
@@ -1042,10 +1041,28 @@ fn parse_ref_block(
 
 /// Parses comma-separated `u16` values (for `AD` / `PL`), pushing `0` for empty, `.`, or
 /// invalid elements, and pushing a trailing `0` when the field ends in `,` (matching VCF split behavior).
+trait PushSink<T> {
+    fn push_item(&mut self, val: T);
+}
+
+impl<T> PushSink<T> for Vec<T> {
+    #[inline(always)]
+    fn push_item(&mut self, val: T) {
+        self.push(val);
+    }
+}
+
+impl<T: Copy + Default, const N: usize> PushSink<T> for StackVec<T, N> {
+    #[inline(always)]
+    fn push_item(&mut self, val: T) {
+        self.push(val);
+    }
+}
+
 #[inline]
-fn parse_u16_list<const N: usize, const STOP_AT_COLON: bool>(
+fn parse_u16_list<S: PushSink<u16>, const STOP_AT_COLON: bool>(
     rem: &mut &[u8],
-    out: &mut SmallVec<[u16; N]>,
+    out: &mut S,
 ) {
     let bytes = *rem;
     let len = bytes.len();
@@ -1064,7 +1081,7 @@ fn parse_u16_list<const N: usize, const STOP_AT_COLON: bool>(
     let mut i = 0usize;
     'outer: loop {
         if i >= len || (STOP_AT_COLON && bytes[i] == b':') {
-            out.push(0);
+            out.push_item(0);
             *rem = if STOP_AT_COLON && i < len { &bytes[i + 1..] } else { &[] };
             return;
         }
@@ -1074,7 +1091,7 @@ fn parse_u16_list<const N: usize, const STOP_AT_COLON: bool>(
         if valid {
             val = d0 as u32;
         } else if bytes[i] == b',' {
-            out.push(0);
+            out.push_item(0);
             i += 1;
             continue 'outer;
         }
@@ -1082,12 +1099,12 @@ fn parse_u16_list<const N: usize, const STOP_AT_COLON: bool>(
         while i < len {
             let b = bytes[i];
             if b == b',' {
-                out.push(if valid { val.min(u16::MAX as u32) as u16 } else { 0 });
+                out.push_item(if valid { val.min(u16::MAX as u32) as u16 } else { 0 });
                 i += 1;
                 continue 'outer;
             }
             if STOP_AT_COLON && b == b':' {
-                out.push(if valid { val.min(u16::MAX as u32) as u16 } else { 0 });
+                out.push_item(if valid { val.min(u16::MAX as u32) as u16 } else { 0 });
                 *rem = &bytes[i + 1..];
                 return;
             }
@@ -1099,7 +1116,7 @@ fn parse_u16_list<const N: usize, const STOP_AT_COLON: bool>(
             }
             i += 1;
         }
-        out.push(if valid { val.min(u16::MAX as u32) as u16 } else { 0 });
+        out.push_item(if valid { val.min(u16::MAX as u32) as u16 } else { 0 });
         *rem = &[];
         return;
     }
@@ -1108,7 +1125,7 @@ fn parse_u16_list<const N: usize, const STOP_AT_COLON: bool>(
 /// Parses comma-separated `f32` values (for `VAF`). Does NOT append an extra `0.0` after a
 /// trailing `,` (matching `next_delim_field` on `VAF`), while preserving leading `0.0` on `,x`.
 #[inline]
-fn parse_f32_list<const STOP_AT_COLON: bool>(rem: &mut &[u8], out: &mut SmallVec<[f32; 2]>) {
+fn parse_f32_list<S: PushSink<f32>, const STOP_AT_COLON: bool>(rem: &mut &[u8], out: &mut S) {
     let bytes = *rem;
     if bytes.is_empty() {
         return;
@@ -1129,23 +1146,23 @@ fn parse_f32_list<const STOP_AT_COLON: bool>(rem: &mut &[u8], out: &mut SmallVec
     }
     let mut f_rem = field;
     while let Some(item) = next_delim_field(&mut f_rem, b',') {
-        out.push(parse_f32_fast(item).unwrap_or(0.0));
+        out.push_item(parse_f32_fast(item).unwrap_or(0.0));
     }
 }
 
 #[inline]
-pub(crate) fn parse_ad_slice(mut v: &[u8], ad: &mut SmallVec<[u16; 3]>) {
-    parse_u16_list::<3, false>(&mut v, ad);
+pub(crate) fn parse_ad_slice(mut v: &[u8], ad: &mut Vec<u16>) {
+    parse_u16_list::<_, false>(&mut v, ad);
 }
 
 #[inline]
-pub(crate) fn parse_vaf_slice(mut v: &[u8], vaf: &mut SmallVec<[f32; 2]>) {
-    parse_f32_list::<false>(&mut v, vaf);
+pub(crate) fn parse_vaf_slice(mut v: &[u8], vaf: &mut Vec<f32>) {
+    parse_f32_list::<_, false>(&mut v, vaf);
 }
 
 #[inline]
-pub(crate) fn parse_pl_slice(mut v: &[u8], pl: &mut SmallVec<[u16; 6]>) {
-    parse_u16_list::<6, false>(&mut v, pl);
+pub(crate) fn parse_pl_slice(mut v: &[u8], pl: &mut Vec<u16>) {
+    parse_u16_list::<_, false>(&mut v, pl);
 }
 
 #[cold]
@@ -1180,8 +1197,8 @@ fn consume_gt_colon(rem: &mut &[u8]) -> ([GenotypeAllele; 2], bool) {
 }
 
 #[inline]
-fn parse_alt_alleles(mut alt_col: &[u8]) -> (SmallVec<[AlleleBytes; 1]>, bool) {
-    let mut alt_alleles: SmallVec<[AlleleBytes; 1]> = SmallVec::new();
+fn parse_alt_alleles(mut alt_col: &[u8]) -> (CompactSlice<AlleleBytes, 1>, bool) {
+    let mut alt_alleles: CompactSlice<AlleleBytes, 1> = CompactSlice::new();
     if alt_col.len() == 5
         && alt_col[1..5] == *b",<*>"
         && alt_col[0] != b','
@@ -1210,9 +1227,9 @@ fn pad_vcf_variant_non_ref_fields(
     k: usize,
     gt: [GenotypeAllele; 2],
     gq: u8,
-    ad: &mut SmallVec<[u16; 3]>,
-    vaf: &mut SmallVec<[f32; 2]>,
-    pl: &mut SmallVec<[u16; 6]>,
+    ad: &mut StackVec<u16, 10>,
+    vaf: &mut StackVec<f32, 5>,
+    pl: &mut StackVec<u16, 28>,
 ) {
     if ad.len() == 1 + k {
         ad.push(0);
@@ -1295,9 +1312,9 @@ fn parse_variant_record(
     let mut dp_opt: Option<u16> = None;
     let mut min_dp: Option<u16> = None;
     let mut ps: Option<u32> = None;
-    let mut ad: SmallVec<[u16; 3]> = SmallVec::new();
-    let mut vaf: SmallVec<[f32; 2]> = SmallVec::new();
-    let mut pl: SmallVec<[u16; 6]> = SmallVec::new();
+    let mut ad: StackVec<u16, 10> = StackVec::new();
+    let mut vaf: StackVec<f32, 5> = StackVec::new();
+    let mut pl: StackVec<u16, 28> = StackVec::new();
 
     if format_col.len() >= 18
         && format_col[0..16] == *b"GT:GQ:DP:AD:VAF:"
@@ -1308,12 +1325,12 @@ fn parse_variant_record(
         (gt, phased) = consume_gt_colon(&mut rem);
         gq = parse_u8_delim(&mut rem, b':').1.unwrap_or(0);
         dp_opt = parse_u16_delim(&mut rem, b':').1;
-        parse_u16_list::<3, true>(&mut rem, &mut ad);
-        parse_f32_list::<true>(&mut rem, &mut vaf);
+        parse_u16_list::<_, true>(&mut rem, &mut ad);
+        parse_f32_list::<_, true>(&mut rem, &mut vaf);
         if has_ps {
             ps = parse_u32_delim(&mut rem, b':').1;
         }
-        parse_u16_list::<6, true>(&mut rem, &mut pl);
+        parse_u16_list::<_, true>(&mut rem, &mut pl);
     } else {
         for (k, v) in format_col
             .split(|&b| b == b':')
@@ -1329,9 +1346,18 @@ fn parse_variant_record(
                 b"DP" => dp_opt = parse_u16_clamped(v),
                 b"MIN_DP" => min_dp = parse_u16_clamped(v),
                 b"PS" => ps = parse_u32_fast(v),
-                b"AD" => parse_ad_slice(v, &mut ad),
-                b"VAF" => parse_vaf_slice(v, &mut vaf),
-                b"PL" => parse_pl_slice(v, &mut pl),
+                b"AD" => {
+                    let mut vr = v;
+                    parse_u16_list::<_, false>(&mut vr, &mut ad);
+                }
+                b"VAF" => {
+                    let mut vr = v;
+                    parse_f32_list::<_, false>(&mut vr, &mut vaf);
+                }
+                b"PL" => {
+                    let mut vr = v;
+                    parse_u16_list::<_, false>(&mut vr, &mut pl);
+                }
                 _ => {}
             }
         }
@@ -1354,9 +1380,9 @@ fn parse_variant_record(
         gq,
         dp,
         min_dp,
-        ad,
-        vaf,
-        pl,
+        ad: ad.into_compact(),
+        vaf: vaf.into_compact(),
+        pl: pl.into_compact(),
         ps,
     })
 }
@@ -1578,6 +1604,7 @@ impl RegionWindowPacker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compact_slice;
 
     fn parse_gvcf_line<'a>(line: &'a [u8]) -> Result<Option<ParsedGvcfRecord<'a>>> {
         let line = strip_cr(line);
@@ -1677,15 +1704,15 @@ mod tests {
             qual: 30.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(ref_b),
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
             phased: false,
             gq: 30,
             dp: 20,
             min_dp: None,
-            ad: smallvec::smallvec![10, 10],
-            vaf: smallvec::smallvec![0.5],
-            pl: smallvec::smallvec![100, 0, 100, 120, 120, 120],
+            ad: compact_slice![10, 10],
+            vaf: compact_slice![0.5],
+            pl: compact_slice![100, 0, 100, 120, 120, 120],
             ps: None,
         };
 
@@ -1881,7 +1908,7 @@ mod tests {
         assert_eq!(parse_ref_block_pl_eol(b"29,0,2369:100\n"), None);
 
         // Verify `parse_ad_slice`, `parse_pl_slice`, and `parse_vaf_slice` edge cases & colon stop
-        let mut pl = SmallVec::new();
+        let mut pl = Vec::new();
         parse_pl_slice(b"0,45,1800,", &mut pl);
         assert_eq!(pl.as_slice(), &[0, 45, 1800, 0]);
 
@@ -1896,10 +1923,10 @@ mod tests {
             b"0,45,1800,".as_slice(),
             b"70000,99999999999999999999".as_slice(),
         ] {
-            let mut fast_ad: SmallVec<[u16; 3]> = SmallVec::new();
+            let mut fast_ad: Vec<u16> = Vec::new();
             parse_ad_slice(list_in, &mut fast_ad);
 
-            let mut expected_ad: SmallVec<[u16; 3]> = SmallVec::new();
+            let mut expected_ad: Vec<u16> = Vec::new();
             if list_in != b"." && !list_in.is_empty() {
                 let mut v = list_in;
                 let had_trailing = v.last() == Some(&b',');
@@ -1916,9 +1943,9 @@ mod tests {
             let mut colon_in = list_in.to_vec();
             colon_in.extend_from_slice(b":NEXT");
             let mut rem = colon_in.as_slice();
-            let mut fast_colon: SmallVec<[u16; 3]> = SmallVec::new();
-            parse_u16_list::<3, true>(&mut rem, &mut fast_colon);
-            assert_eq!(fast_colon, expected_ad, "AD colon mismatch for {:?}", list_in);
+            let mut fast_colon: StackVec<u16, 10> = StackVec::new();
+            parse_u16_list::<_, true>(&mut rem, &mut fast_colon);
+            assert_eq!(fast_colon.as_slice(), expected_ad.as_slice(), "AD colon mismatch for {:?}", list_in);
             assert_eq!(rem, b"NEXT");
         }
 
@@ -1934,9 +1961,9 @@ mod tests {
             b",0.5".as_slice(),
             b".5,1e-4,.,1.2.3,0.12345678901234".as_slice(),
         ] {
-            let mut fast_vaf: SmallVec<[f32; 2]> = SmallVec::new();
+            let mut fast_vaf: Vec<f32> = Vec::new();
             parse_vaf_slice(vaf_in, &mut fast_vaf);
-            let mut slow_vaf: SmallVec<[f32; 2]> = SmallVec::new();
+            let mut slow_vaf: Vec<f32> = Vec::new();
             if vaf_in != b"." && !vaf_in.is_empty() {
                 let mut rem = vaf_in;
                 while let Some(item) = next_delim_field(&mut rem, b',') {
@@ -1948,9 +1975,9 @@ mod tests {
             let mut colon_in = vaf_in.to_vec();
             colon_in.extend_from_slice(b":PL");
             let mut rem = colon_in.as_slice();
-            let mut fast_colon: SmallVec<[f32; 2]> = SmallVec::new();
-            parse_f32_list::<true>(&mut rem, &mut fast_colon);
-            assert_eq!(fast_colon, slow_vaf, "VAF colon mismatch for {:?}", vaf_in);
+            let mut fast_colon: StackVec<f32, 5> = StackVec::new();
+            parse_f32_list::<_, true>(&mut rem, &mut fast_colon);
+            assert_eq!(fast_colon.as_slice(), slow_vaf.as_slice(), "VAF colon mismatch for {:?}", vaf_in);
             assert_eq!(rem, b"PL");
         }
     }

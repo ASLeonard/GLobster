@@ -1,5 +1,9 @@
 use bytemuck::{Pod, Zeroable};
-use smallvec::SmallVec;
+use std::borrow::Borrow;
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::{Deref, DerefMut};
 
 /// Bitflags for [`RefBlock::flags`].
 pub const REF_FLAG_MISSING_GT: u8 = 1 << 0;
@@ -20,7 +24,7 @@ pub const REF_FLAG_SPLIT_CONT: u8 = 1 << 7;
 /// Layout is strictly 28 bytes with zero padding (`#[repr(C)]`, `Pod`, `Zeroable`),
 /// allowing zero-copy casting of `&[RefBlock]` slices to/from `&[u8]`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct RefBlock {
     /// 1-based inclusive start coordinate on the contig.
     pub start: u32,
@@ -263,6 +267,13 @@ impl FilterStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GenotypeAllele(pub u16);
 
+impl Default for GenotypeAllele {
+    #[inline]
+    fn default() -> Self {
+        Self::MISSING
+    }
+}
+
 impl GenotypeAllele {
     pub const NONE: Self = Self(u16::MAX - 1);
     pub const MISSING: Self = Self(u16::MAX);
@@ -293,12 +304,840 @@ impl GenotypeAllele {
     }
 }
 
-pub type AlleleBytes = SmallVec<[u8; 8]>;
+/// Zero-dependency, 100%-safe compact slice storing up to `N` elements inline and falling back
+/// to an exact-sized `Box<[T]>` on the heap when `len > N`.
+///
+/// Compared to `SmallVec`, omitting the dynamic `Vec` capacity word lets `24 B` slots hold up to
+/// `22 B` of inline payload (`22 bp` DNA alleles, `10` `u16` PL/AD values, `5` `f32` VAF values).
+pub enum CompactSlice<T, const N: usize> {
+    Inline { len: u8, buf: [T; N] },
+    Heap(Box<[T]>),
+}
+
+impl<T, const N: usize> CompactSlice<T, N> {
+    #[inline(always)]
+    pub fn new() -> Self
+    where
+        T: Default,
+    {
+        const { assert!(N <= u8::MAX as usize) };
+        Self::Inline {
+            len: 0,
+            buf: std::array::from_fn(|_| T::default()),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { len, buf } => &buf[..*len as usize],
+            Self::Heap(b) => b,
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { len, buf } => &mut buf[..*len as usize],
+            Self::Heap(b) => b,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len as usize,
+            Self::Heap(b) => b.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn from_slice(src: &[T]) -> Self
+    where
+        T: Clone + Default,
+    {
+        const { assert!(N <= u8::MAX as usize) };
+        let len = src.len();
+        if len <= N {
+            let mut buf: [T; N] = std::array::from_fn(|_| T::default());
+            buf[..len].clone_from_slice(src);
+            Self::Inline {
+                len: len as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(src.into())
+        }
+    }
+
+    #[inline]
+    pub fn from_elem(elem: T, count: usize) -> Self
+    where
+        T: Clone + Default,
+    {
+        const { assert!(N <= u8::MAX as usize) };
+        if count <= N {
+            let buf: [T; N] = std::array::from_fn(|i| {
+                if i < count {
+                    elem.clone()
+                } else {
+                    T::default()
+                }
+            });
+            Self::Inline {
+                len: count as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(vec![elem; count].into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    pub fn from_vec(v: Vec<T>) -> Self
+    where
+        T: Default,
+    {
+        const { assert!(N <= u8::MAX as usize) };
+        let len = v.len();
+        if len <= N {
+            let mut it = v.into_iter();
+            let buf = std::array::from_fn(|i| {
+                if i < len {
+                    it.next().unwrap()
+                } else {
+                    T::default()
+                }
+            });
+            Self::Inline {
+                len: len as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(v.into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    pub fn try_from_fn<E, F>(len: usize, mut f: F) -> Result<Self, E>
+    where
+        T: Default,
+        F: FnMut(usize) -> Result<T, E>,
+    {
+        const { assert!(N <= u8::MAX as usize) };
+        if len <= N {
+            let mut buf: [T; N] = std::array::from_fn(|_| T::default());
+            for (i, slot) in buf[..len].iter_mut().enumerate() {
+                *slot = f(i)?;
+            }
+            Ok(Self::Inline {
+                len: len as u8,
+                buf,
+            })
+        } else {
+            let mut v = Vec::with_capacity(len);
+            for i in 0..len {
+                v.push(f(i)?);
+            }
+            Ok(Self::Heap(v.into_boxed_slice()))
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self)
+    where
+        T: Default,
+    {
+        match self {
+            Self::Inline { len, buf } => {
+                for slot in &mut buf[..*len as usize] {
+                    *slot = T::default();
+                }
+                *len = 0;
+            }
+            Self::Heap(_) => {
+                *self = Self::new();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: T)
+    where
+        T: Default,
+    {
+        match self {
+            Self::Inline { len, buf } => {
+                let l = *len as usize;
+                if l < N {
+                    buf[l] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(N + 1);
+                    for slot in &mut buf[..N] {
+                        v.push(std::mem::take(slot));
+                    }
+                    v.push(value);
+                    *self = Self::Heap(v.into_boxed_slice());
+                }
+            }
+            Self::Heap(b) => {
+                let mut v = std::mem::take(b).into_vec();
+                v.push(value);
+                *self = Self::Heap(v.into_boxed_slice());
+            }
+        }
+    }
+
+    #[inline]
+    pub fn remove(&mut self, index: usize) -> T
+    where
+        T: Default,
+    {
+        match self {
+            Self::Inline { len, buf } => {
+                let l = *len as usize;
+                assert!(index < l, "removal index {index} out of bounds for len {l}");
+                let val = std::mem::take(&mut buf[index]);
+                buf[index..l].rotate_left(1);
+                *len = (l - 1) as u8;
+                val
+            }
+            Self::Heap(b) => {
+                let mut v = std::mem::take(b).into_vec();
+                let val = v.remove(index);
+                *self = Self::from_vec(v);
+                val
+            }
+        }
+    }
+
+    #[inline]
+    pub fn retain<F>(&mut self, mut f: F)
+    where
+        T: Default,
+        F: FnMut(&T) -> bool,
+    {
+        match self {
+            Self::Inline { len, buf } => {
+                let l = *len as usize;
+                let mut write = 0usize;
+                for read in 0..l {
+                    if f(&buf[read]) {
+                        if write != read {
+                            buf.swap(write, read);
+                        }
+                        write += 1;
+                    }
+                }
+                for slot in &mut buf[write..l] {
+                    *slot = T::default();
+                }
+                *len = write as u8;
+            }
+            Self::Heap(b) => {
+                let mut v = std::mem::take(b).into_vec();
+                v.retain(f);
+                *self = Self::from_vec(v);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn resize(&mut self, new_len: usize, value: T)
+    where
+        T: Clone + Default,
+    {
+        match self {
+            Self::Inline { len, buf } => {
+                let l = *len as usize;
+                if new_len <= N {
+                    if new_len > l {
+                        buf[l..new_len].fill(value);
+                    } else if new_len < l {
+                        for slot in &mut buf[new_len..l] {
+                            *slot = T::default();
+                        }
+                    }
+                    *len = new_len as u8;
+                } else {
+                    let mut v = Vec::with_capacity(new_len);
+                    for slot in &mut buf[..l] {
+                        v.push(std::mem::take(slot));
+                    }
+                    v.resize(new_len, value);
+                    *self = Self::Heap(v.into_boxed_slice());
+                }
+            }
+            Self::Heap(b) => {
+                let mut v = std::mem::take(b).into_vec();
+                v.resize(new_len, value);
+                *self = Self::from_vec(v);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn extend_from_slice(&mut self, other: &[T])
+    where
+        T: Clone + Default,
+    {
+        if other.is_empty() {
+            return;
+        }
+        match self {
+            Self::Inline { len, buf } => {
+                let l = *len as usize;
+                let new_len = l + other.len();
+                if new_len <= N {
+                    buf[l..new_len].clone_from_slice(other);
+                    *len = new_len as u8;
+                } else {
+                    let mut v = Vec::with_capacity(new_len);
+                    for slot in &mut buf[..l] {
+                        v.push(std::mem::take(slot));
+                    }
+                    v.extend_from_slice(other);
+                    *self = Self::Heap(v.into_boxed_slice());
+                }
+            }
+            Self::Heap(b) => {
+                let mut v = std::mem::take(b).into_vec();
+                v.extend_from_slice(other);
+                *self = Self::Heap(v.into_boxed_slice());
+            }
+        }
+    }
+
+    #[inline]
+    pub fn truncate(&mut self, new_len: usize)
+    where
+        T: Default,
+    {
+        if new_len >= self.len() {
+            return;
+        }
+        match self {
+            Self::Inline { len, buf } => {
+                let l = *len as usize;
+                for slot in &mut buf[new_len..l] {
+                    *slot = T::default();
+                }
+                *len = new_len as u8;
+            }
+            Self::Heap(b) => {
+                let mut v = std::mem::take(b).into_vec();
+                v.truncate(new_len);
+                *self = Self::from_vec(v);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn to_vec(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        self.as_slice().to_vec()
+    }
+
+    #[inline]
+    pub fn concat_slices(parts: &[&[T]]) -> Self
+    where
+        T: Clone + Default,
+    {
+        const { assert!(N <= u8::MAX as usize) };
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        if total <= N {
+            let mut buf: [T; N] = std::array::from_fn(|_| T::default());
+            let mut off = 0usize;
+            for p in parts {
+                buf[off..off + p.len()].clone_from_slice(p);
+                off += p.len();
+            }
+            Self::Inline {
+                len: total as u8,
+                buf,
+            }
+        } else {
+            let mut v = Vec::with_capacity(total);
+            for p in parts {
+                v.extend_from_slice(p);
+            }
+            Self::Heap(v.into_boxed_slice())
+        }
+    }
+}
+
+impl<T: Default, const N: usize> Default for CompactSlice<T, N> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone + Default, const N: usize> Clone for CompactSlice<T, N> {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Inline { len, buf } => {
+                let l = *len as usize;
+                let out = std::array::from_fn(|i| {
+                    if i < l {
+                        buf[i].clone()
+                    } else {
+                        T::default()
+                    }
+                });
+                Self::Inline { len: *len, buf: out }
+            }
+            Self::Heap(b) => Self::Heap(b.clone()),
+        }
+    }
+
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        match (self, source) {
+            (
+                Self::Inline {
+                    len: dst_len,
+                    buf: dst_buf,
+                },
+                Self::Inline {
+                    len: src_len,
+                    buf: src_buf,
+                },
+            ) => {
+                let old = *dst_len as usize;
+                let new = *src_len as usize;
+                dst_buf[..new].clone_from_slice(&src_buf[..new]);
+                for slot in &mut dst_buf[new..old] {
+                    *slot = T::default();
+                }
+                *dst_len = *src_len;
+            }
+            (dst, src) => {
+                *dst = src.clone();
+            }
+        }
+    }
+}
+
+impl<T: fmt::Debug, const N: usize> fmt::Debug for CompactSlice<T, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl<T, const N: usize> Deref for CompactSlice<T, N> {
+    type Target = [T];
+
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T, const N: usize> DerefMut for CompactSlice<T, N> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T, const N: usize> AsRef<[T]> for CompactSlice<T, N> {
+    #[inline(always)]
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T, const N: usize> Borrow<[T]> for CompactSlice<T, N> {
+    #[inline(always)]
+    fn borrow(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: PartialEq, const N: usize, const M: usize> PartialEq<CompactSlice<T, M>>
+    for CompactSlice<T, N>
+{
+    #[inline]
+    fn eq(&self, other: &CompactSlice<T, M>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Eq, const N: usize> Eq for CompactSlice<T, N> {}
+
+impl<T: PartialEq, const N: usize> PartialEq<[T]> for CompactSlice<T, N> {
+    #[inline]
+    fn eq(&self, other: &[T]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl<T: PartialEq, const N: usize> PartialEq<&[T]> for CompactSlice<T, N> {
+    #[inline]
+    fn eq(&self, other: &&[T]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl<T: PartialEq, const N: usize, const M: usize> PartialEq<[T; M]> for CompactSlice<T, N> {
+    #[inline]
+    fn eq(&self, other: &[T; M]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: PartialEq, const N: usize, const M: usize> PartialEq<&[T; M]> for CompactSlice<T, N> {
+    #[inline]
+    fn eq(&self, other: &&[T; M]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: PartialOrd, const N: usize> PartialOrd for CompactSlice<T, N> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.as_slice().partial_cmp(other.as_slice())
+    }
+}
+
+impl<T: Ord, const N: usize> Ord for CompactSlice<T, N> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl<T: Hash, const N: usize> Hash for CompactSlice<T, N> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl<T: Clone + Default, const N: usize> From<&[T]> for CompactSlice<T, N> {
+    #[inline]
+    fn from(src: &[T]) -> Self {
+        Self::from_slice(src)
+    }
+}
+
+impl<T: Default, const N: usize> From<Vec<T>> for CompactSlice<T, N> {
+    #[inline]
+    fn from(v: Vec<T>) -> Self {
+        Self::from_vec(v)
+    }
+}
+
+impl<T: Default, const N: usize> FromIterator<T> for CompactSlice<T, N> {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        const { assert!(N <= u8::MAX as usize) };
+        let iter = iter.into_iter();
+        let (low, _) = iter.size_hint();
+        if low > N {
+            let v: Vec<T> = iter.collect();
+            Self::from_vec(v)
+        } else {
+            let mut out = Self::new();
+            for item in iter {
+                out.push(item);
+            }
+            out
+        }
+    }
+}
+
+impl<'a, T, const N: usize> IntoIterator for &'a CompactSlice<T, N> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a, T, const N: usize> IntoIterator for &'a mut CompactSlice<T, N> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
+pub enum CompactSliceIntoIter<T, const N: usize> {
+    Inline {
+        pos: usize,
+        len: usize,
+        buf: [T; N],
+    },
+    Heap(std::vec::IntoIter<T>),
+}
+
+impl<T: Default, const N: usize> Iterator for CompactSliceIntoIter<T, N> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        match self {
+            Self::Inline { pos, len, buf } => {
+                if *pos < *len {
+                    let val = std::mem::take(&mut buf[*pos]);
+                    *pos += 1;
+                    Some(val)
+                } else {
+                    None
+                }
+            }
+            Self::Heap(it) => it.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Inline { pos, len, .. } => {
+                let rem = len.saturating_sub(*pos);
+                (rem, Some(rem))
+            }
+            Self::Heap(it) => it.size_hint(),
+        }
+    }
+}
+
+impl<T: Default, const N: usize> IntoIterator for CompactSlice<T, N> {
+    type Item = T;
+    type IntoIter = CompactSliceIntoIter<T, N>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Inline { len, buf } => CompactSliceIntoIter::Inline {
+                pos: 0,
+                len: len as usize,
+                buf,
+            },
+            Self::Heap(b) => CompactSliceIntoIter::Heap(b.into_vec().into_iter()),
+        }
+    }
+}
+
+/// Safe stack-only scratch vector for transient local buffers inside parsing and PL projection.
+pub(crate) enum StackVec<T: Copy + Default, const N: usize> {
+    Inline { len: usize, buf: [T; N] },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy + Default, const N: usize> StackVec<T, N> {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self::Inline {
+            len: 0,
+            buf: [T::default(); N],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        if cap <= N {
+            Self::new()
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { len, buf } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { len, buf } => &mut buf[..*len],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(v) => v.clear(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::Inline { len, buf } => {
+                let needed = len.saturating_add(additional);
+                if needed > N {
+                    let mut v = Vec::with_capacity(needed.max(N * 2));
+                    v.extend_from_slice(&buf[..*len]);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.reserve(additional),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resize(&mut self, new_len: usize, value: T) {
+        match self {
+            Self::Inline { len, buf } => {
+                if new_len <= N {
+                    if new_len > *len {
+                        buf[*len..new_len].fill(value);
+                    }
+                    *len = new_len;
+                } else {
+                    let mut v = Vec::with_capacity(new_len);
+                    v.extend_from_slice(&buf[..*len]);
+                    v.resize(new_len, value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.resize(new_len, value),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&mut self, value: T) {
+        match self {
+            Self::Inline { len, buf } => {
+                if *len < N {
+                    buf[*len] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity((N * 2).max(N + 1));
+                    v.extend_from_slice(&buf[..*len]);
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dedup_by_key<F, K>(&mut self, mut key: F)
+    where
+        F: FnMut(&mut T) -> K,
+        K: PartialEq,
+    {
+        match self {
+            Self::Inline { len, buf } => {
+                let l = *len;
+                if l <= 1 {
+                    return;
+                }
+                let mut write = 1usize;
+                for read in 1..l {
+                    let k_prev = key(&mut buf[write - 1]);
+                    let k_cur = key(&mut buf[read]);
+                    if k_prev != k_cur {
+                        if write != read {
+                            buf[write] = buf[read];
+                        }
+                        write += 1;
+                    }
+                }
+                *len = write;
+            }
+            Self::Heap(v) => v.dedup_by_key(key),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_compact<const M: usize>(self) -> CompactSlice<T, M> {
+        match self {
+            Self::Inline { len, buf } => CompactSlice::from_slice(&buf[..len]),
+            Self::Heap(v) => CompactSlice::from_vec(v),
+        }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> Default for StackVec<T, N> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> Deref for StackVec<T, N> {
+    type Target = [T];
+
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> DerefMut for StackVec<T, N> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<'a, T: Copy + Default, const N: usize> IntoIterator for &'a StackVec<T, N> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<T: Copy + Default + PartialEq, const N: usize> PartialEq for StackVec<T, N> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Copy + Default + fmt::Debug, const N: usize> fmt::Debug for StackVec<T, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+#[macro_export]
+macro_rules! compact_slice {
+    () => {
+        $crate::schema::CompactSlice::new()
+    };
+    ($elem:expr; $n:expr) => {
+        $crate::schema::CompactSlice::from_elem($elem, $n)
+    };
+    ($($x:expr),+ $(,)?) => {
+        $crate::schema::CompactSlice::from_iter([$($x),+])
+    };
+}
+
+pub type AlleleBytes = CompactSlice<u8, 22>;
 
 /// Compact representation of a DeepVariant variant site record.
 ///
-/// Inline `SmallVec` capacities are sized for the common biallelic case
-/// (`REF`, `ALT_1`, `<*>`, 6 `PL` entries), avoiding heap allocations on >98% of sites.
+/// Uses zero-dependency safe `CompactSlice` inline storage (`22 bp` alleles,
+/// `10` `AD`/`PL` entries, `5` `VAF` entries) inside `160 B`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariantRecord {
     /// 1-based genomic coordinate.
@@ -310,7 +1149,7 @@ pub struct VariantRecord {
     /// Reference allele bases.
     pub ref_allele: AlleleBytes,
     /// Concrete alternate alleles (excluding the implicit trailing `<*>` symbolic allele).
-    pub alt_alleles: SmallVec<[AlleleBytes; 1]>,
+    pub alt_alleles: CompactSlice<AlleleBytes, 1>,
     /// Called diploid genotype alleles (`0` = REF, `1..=m` = concrete ALT).
     pub gt: [GenotypeAllele; 2],
     /// Whether the genotype separator was phased (`|`).
@@ -322,11 +1161,11 @@ pub struct VariantRecord {
     /// Minimum read depth at site (`FORMAT/MIN_DP`), if present.
     pub min_dp: Option<u16>,
     /// Allelic depths (`FORMAT/AD`).
-    pub ad: SmallVec<[u16; 3]>,
+    pub ad: CompactSlice<u16, 10>,
     /// Variant allele frequencies (`FORMAT/VAF`).
-    pub vaf: SmallVec<[f32; 2]>,
+    pub vaf: CompactSlice<f32, 5>,
     /// Phred-scaled genotype likelihoods (`FORMAT/PL`), including the trailing `<*>` allele.
-    pub pl: SmallVec<[u16; 6]>,
+    pub pl: CompactSlice<u16, 10>,
     /// Phase set identifier (`FORMAT/PS`), if present.
     pub ps: Option<u32>,
 }
@@ -402,11 +1241,35 @@ mod tests {
     }
 
     #[test]
-    fn test_variant_record_inline_smallvec_sizes() {
+    fn test_variant_record_inline_compact_slice_sizes_and_semantics() {
         assert_eq!(std::mem::size_of::<AlleleBytes>(), 24);
-        assert_eq!(std::mem::size_of::<SmallVec<[u16; 3]>>(), 24);
-        assert_eq!(std::mem::size_of::<SmallVec<[f32; 2]>>(), 24);
-        assert_eq!(std::mem::size_of::<SmallVec<[u16; 6]>>(), 24);
+        assert_eq!(std::mem::size_of::<CompactSlice<u16, 10>>(), 24);
+        assert_eq!(std::mem::size_of::<CompactSlice<f32, 5>>(), 24);
+        assert_eq!(std::mem::size_of::<CompactSlice<AlleleBytes, 1>>(), 32);
         assert_eq!(std::mem::size_of::<VariantRecord>(), 160);
+
+        use std::collections::hash_map::DefaultHasher;
+        let hash_of = |a: &AlleleBytes| {
+            let mut h = DefaultHasher::new();
+            a.hash(&mut h);
+            h.finish()
+        };
+
+        // Ensure cleared/shrunk inline buffers ignore trailing zeroed/stale slots.
+        let mut a = AlleleBytes::from_slice(b"ACGTACGT");
+        a.truncate(2);
+        let b = AlleleBytes::from_slice(b"AC");
+        assert_eq!(a, b);
+        assert_eq!(hash_of(&a), hash_of(&b));
+
+        let mut c = AlleleBytes::from_slice(b"A");
+        for _ in 0..30 {
+            c.push(b'G');
+        }
+        assert_eq!(c.len(), 31);
+        assert!(matches!(c, CompactSlice::Heap(_)));
+        c.truncate(4);
+        assert!(matches!(c, CompactSlice::Inline { .. }));
+        assert_eq!(c, b"AGGG");
     }
 }

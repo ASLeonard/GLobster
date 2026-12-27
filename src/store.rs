@@ -11,7 +11,6 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
-use smallvec::SmallVec;
 
 use crate::index::{
     ContigInfo, MacroRegion, SampleCallerProvenance, TargetInterval,
@@ -19,8 +18,8 @@ use crate::index::{
 };
 use crate::parser::RegionWindowPacker;
 use crate::schema::{
-    AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAS_PS, RefBlock,
-    VariantRecord,
+    AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAS_PS,
+    RefBlock, VariantRecord,
 };
 
 pub const GLST_FORMAT_NAME: &str = "ornatus";
@@ -668,7 +667,7 @@ struct DictKeyRef<'a> {
 struct DictKey {
     pos: u32,
     ref_allele: AlleleBytes,
-    alt_alleles: SmallVec<[AlleleBytes; 1]>,
+    alt_alleles: CompactSlice<AlleleBytes, 1>,
 }
 
 struct EncodedTileBlob {
@@ -1224,13 +1223,12 @@ fn decode_tile_blob(
             let ref_len = read_uleb128(&var_raw, &mut vp)? as usize;
             let ref_allele = AlleleBytes::from_slice(read_bytes(&var_raw, &mut vp, ref_len)?);
             let num_alts = read_uleb128(&var_raw, &mut vp)? as usize;
-            let mut alt_alleles = SmallVec::with_capacity(num_alts);
-            for _ in 0..num_alts {
+            let alt_alleles = CompactSlice::try_from_fn(num_alts, |_| {
                 let alt_len = read_uleb128(&var_raw, &mut vp)? as usize;
-                alt_alleles.push(AlleleBytes::from_slice(read_bytes(
+                Ok::<AlleleBytes, anyhow::Error>(AlleleBytes::from_slice(read_bytes(
                     &var_raw, &mut vp, alt_len,
-                )?));
-            }
+                )?))
+            })?;
             dict.push(DictKey {
                 pos,
                 ref_allele,
@@ -1293,20 +1291,17 @@ fn decode_tile_blob(
                     };
 
                     let ad_len = read_uleb128(&var_raw, &mut vp)? as usize;
-                    let mut ad = SmallVec::with_capacity(ad_len);
-                    for _ in 0..ad_len {
-                        ad.push(read_uleb128(&var_raw, &mut vp)? as u16);
-                    }
+                    let ad = CompactSlice::try_from_fn(ad_len, |_| {
+                        Ok::<u16, anyhow::Error>(read_uleb128(&var_raw, &mut vp)? as u16)
+                    })?;
                     let vaf_len = read_uleb128(&var_raw, &mut vp)? as usize;
-                    let mut vaf = SmallVec::with_capacity(vaf_len);
-                    for _ in 0..vaf_len {
-                        vaf.push(f32::from_bits(read_u32_le(&var_raw, &mut vp)?));
-                    }
+                    let vaf = CompactSlice::try_from_fn(vaf_len, |_| {
+                        Ok::<f32, anyhow::Error>(f32::from_bits(read_u32_le(&var_raw, &mut vp)?))
+                    })?;
                     let pl_len = read_uleb128(&var_raw, &mut vp)? as usize;
-                    let mut pl = SmallVec::with_capacity(pl_len);
-                    for _ in 0..pl_len {
-                        pl.push(read_uleb128(&var_raw, &mut vp)? as u16);
-                    }
+                    let pl = CompactSlice::try_from_fn(pl_len, |_| {
+                        Ok::<u16, anyhow::Error>(read_uleb128(&var_raw, &mut vp)? as u16)
+                    })?;
                     let dk = dict
                         .get(dict_id)
                         .ok_or_else(|| anyhow!("invalid variant dict_id {dict_id}"))?;
@@ -3369,6 +3364,7 @@ fn pack_tile_stream_deduped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compact_slice;
     use crate::schema::{REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED};
 
     fn make_sample_input(name: &str, dv_ver: &str, raw_headers: bool) -> StoreSampleInput {
@@ -3437,15 +3433,15 @@ mod tests {
             qual: 42.5,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
             phased: true,
             gq: 42,
             dp: 30,
             min_dp: None,
-            ad: SmallVec::from_slice(&[14, 16, 0]),
-            vaf: SmallVec::from_slice(&[0.533]),
-            pl: SmallVec::from_slice(&[45, 0, 50, 99, 99, 99]),
+            ad: CompactSlice::from_slice(&[14, 16, 0]),
+            vaf: CompactSlice::from_slice(&[0.533]),
+            pl: CompactSlice::from_slice(&[45, 0, 50, 99, 99, 99]),
             ps: Some(500 + seed),
         });
         // Haploid spanning-style deletion with missing alt & min_dp
@@ -3454,15 +3450,15 @@ mod tests {
             qual: 15.25,
             filter: FilterStatus::RefCall,
             ref_allele: AlleleBytes::from_slice(b"ATG"),
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
             phased: false,
             gq: 15,
             dp: 12,
             min_dp: Some(10),
-            ad: SmallVec::from_slice(&[0, 12]),
-            vaf: SmallVec::from_slice(&[1.0]),
-            pl: SmallVec::from_slice(&[120, 0, 99]),
+            ad: CompactSlice::from_slice(&[0, 12]),
+            vaf: CompactSlice::from_slice(&[1.0]),
+            pl: CompactSlice::from_slice(&[120, 0, 99]),
             ps: None,
         });
         buf
@@ -3532,15 +3528,15 @@ mod tests {
                     qual: 30.0,
                     filter: FilterStatus::Pass,
                     ref_allele: AlleleBytes::from_slice(b"ACGTAC"),
-                    alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"A")],
+                    alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
                     gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
                     phased: false,
                     gq: 30,
                     dp: 20,
                     min_dp: None,
-                    ad: SmallVec::from_slice(&[10, 10]),
-                    vaf: SmallVec::from_slice(&[0.5]),
-                    pl: SmallVec::from_slice(&[30, 0, 30]),
+                    ad: CompactSlice::from_slice(&[10, 10]),
+                    vaf: CompactSlice::from_slice(&[0.5]),
+                    pl: CompactSlice::from_slice(&[30, 0, 30]),
                     ps: None,
                 },
             );
@@ -4009,15 +4005,15 @@ mod tests {
             qual: 0.0,
             filter: FilterStatus::RefCall,
             ref_allele: AlleleBytes::from_slice(&vec![b'A'; 105_000]), // end_pos = 202_999
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"A")],
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"A")],
             gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(0)],
             phased: false,
             gq: 30,
             dp: 25,
             min_dp: Some(25),
-            ad: smallvec::smallvec![25, 0],
-            vaf: smallvec::smallvec![0.0],
-            pl: smallvec::smallvec![0, 30, 300, 30, 300, 300],
+            ad: compact_slice![25, 0],
+            vaf: compact_slice![0.0],
+            pl: compact_slice![0, 30, 300, 30, 300, 300],
             ps: None,
         };
 
@@ -4139,15 +4135,15 @@ mod tests {
             qual: 45.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: SmallVec::from_iter([AlleleBytes::from_slice(b"G")]),
+            alt_alleles: compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
             phased: false,
             gq: 40,
             dp: 25,
             min_dp: Some(20),
-            ad: SmallVec::from_slice(&[12, 13, 0]),
-            vaf: SmallVec::from_slice(&[0.52, 0.0]),
-            pl: SmallVec::from_slice(&[300, 0, 290, 350, 340, 900]),
+            ad: CompactSlice::from_slice(&[12, 13, 0]),
+            vaf: CompactSlice::from_slice(&[0.52, 0.0]),
+            pl: CompactSlice::from_slice(&[300, 0, 290, 350, 340, 900]),
             ps: Some(pos),
         };
 

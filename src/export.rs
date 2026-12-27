@@ -11,11 +11,11 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail};
 use noodles::bgzf;
 use rayon::prelude::*;
-use smallvec::SmallVec;
 
 use crate::index::{ContigInfo, SampleCallerProvenance, TargetRegions, plan_macro_regions_with_targets};
 use crate::schema::{
-    AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock, VariantRecord,
+    AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock,
+    VariantRecord,
 };
 use crate::store::StoreReader;
 use crate::writer::{
@@ -638,7 +638,7 @@ pub fn format_variant_record_line(
     out.push(b'\n');
 }
 
-type SpanningVariantKey = (u32, AlleleBytes, SmallVec<[AlleleBytes; 1]>);
+type SpanningVariantKey = (u32, AlleleBytes, CompactSlice<AlleleBytes, 1>);
 
 #[derive(Debug, Default)]
 struct SampleContigState {
@@ -1626,15 +1626,15 @@ mod tests {
             qual: 55.25,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: crate::compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
             phased: true,
             gq: 48,
             dp: 30,
             min_dp: Some(25),
-            ad: SmallVec::from_slice(&[15, 15, 0]),
-            vaf: SmallVec::from_slice(&[0.5, 0.0]),
-            pl: SmallVec::from_slice(&[500, 0, 480, 550, 520, 990]),
+            ad: CompactSlice::from_slice(&[15, 15, 0]),
+            vaf: CompactSlice::from_slice(&[0.5, 0.0]),
+            pl: CompactSlice::from_slice(&[500, 0, 480, 550, 520, 990]),
             ps: Some(900),
         };
         format_variant_record_line("chr1", &rec, &mut itoa_buf, &mut ryu_buf, &mut out);
@@ -1661,15 +1661,15 @@ mod tests {
             qual: 60.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"CGTACTTT"), // 6..=13 spans tile 0->1
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"C")],
+            alt_alleles: crate::compact_slice![AlleleBytes::from_slice(b"C")],
             gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
             phased: false,
             gq: 50,
             dp: 30,
             min_dp: None,
-            ad: SmallVec::from_slice(&[15, 15, 0]),
-            vaf: SmallVec::from_slice(&[0.5, 0.0]),
-            pl: SmallVec::from_slice(&[500, 0, 480, 550, 520, 990]),
+            ad: CompactSlice::from_slice(&[15, 15, 0]),
+            vaf: CompactSlice::from_slice(&[0.5, 0.0]),
+            pl: CompactSlice::from_slice(&[500, 0, 480, 550, 520, 990]),
             ps: None,
         };
         let rb_t0_tail = RefBlock::new_full(9, 10, 30, 25, 60, 600, 50, 0, FilterStatus::Pass, None);
@@ -1791,15 +1791,15 @@ mod tests {
             qual: 30.0,
             filter: FilterStatus::Pass,
             ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"G")],
+            alt_alleles: crate::compact_slice![AlleleBytes::from_slice(b"G")],
             gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
             phased: false,
             gq: 30,
             dp: 20,
             min_dp: None,
-            ad: SmallVec::from_slice(&[10, 10, 0]),
-            vaf: SmallVec::from_slice(&[0.5, 0.0]),
-            pl: SmallVec::from_slice(&[300, 0, 290, 350, 340, 900]),
+            ad: CompactSlice::from_slice(&[10, 10, 0]),
+            vaf: CompactSlice::from_slice(&[0.5, 0.0]),
+            pl: CompactSlice::from_slice(&[300, 0, 290, 350, 340, 900]),
             ps: None,
         });
         let tiles_var_only = vec![(0, vec![empty_buf])];
