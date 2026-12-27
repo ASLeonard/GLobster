@@ -17,11 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-#[cfg(not(feature = "alloc-stats"))]
+#[cfg(all(feature = "mimalloc", not(feature = "alloc-stats")))]
 use mimalloc::MiMalloc;
 use rayon::prelude::*;
 
-#[cfg(not(feature = "alloc-stats"))]
+#[cfg(all(feature = "mimalloc", not(feature = "alloc-stats")))]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
@@ -34,11 +34,12 @@ mod alloc_stats {
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-    use mimalloc::MiMalloc;
+    struct CountingAllocator;
 
-    struct CountingMiMalloc;
-
-    static INNER: MiMalloc = MiMalloc;
+    #[cfg(feature = "mimalloc")]
+    static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+    #[cfg(not(feature = "mimalloc"))]
+    static INNER: std::alloc::System = std::alloc::System;
     static ALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
     static DEALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
     static REALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -53,7 +54,7 @@ mod alloc_stats {
         }
     }
 
-    unsafe impl GlobalAlloc for CountingMiMalloc {
+    unsafe impl GlobalAlloc for CountingAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let ptr = unsafe { INNER.alloc(layout) };
             if !ptr.is_null() {
@@ -98,7 +99,7 @@ mod alloc_stats {
     }
 
     #[global_allocator]
-    static GLOBAL: CountingMiMalloc = CountingMiMalloc;
+    static GLOBAL: CountingAllocator = CountingAllocator;
 
     pub fn dump_if_requested() {
         if std::env::var_os("GLOBSTER_ALLOC_STATS").is_some() {
@@ -889,14 +890,17 @@ fn trim_allocator_memory() {
 
 #[inline]
 fn trim_allocator_memory_startup() {
-    unsafe extern "C" {
-        fn mi_collect(force: bool);
-    }
-    rayon::broadcast(|_| unsafe {
-        mi_collect(true);
-    });
-    unsafe {
-        mi_collect(true);
+    #[cfg(feature = "mimalloc")]
+    {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        rayon::broadcast(|_| unsafe {
+            mi_collect(true);
+        });
+        unsafe {
+            mi_collect(true);
+        }
     }
     trim_allocator_memory();
 }
