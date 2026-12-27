@@ -59,8 +59,8 @@
 | Flag | Description | Default |
 | :--- | :--- | :--- |
 | `-t`, `--threads <N>` | Number of Rayon worker threads across ingest, genotyping, and BGZF compression | All logical cores |
-| `--macro-region-size <INT>` | Genomic Macro-Region span in base pairs | `30000000` |
-| `--window-size <BP>` | Genomic Micro-Window span in base pairs (scales down only when `--memory-budget` is set; pins to the store's tile size when omitted while appending to an existing `.glst` store) | `100000` |
+| `--macro-region-size <INT>` | Genomic Macro-Region span in base pairs | `33554432` |
+| `--window-size <BP>` | Genomic Micro-Window span in base pairs (scales down only when `--memory-budget` is set; pins to the store's native tile size when omitted for `--write-store` appends or `--store` reads unless a tighter `--memory-budget` forces a smaller window on read-only `--store`) | `131072` |
 | `--memory-budget <SIZE\|auto>` | Optional total process memory budget (`64G`, `32GiB`, `16384M`, bare GiB integer, or `auto` for cgroup/host RAM) — see [How `--memory-budget` Filters Down](memory-and-io.md#how---memory-budget-filters-down) | Uncapped (throughput-first) |
 | `-v`, `--verbose` | Print per-batch coordinates, timings, I/O telemetry, adaptive concurrency changes, RSS, and right-edge window-boundary warnings to stderr | Off |
 

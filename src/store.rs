@@ -2931,12 +2931,15 @@ impl StoreReader {
             None => read_all()?,
         };
 
-        let evict_spans: Vec<(u64, u32)> = plan
-            .jobs
-            .iter()
-            .map(|j| (j.2.file_offset, j.2.compressed_len))
-            .collect();
-        evict_read_tile_ranges(&self.file, &evict_spans);
+        #[cfg(target_os = "linux")]
+        {
+            let evict_spans: Vec<(u64, u32)> = plan
+                .jobs
+                .iter()
+                .map(|j| (j.2.file_offset, j.2.compressed_len))
+                .collect();
+            evict_read_tile_ranges(&self.file, &evict_spans);
+        }
 
         let read_bytes: u64 = plan.chunks.iter().map(|c| c.byte_len as u64).sum();
         let read_calls = plan.chunks.len();
@@ -2988,6 +2991,7 @@ impl StoreReader {
             &batch_masks,
             None,
         )?;
+        drop(chunk_bufs);
 
         if aligned_same_size {
             for (b_idx, tile_id, mut bufs) in decoded_tiles {

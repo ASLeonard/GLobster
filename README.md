@@ -14,7 +14,7 @@ Fast, clean-room Rust merger for indexed **DeepVariant gVCFs** (`.g.vcf.gz`) int
 
 - **Exact `<*>` `PL` Projection & Normalization:** Colexicographical diploid/haploid `PL` projection, `INFO/UNCALLED` pruning, spanning deletions (`*`), and FASTA-free allele normalization (`DeepVariant 1.10+` and legacy gVCFs).
 - **Streaming I/O & Dedicated Ingest Pool:** Zero-seek ring prefetching with fixed `min(threads, samples)` readers by default (opt-in `--adaptive-io`), dedicated ingest Rayon pool decoupled from genotyping/encoding, `sirocco` BGZF compression & decompression, single-pass SWAR parsing, and columnar genotyping.
-- **Throughput-First with Opt-In Memory Budgets:** Uses fast `100 kb` windows and `4 MiB × 1` read rings by default, or scales windows, batch width, and read rings to fit `--memory-budget <SIZE|auto>`.
+- **Throughput-First with Opt-In Memory Budgets:** Uses fast `131,072 bp` windows and `4 MiB × 1` read rings by default, or scales windows, batch width, and read rings to fit `--memory-budget <SIZE|auto>`.
 - **Lossless `.glst` Binary Store & gVCF Export (`--write-store`, `--store`, `--write-gvcfs`):** Archives cohort reference blocks, variants, provenance, and raw headers into a single-file `ornatus` v1 `.glst` store for fast re-merging, region subsetting, store appending, and on-demand per-sample `.g.vcf.gz` reconstruction (`--write-gvcfs`).
 - **Incremental `N+M` Updates (`--pVCF`):** Updates existing cohorts in $O(M)$ time via sparse `.tbi`/`.csi` index lookups, `--store`-backed sparse lookups without retaining thousands of raw `.g.vcf.gz` files, or fast pVCF-only merging.
 - **Strict Explicit Ploidy:** Supports `--sex-map`/`--ped`, `--par-bed`, and `--haploid-contigs` without hidden genome-build or `chrM` assumptions.

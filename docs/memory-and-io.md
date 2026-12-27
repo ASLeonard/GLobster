@@ -7,7 +7,7 @@ GLobster is designed to saturate modern multi-core CPUs and parallel cluster fil
 ## 1. Three-Stage Pipelined Execution
 
 1. **Startup Index Planning (`--file-list` / `.tbi` / `.csi`):**
-   - Loads every sample's Tabix/CSI index once up front, coalesces contiguous virtual-offset spans, skips contigs with zero indexed chunks across the cohort, and partitions active contigs into **Macro-Regions** (`30 Mb` default) subdivided into self-contained **Micro-Windows** (`100 kb` default).
+   - Loads every sample's Tabix/CSI index once up front, coalesces contiguous virtual-offset spans, skips contigs with zero indexed chunks across the cohort, and partitions active contigs into **Macro-Regions** (`33,554,432 bp` default) subdivided into self-contained **Micro-Windows** (`131,072 bp` default).
 2. **Stage 1 — Parallel Ingest, BGZF Decode & Single-Pass Parsing:**
    - Decodes input BGZF blocks via `sirocco`, parses DeepVariant reference blocks and variants in a single-pass hot/cold SWAR parser, clamps boundary-crossing `<*>` reference blocks and spanning deletions into compact 28-byte `#[repr(C)]` `RefBlock` / `VariantRecord` `PackedWindowBuffer`s, and prefetches the next batch concurrently.
 3. **Stage 2 — Genotype Projection & Columnar Encoding:**
@@ -21,8 +21,8 @@ GLobster is designed to saturate modern multi-core CPUs and parallel cluster fil
 
 By default, GLobster uses **throughput-first defaults** rather than silently shrinking windows or buffers for larger cohorts:
 
-- **Micro-Window size:** stays at `100,000 bp` across cohort sizes.
-- **Batch width (auto):** targets `(num_threads / 2).clamp(12, 32)` windows per batch (`16` windows = `1.6 Mb` per batch on 32 cores) so Rayon workers stay well fed.
+- **Micro-Window size:** stays at `131,072 bp` across cohort sizes.
+- **Batch width (auto):** targets `(num_threads / 2).clamp(12, 32)` windows per batch (`16` windows = `2.10 Mb` / `2,097,152 bp` per batch on 32 cores) so Rayon workers stay well fed.
 - **Streaming ring buffer:** uses `4 MiB` read blocks (`--read-buffer-kb 4096`) with `1` block of async lookahead (`--read-ahead-blocks 1`).
 
 To constrain memory on tighter nodes or containers, pass **`--memory-budget <SIZE|auto>`** (for example `--memory-budget 48G` or `--memory-budget auto`).
@@ -38,11 +38,11 @@ To constrain memory on tighter nodes or containers, pass **`--memory-budget <SIZ
    - The remaining **~65–70% headroom** accommodates loaded `.tbi`/`.csi` index metadata, Stage 2 `SampleColumns` + BGZF encoder buffers, allocator arenas, and Linux/Lustre forward kernel page-cache readahead (which counts toward cgroup RSS).
 
 3. **Step 1 — Micro-Window Size (`--window-size`):**
-   - GLobster estimates per-sample per-window memory linearly from the `100,000 bp` baseline:
-     $$\text{est\_win}(w) = \max\!\left(\left\lfloor \frac{256\text{ KiB} \times w}{100{,}000} \right\rfloor,\; 16\text{ KiB}\right)$$
-   - When `--window-size` is omitted, GLobster steps down `[100_000, 50_000, 25_000, 12_500, 6_250]` bp and selects the largest $w$ such that 4 buffered windows fit within `max(B / 20, 64 MiB)`:
+   - GLobster estimates per-sample per-window memory linearly from the `131,072 bp` baseline (exact `2 B/bp` scaling, `16 KiB` floor):
+     $$\text{est\_win}(w) = \max\!\left(\left\lfloor \frac{256\text{ KiB} \times w}{131{,}072} \right\rfloor,\; 16\text{ KiB}\right) = \max\!\left(2 \times w,\; 16\text{ KiB}\right)$$
+   - When `--window-size` is omitted, GLobster steps down `[131_072, 65_536, 32_768, 16_384, 8_192]` bp and selects the largest $w$ such that 4 buffered windows fit within `max(B / 20, 64 MiB)`:
      $$4 \times N \times \text{est\_win}(w) \le \max\!\left(\frac{B}{20},\; 64\text{ MiB}\right)$$
-     falling back to `6,250 bp` if none fit.
+     falling back to `8,192 bp` if none fit.
 
 4. **Step 2 — Batch Cap & Width:**
    - Uncapped runs target `target_windows = clamp(T / 2, 12, 32)` windows (`target_mb`, rounded up to `64 MiB` multiples, minimum `256 MiB`).
@@ -63,12 +63,12 @@ To constrain memory on tighter nodes or containers, pass **`--memory-budget <SIZ
 
 | Cohort (`N`) | `--memory-budget` | `--window-size` | Batch Cap (batch width) | Read Block × Lookahead (ring + active) |
 | :--- | :--- | :--- | :--- | :--- |
-| `1,087` | *(none / default)* | `100,000 bp` | `4,352 MiB` (`16` win = `1.6 Mb`) | `4096 KiB × 1` (`8.49 GiB`) |
-| `1,087` | `64G` | `100,000 bp` | `3,264 MiB` (`12` win = `1.2 Mb`) | `4096 KiB × 1` (`8.49 GiB`) |
-| `1,087` | `16G` | `50,000 bp` | `768 MiB` (`5` win = `250 kb`) | `1024 KiB × 2` (`3.18 GiB`) |
-| `4,000` | `64G` | `50,000 bp` | `3,264 MiB` (`6` win = `300 kb`) | `2048 KiB × 1` (`15.63 GiB`) |
-| `4,000` | `16G` | `12,500 bp` | `768 MiB` (`6` win = `75 kb`) | `512 KiB × 1` (`3.91 GiB`) |
-| `8,000` | `2G` | `6,250 bp` | `256 MiB` (`2` win = `12.5 kb`) | `64 KiB × 0` (indexed fallback, `~0.49 GiB`) |
+| `1,087` | *(none / default)* | `131,072 bp` | `4,352 MiB` (`16` win = `2.10 Mb` / `2,097,152 bp`) | `4096 KiB × 1` (`8.49 GiB`) |
+| `1,087` | `64G` | `131,072 bp` | `3,264 MiB` (`12` win = `1.57 Mb` / `1,572,864 bp`) | `4096 KiB × 1` (`8.49 GiB`) |
+| `1,087` | `16G` | `65,536 bp` | `768 MiB` (`5` win = `327,680 bp` / `320 Ki-bp`) | `1024 KiB × 2` (`3.18 GiB`) |
+| `4,000` | `64G` | `65,536 bp` | `3,264 MiB` (`6` win = `393,216 bp` / `384 Ki-bp`) | `2048 KiB × 1` (`15.63 GiB`) |
+| `4,000` | `16G` | `16,384 bp` | `768 MiB` (`6` win = `98,304 bp` / `96 Ki-bp`) | `512 KiB × 1` (`3.91 GiB`) |
+| `8,000` | `2G` | `8,192 bp` | `256 MiB` (`2` win = `16,384 bp` / `16 Ki-bp`) | `64 KiB × 0` (indexed fallback, `~0.49 GiB`) |
 
 #### Manual Override Precedence
 
@@ -102,6 +102,6 @@ For whole-genome merges without out-of-order `-r` targets, `--io-mode auto` sele
 
 ## 5. `.glst` Binary Store & `--pVCF` Memory/I/O
 
-- **Single-File `ornatus` v1 Tile Layout:** `--write-store` packs samples in `--store-batch-size` groups (`256` default) per Micro-Window tile compressed with `sirocco` DEFLATE level `2` (`--store-compression-level`), embedding the master tile directory at EOF (or in `<store>.glidx` with `--store-external-index`). When appending to an existing `.glst` store via `--write-store` and omitting `--window-size`, GLobster pins the window size to the existing store's tile size.
+- **Single-File `ornatus` v1 Tile Layout:** `--write-store` packs samples in `--store-batch-size` groups (`256` default) per Micro-Window tile compressed with `sirocco` DEFLATE level `2` (`--store-compression-level`), embedding the master tile directory at EOF (or in `<store>.glidx` with `--store-external-index`). When `--window-size` is omitted, GLobster pins the window size to the existing `.glst` store's native tile size for `--write-store` appends and for `--store` reads unless a tighter `--memory-budget` forces a smaller window on read-only `--store`.
 - **Store Ingest, Prefetch & Async Writer Pools:** Reading from `--store` runs on an isolated store ingest pool with coalesced tile reads and multi-window prefetching (prefetch depth `4` by default, scaling to `2` under `--memory-budget < 16 GiB` and `1` under `< 8 GiB`). Writing via `--write-store` uses a dedicated async background writer queue (depth `6` by default, scaling to `2` under `--memory-budget < 16 GiB`) and issues Linux `posix_fadvise(POSIX_FADV_DONTNEED)` cache eviction across large `.glst` reads and writes.
 - **Bounded-Memory & Parallel `--pVCF` Updates:** Incremental `--pVCF` updates split Macro-Regions into sub-regions sized to `--memory-budget` (falling back to `--store` or `.tbi`/`.csi` lookups only on dirty windows), reuse open file handles/headers across sub-regions, and decode base pVCF records in parallel.
