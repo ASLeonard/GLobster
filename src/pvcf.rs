@@ -46,7 +46,7 @@ use crate::ploidy::{ContigPloidyContext, EffectivePloidy};
 use crate::schema::{
     AlleleBytes, CompactSlice, CompactVec, FilterStatus, GenotypeAllele, PackedWindowBuffer,
     REF_FLAG_EXACT_SITE_ONLY, REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT,
-    REF_FLAG_PHASED, RefBlock, VariantPayload, VariantRecord,
+    REF_FLAG_PHASED, RefBlock, VariantRecord,
 };
 use crate::unifier::{
     UnifiedSite, format_uncalled_alt, has_called_spanning_deletion, is_local_allele_called,
@@ -2413,13 +2413,13 @@ pub fn classify_window_dirty_intervals(
                         let qualifying = is_qualifying_variant(var);
                         let base_all_ac_zero = base.info_ac.iter().all(|&ac| ac == 0);
                         let ref_extended =
-                            qualifying && var.ref_allele.len() > base.site.ref_allele.len();
-                        let novel_called_alt = (0..var.alt_alleles().len()).any(|alt_idx| {
+                            qualifying && var.ref_len() > base.site.ref_allele.len();
+                        let novel_called_alt = var.iter_alts().enumerate().any(|(alt_idx, alt)| {
                             is_local_allele_called(var, alt_idx + 1, eff_ploidy)
                                 && !base.site.alt_alleles.iter().any(|c_alt| {
                                     allele_matches_padded(
-                                        &var.ref_allele,
-                                        &var.alt_alleles()[alt_idx],
+                                        var.ref_bytes(),
+                                        alt,
                                         &base.site.ref_allele,
                                         c_alt,
                                     )
@@ -2693,12 +2693,12 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
                     if is_qualifying_variant(var) {
                         merged.site.qual = merged.site.qual.max(var.qual.max(0.0));
                     }
-                    for (alt_idx, alt) in var.alt_alleles().iter().enumerate() {
+                    for (alt_idx, alt) in var.iter_alts().enumerate() {
                         if is_local_allele_called(var, alt_idx + 1, eff_ploidy)
-                            || alt.as_slice() == var.ref_allele.as_slice()
+                            || alt == var.ref_bytes()
                             || merged.site.alt_alleles.iter().any(|c_alt| {
                                 allele_matches_padded(
-                                    &var.ref_allele,
+                                    var.ref_bytes(),
                                     alt,
                                     &merged.site.ref_allele,
                                     c_alt,
@@ -2708,7 +2708,7 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
                             continue;
                         }
                         let formatted =
-                            format_uncalled_alt(&var.ref_allele, alt, &merged.site.ref_allele);
+                            format_uncalled_alt(var.ref_bytes(), alt, &merged.site.ref_allele);
                         if !merged.site.uncalled_alts.contains(&formatted) {
                             merged.site.uncalled_alts.push(formatted);
                         }
@@ -2826,9 +2826,13 @@ pub fn synthesize_existing_sample_window_buffer(
                 let up_hap_deletes = |g: GenotypeAllele| -> bool {
                     g.index().is_some_and(|idx| {
                         idx >= 1
-                            && up.alt_alleles().get(idx - 1).is_some_and(|a| {
-                                allele_deletes_pos(up.pos, &up.ref_allele, a, rec.site.pos)
-                            })
+                            && (idx - 1) < up.alt_count()
+                            && allele_deletes_pos(
+                                up.pos,
+                                up.ref_bytes(),
+                                up.alt_bytes(idx - 1),
+                                rec.site.pos,
+                            )
                     })
                 };
                 let up_has_missing =
@@ -2843,12 +2847,12 @@ pub fn synthesize_existing_sample_window_buffer(
                         .iter()
                         .filter(|g| g.index() == star_idx)
                         .count();
-                    !up.phased
+                    !up.phased()
                         && call.is_haploid() == up.is_haploid()
                         && up_del_count == star_count
                 } else {
-                    up.phased
-                        && up.ps == call.ps
+                    up.phased()
+                        && up.ps() == call.ps
                         && !call.is_haploid()
                         && !up.is_haploid()
                         && up_hap_deletes(up.gt[0]) == (call.gt[0].index() == star_idx)
@@ -3035,19 +3039,22 @@ pub fn synthesize_existing_sample_window_buffer(
                     CompactSlice::from_vec(pl),
                 )
             };
-            buf.variants.push(VariantRecord {
-                pos: rec.site.pos,
-                qual: if has_called_alt { rec.site.qual } else { 0.0 },
-                filter: call.ft.unwrap_or(FilterStatus::Pass),
+            buf.variants.push(VariantRecord::from_parts(
+                rec.site.pos,
+                if has_called_alt { rec.site.qual } else { 0.0 },
+                call.ft.unwrap_or(FilterStatus::Pass),
                 ref_allele,
-                payload: VariantPayload::from_parts(alt_alleles, ad, vaf, pl),
+                alt_alleles,
+                ad,
+                vaf,
+                pl,
                 gt,
-                phased: call.phased,
-                gq: call.gq.unwrap_or(0),
-                dp: call.dp.unwrap_or(0),
-                min_dp: call.min_dp,
-                ps: call.ps,
-            });
+                call.phased,
+                call.gq.unwrap_or(0),
+                call.dp.unwrap_or(0),
+                call.min_dp,
+                call.ps,
+            ));
         }
     }
 
@@ -4953,7 +4960,7 @@ chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
         assert_eq!(buf_in.variants.len(), 1);
         assert_eq!(buf_in.variants[0].end_pos(), 1012, "kept *-only record must be 1-bp");
         assert_eq!(buf_in.variants[0].gt, [GenotypeAllele::allele(1), GenotypeAllele::REF]);
-        assert_eq!(buf_in.variants[0].ps, Some(900));
+        assert_eq!(buf_in.variants[0].ps(), Some(900));
         assert_eq!(buf_in.variants[0].ad(), &[8, 8]);
         assert_eq!(buf_in.variants[0].vaf(), &[0.5]);
         assert_eq!(buf_in.variants[0].pl().len(), 6);

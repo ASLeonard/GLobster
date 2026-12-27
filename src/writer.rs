@@ -3327,60 +3327,9 @@ mod tests {
         assert!(bgzf_compression_level(13).is_err());
 
         let mut s0 = PackedWindowBuffer::new();
-        s0.variants.push(VariantRecord {
-            pos: 100,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: b"A".as_slice().into(),
-            payload: crate::schema::VariantPayload::from_parts(
-                compact_slice![b"G".as_slice().into()],
-                compact_slice![15, 15, 0],
-                compact_slice![0.5, 0.0],
-                compact_slice![45, 0, 50, 99, 99, 990],
-            ),
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 45,
-            dp: 30,
-            min_dp: None,
-            ps: None,
-        });
-        s0.variants.push(VariantRecord {
-            pos: 20_000,
-            qual: 60.0,
-            filter: FilterStatus::Pass,
-            ref_allele: b"C".as_slice().into(),
-            payload: crate::schema::VariantPayload::from_parts(
-                compact_slice![b"T".as_slice().into()],
-                compact_slice![0, 40, 0],
-                compact_slice![1.0, 0.0],
-                compact_slice![120, 40, 0, 120, 40, 120],
-            ),
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 60,
-            dp: 40,
-            min_dp: None,
-            ps: None,
-        });
-        s0.variants.push(VariantRecord {
-            pos: 50_000,
-            qual: 80.0,
-            filter: FilterStatus::Pass,
-            ref_allele: b"G".as_slice().into(),
-            payload: crate::schema::VariantPayload::from_parts(
-                compact_slice![b"A".as_slice().into()],
-                compact_slice![18, 18, 0],
-                compact_slice![0.5, 0.0],
-                compact_slice![55, 0, 60, 99, 99, 990],
-            ),
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 55,
-            dp: 36,
-            min_dp: None,
-            ps: None,
-        });
+        s0.variants.push(VariantRecord::from_parts(100, 50.0, FilterStatus::Pass, b"A".as_slice().into(), compact_slice![b"G".as_slice().into()], compact_slice![15, 15, 0], compact_slice![0.5, 0.0], compact_slice![45, 0, 50, 99, 99, 990], [GenotypeAllele::REF, GenotypeAllele::allele(1)], false, 45, 30, None, None));
+        s0.variants.push(VariantRecord::from_parts(20_000, 60.0, FilterStatus::Pass, b"C".as_slice().into(), compact_slice![b"T".as_slice().into()], compact_slice![0, 40, 0], compact_slice![1.0, 0.0], compact_slice![120, 40, 0, 120, 40, 120], [GenotypeAllele::allele(1), GenotypeAllele::allele(1)], false, 60, 40, None, None));
+        s0.variants.push(VariantRecord::from_parts(50_000, 80.0, FilterStatus::Pass, b"G".as_slice().into(), compact_slice![b"A".as_slice().into()], compact_slice![18, 18, 0], compact_slice![0.5, 0.0], compact_slice![55, 0, 60, 99, 99, 990], [GenotypeAllele::REF, GenotypeAllele::allele(1)], false, 55, 36, None, None));
         let mut s1 = PackedWindowBuffer::new();
         s1.ref_blocks
             .push(RefBlock::new(1, 100_000, 30, 50, 500, 40, 0));

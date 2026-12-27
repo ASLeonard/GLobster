@@ -1,7 +1,7 @@
 use crate::schema::{
     AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
-    REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, StackVec, VariantPayload,
-    VariantRecord,
+    REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, StackVec, VariantRecord,
+    VariantStorage,
 };
 use anyhow::{Result, bail};
 
@@ -1398,14 +1398,13 @@ fn parse_variant_record(
                     None
                 };
                 if let Some((pl, pl_len)) = parse_u16_fixed::<6, true>(&mut rem) {
-                    return Ok(VariantRecord {
+                    return Ok(VariantRecord::from_storage(
                         pos,
                         qual,
                         filter,
-                        ref_allele: AlleleBytes::from_bytes(ref_allele_col),
-                        payload: VariantPayload::from_biallelic_raw(
-                            AlleleBytes::from_bytes(a0),
-                            true,
+                        VariantStorage::from_biallelic_raw(
+                            ref_allele_col,
+                            a0,
                             ad,
                             ad_len,
                             vaf,
@@ -1417,9 +1416,9 @@ fn parse_variant_record(
                         phased,
                         gq,
                         dp,
-                        min_dp: None,
+                        None,
                         ps,
-                    });
+                    ));
                 }
             }
         }
@@ -1502,19 +1501,24 @@ fn parse_variant_record(
 
     let dp = dp_opt.or(min_dp).unwrap_or(0);
 
-    Ok(VariantRecord {
+    Ok(VariantRecord::from_storage(
         pos,
         qual,
         filter,
-        ref_allele,
-        payload: VariantPayload::from_parts_slices(alt_alleles, &ad, &vaf, &pl),
+        VariantStorage::from_parts(
+            ref_allele,
+            alt_alleles,
+            CompactSlice::from_slice(&ad),
+            CompactSlice::from_slice(&vaf),
+            CompactSlice::from_slice(&pl),
+        ),
         gt,
         phased,
         gq,
         dp,
         min_dp,
         ps,
-    })
+    ))
 }
 
 /// Slices a single sample's parsed DeepVariant records across a Macro-Region `[region_start, region_end]`
@@ -1790,15 +1794,15 @@ mod tests {
                 assert_eq!(record.pos, 10496);
                 assert!((record.qual - 42.6).abs() < 1e-4);
                 assert_eq!(record.filter, FilterStatus::Pass);
-                assert_eq!(record.ref_allele.as_slice(), b"C");
-                assert_eq!(record.alt_alleles().len(), 1);
-                assert_eq!(record.alt_alleles()[0].as_slice(), b"T");
+                assert_eq!(record.ref_bytes(), b"C");
+                assert_eq!(record.alt_count(), 1);
+                assert_eq!(record.alt_bytes(0), b"T");
                 assert_eq!(record.gt, [GenotypeAllele::REF, GenotypeAllele::allele(1)]);
-                assert!(record.phased);
+                assert!(record.phased());
                 assert_eq!(record.gq, 42);
                 assert_eq!(record.dp, 31);
-                assert_eq!(record.min_dp, None);
-                assert_eq!(record.ps, Some(10001));
+                assert_eq!(record.min_dp(), None);
+                assert_eq!(record.ps(), Some(10001));
                 assert_eq!(record.ad(), &[15, 16, 0]);
                 assert_eq!(record.pl(), &[420, 0, 390, 460, 430, 990]);
             }
@@ -1829,24 +1833,7 @@ mod tests {
     fn test_window_packer_shift_and_variant_fast_path() {
         assert_eq!(std::mem::size_of::<RegionWindowPacker>(), 72);
 
-        let mk_var = |pos: u32, ref_b: &[u8]| VariantRecord {
-            pos,
-            qual: 30.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(ref_b),
-            payload: VariantPayload::from_parts(
-                compact_slice![AlleleBytes::from_slice(b"A")],
-                compact_slice![10, 10],
-                compact_slice![0.5],
-                compact_slice![100, 0, 100, 120, 120, 120],
-            ),
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 30,
-            dp: 20,
-            min_dp: None,
-            ps: None,
-        };
+        let mk_var = |pos: u32, ref_b: &[u8]| VariantRecord::from_parts(pos, 30.0, FilterStatus::Pass, AlleleBytes::from_slice(ref_b), compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![10, 10], compact_slice![0.5], compact_slice![100, 0, 100, 120, 120, 120], [GenotypeAllele::REF, GenotypeAllele::allele(1)], false, 30, 20, None, None);
 
         for window_size in [8u32, 10u32] {
             let mut packer = RegionWindowPacker::new(17, 48, window_size);
@@ -2433,7 +2420,7 @@ mod tests {
             panic!("expected haploid Variant");
         };
         assert_eq!(hv.gt, [GenotypeAllele::allele(1), GenotypeAllele::NONE]);
-        assert!(!hv.phased);
+        assert!(!hv.phased());
         assert_eq!(hv.gq, 45);
         assert_eq!(hv.dp, 20);
         assert_eq!(hv.ad(), &[0, 20, 0]);
@@ -2450,7 +2437,7 @@ mod tests {
         };
         assert_eq!(r1.filter, FilterStatus::RefCall);
         assert_eq!(r1.gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
-        assert_eq!(r1.ps, None);
+        assert_eq!(r1.ps(), None);
         assert_eq!(r1.gq, 15);
         assert_eq!(r1.dp, 24);
         assert_eq!(r1.pl(), &[0, 18, 220, 990, 990, 990]);
@@ -2482,12 +2469,12 @@ mod tests {
         };
 
         assert_eq!(v_ps_pl, v_pl_ps);
-        assert_eq!(v_ps_pl.ps, Some(10000001));
-        assert!(v_ps_pl.phased);
-        assert_eq!(v_meth_no_ps.ps, None);
+        assert_eq!(v_ps_pl.ps(), Some(10000001));
+        assert!(v_ps_pl.phased());
+        assert_eq!(v_meth_no_ps.ps(), None);
         assert_eq!(v_meth_no_ps.pl(), v_ps_pl.pl());
         assert_eq!(v_meth_ps.filter, FilterStatus::LowQual);
-        assert_eq!(v_meth_ps.ps, Some(10000001));
+        assert_eq!(v_meth_ps.ps(), Some(10000001));
         assert_eq!(v_meth_ps.pl(), v_ps_pl.pl());
 
         let nocall_var = b"1\t10003020\t.\tT\tC,<*>\t1.5\tNoCall\t.\tGT:GQ:DP:AD:VAF:PL\t./.:1:0:0,0,0:0,0:0,0,0,0,0,0";

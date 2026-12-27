@@ -18,8 +18,9 @@ use crate::index::{
 };
 use crate::parser::RegionWindowPacker;
 use crate::schema::{
-    AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAS_PS,
-    RefBlock, VariantPayload, VariantRecord,
+    AlleleBytes, AltIter, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer,
+    REF_FLAG_HAS_PS, RefBlock, SpilledVariantPayload, VariantRecord, VariantStorage,
+    INLINE_BASES_CAP, INLINE_NO_ALT,
 };
 
 pub const GLST_FORMAT_NAME: &str = "ornatus";
@@ -660,7 +661,7 @@ fn decode_batch_header(bytes: &[u8], has_raw_headers: bool) -> Result<BatchHeade
 struct DictKeyRef<'a> {
     pos: u32,
     ref_allele: &'a [u8],
-    alt_alleles: &'a [AlleleBytes],
+    alt_alleles: AltIter<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -786,8 +787,8 @@ fn encode_tile_blob(
             for v in &buf.variants {
                 dict_keys.push(DictKeyRef {
                     pos: v.pos,
-                    ref_allele: v.ref_allele.as_slice(),
-                    alt_alleles: v.alt_alleles(),
+                    ref_allele: v.ref_bytes(),
+                    alt_alleles: v.iter_alts(),
                 });
             }
         }
@@ -821,21 +822,21 @@ fn encode_tile_blob(
             for v in &buf.variants {
                 let lookup = DictKeyRef {
                     pos: v.pos,
-                    ref_allele: v.ref_allele.as_slice(),
-                    alt_alleles: v.alt_alleles(),
+                    ref_allele: v.ref_bytes(),
+                    alt_alleles: v.iter_alts(),
                 };
                 let dict_id = *key_to_id.get(&lookup).unwrap();
                 push_uleb128(&mut var_raw, u64::from(dict_id));
                 var_raw.extend_from_slice(&v.qual.to_bits().to_le_bytes());
 
                 let mut meta = (v.filter as u8) & 0x07;
-                if v.phased {
+                if v.phased() {
                     meta |= 1 << 3;
                 }
-                if v.min_dp.is_some() {
+                if v.min_dp().is_some() {
                     meta |= 1 << 4;
                 }
-                if v.ps.is_some() {
+                if v.ps().is_some() {
                     meta |= 1 << 5;
                 }
                 if v.gt[1] == GenotypeAllele::NONE {
@@ -849,10 +850,10 @@ fn encode_tile_blob(
                 }
                 var_raw.push(v.gq);
                 push_uleb128(&mut var_raw, u64::from(v.dp));
-                if let Some(mdp) = v.min_dp {
+                if let Some(mdp) = v.min_dp() {
                     push_uleb128(&mut var_raw, u64::from(mdp));
                 }
-                if let Some(ps) = v.ps {
+                if let Some(ps) = v.ps() {
                     var_raw.extend_from_slice(&ps.to_le_bytes());
                 }
                 push_uleb128(&mut var_raw, v.ad().len() as u64);
@@ -1329,46 +1330,57 @@ fn decode_tile_blob(
                     let dk = dict
                         .get(dict_id)
                         .ok_or_else(|| anyhow!("invalid variant dict_id {dict_id}"))?;
-                    let payload = if dk.alt_alleles.len() <= 1
+                    let alt0_len = dk.alt_alleles.first().map_or(0, AlleleBytes::len);
+                    let storage = if dk.alt_alleles.len() <= 1
+                        && dk.ref_allele.len() + alt0_len <= INLINE_BASES_CAP
                         && ad_heap.is_none()
                         && vaf_heap.is_none()
                         && pl_heap.is_none()
                     {
-                        let (alt, has_alt) = match dk.alt_alleles.first() {
-                            Some(a) => (a.clone(), true),
-                            None => (AlleleBytes::new(), false),
+                        let mut bases = [0u8; INLINE_BASES_CAP];
+                        let rb = dk.ref_allele.as_slice();
+                        bases[..rb.len()].copy_from_slice(rb);
+                        let alt_len = if let Some(a0) = dk.alt_alleles.first() {
+                            bases[rb.len()..rb.len() + a0.len()].copy_from_slice(a0.as_slice());
+                            a0.len() as u8
+                        } else {
+                            INLINE_NO_ALT
                         };
-                        VariantPayload::Biallelic {
-                            alt,
+                        VariantStorage::Inline {
                             vaf: vaf_inline,
                             pl: pl_inline,
                             ad: ad_inline,
-                            has_alt,
-                            ad_len: ad_len as u8,
-                            vaf_len: vaf_len as u8,
-                            pl_len: pl_len as u8,
+                            bases,
+                            ref_len: rb.len() as u8,
+                            alt_len,
+                            packed_lens: ((ad_len as u8) & 0x03)
+                                | (((vaf_len as u8) & 0x03) << 2)
+                                | (((pl_len as u8) & 0x07) << 4),
                         }
                     } else {
-                        VariantPayload::Multiallelic(Box::new(crate::schema::MultiallelicPayload {
+                        VariantStorage::Spill(Box::new(SpilledVariantPayload {
+                            ref_allele: dk.ref_allele.clone(),
                             alt_alleles: CompactSlice::from_slice(dk.alt_alleles.as_slice()),
-                            ad: ad_heap.unwrap_or_else(|| CompactSlice::from_slice(&ad_inline[..ad_len])),
-                            vaf: vaf_heap.unwrap_or_else(|| CompactSlice::from_slice(&vaf_inline[..vaf_len])),
-                            pl: pl_heap.unwrap_or_else(|| CompactSlice::from_slice(&pl_inline[..pl_len])),
+                            ad: ad_heap
+                                .unwrap_or_else(|| CompactSlice::from_slice(&ad_inline[..ad_len])),
+                            vaf: vaf_heap
+                                .unwrap_or_else(|| CompactSlice::from_slice(&vaf_inline[..vaf_len])),
+                            pl: pl_heap
+                                .unwrap_or_else(|| CompactSlice::from_slice(&pl_inline[..pl_len])),
                         }))
                     };
-                    out[s_idx].variants.push(VariantRecord {
-                        pos: dk.pos,
+                    out[s_idx].variants.push(VariantRecord::from_storage(
+                        dk.pos,
                         qual,
-                        filter: FilterStatus::from_u8(meta & 0x07),
-                        ref_allele: dk.ref_allele.clone(),
-                        payload,
-                        gt: [gt0, gt1],
-                        phased: (meta & (1 << 3)) != 0,
+                        FilterStatus::from_u8(meta & 0x07),
+                        storage,
+                        [gt0, gt1],
+                        (meta & (1 << 3)) != 0,
                         gq,
                         dp,
                         min_dp,
                         ps,
-                    });
+                    ));
                 } else {
                     if vp + 4 > var_raw.len() {
                         bail!("corrupt var_raw skipping qual");
@@ -3476,43 +3488,9 @@ mod tests {
             REF_FLAG_MISSING_GT | REF_FLAG_HAPLOID,
         ));
 
-        buf.variants.push(VariantRecord {
-            pos: 501,
-            qual: 42.5,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            payload: VariantPayload::from_parts(
-                compact_slice![AlleleBytes::from_slice(b"G")],
-                CompactSlice::from_slice(&[14, 16, 0]),
-                CompactSlice::from_slice(&[0.533]),
-                CompactSlice::from_slice(&[45, 0, 50, 99, 99, 99]),
-            ),
-            gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 42,
-            dp: 30,
-            min_dp: None,
-            ps: Some(500 + seed),
-        });
+        buf.variants.push(VariantRecord::from_parts(501, 42.5, FilterStatus::Pass, AlleleBytes::from_slice(b"A"), compact_slice![AlleleBytes::from_slice(b"G")], CompactSlice::from_slice(&[14, 16, 0]), CompactSlice::from_slice(&[0.533]), CompactSlice::from_slice(&[45, 0, 50, 99, 99, 99]), [GenotypeAllele::allele(0), GenotypeAllele::allele(1)], true, 42, 30, None, Some(500 + seed)));
         // Haploid spanning-style deletion with missing alt & min_dp
-        buf.variants.push(VariantRecord {
-            pos: 1005,
-            qual: 15.25,
-            filter: FilterStatus::RefCall,
-            ref_allele: AlleleBytes::from_slice(b"ATG"),
-            payload: VariantPayload::from_parts(
-                compact_slice![AlleleBytes::from_slice(b"A")],
-                CompactSlice::from_slice(&[0, 12]),
-                CompactSlice::from_slice(&[1.0]),
-                CompactSlice::from_slice(&[120, 0, 99]),
-            ),
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
-            phased: false,
-            gq: 15,
-            dp: 12,
-            min_dp: Some(10),
-            ps: None,
-        });
+        buf.variants.push(VariantRecord::from_parts(1005, 15.25, FilterStatus::RefCall, AlleleBytes::from_slice(b"ATG"), compact_slice![AlleleBytes::from_slice(b"A")], CompactSlice::from_slice(&[0, 12]), CompactSlice::from_slice(&[1.0]), CompactSlice::from_slice(&[120, 0, 99]), [GenotypeAllele::allele(1), GenotypeAllele::NONE], false, 15, 12, Some(10), None));
         buf
     }
 
@@ -3575,24 +3553,7 @@ mod tests {
             }
             row1[2].variants.insert(
                 0,
-                VariantRecord {
-                    pos: 99_998,
-                    qual: 30.0,
-                    filter: FilterStatus::Pass,
-                    ref_allele: AlleleBytes::from_slice(b"ACGTAC"),
-                    payload: VariantPayload::from_parts(
-                        compact_slice![AlleleBytes::from_slice(b"A")],
-                        CompactSlice::from_slice(&[10, 10]),
-                        CompactSlice::from_slice(&[0.5]),
-                        CompactSlice::from_slice(&[30, 0, 30]),
-                    ),
-                    gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
-                    phased: false,
-                    gq: 30,
-                    dp: 20,
-                    min_dp: None,
-                    ps: None,
-                },
+                VariantRecord::from_parts(99_998, 30.0, FilterStatus::Pass, AlleleBytes::from_slice(b"ACGTAC"), compact_slice![AlleleBytes::from_slice(b"A")], CompactSlice::from_slice(&[10, 10]), CompactSlice::from_slice(&[0.5]), CompactSlice::from_slice(&[30, 0, 30]), [GenotypeAllele::allele(0), GenotypeAllele::allele(1)], false, 30, 20, None, None),
             );
 
             writer
@@ -4054,24 +4015,7 @@ mod tests {
         let samples = vec![make_sample_input("HG002", "1.10.0", false)];
 
         // Large RefCall deletion starting at 98_000 in tile 0 and spanning through tile 1 into 202_000 (tile 2).
-        let spanning_var = VariantRecord {
-            pos: 98_000,
-            qual: 0.0,
-            filter: FilterStatus::RefCall,
-            ref_allele: AlleleBytes::from_slice(&vec![b'A'; 105_000]), // end_pos = 202_999
-            payload: VariantPayload::from_parts(
-                compact_slice![AlleleBytes::from_slice(b"A")],
-                compact_slice![25, 0],
-                compact_slice![0.0],
-                compact_slice![0, 30, 300, 30, 300, 300],
-            ),
-            gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(0)],
-            phased: false,
-            gq: 30,
-            dp: 25,
-            min_dp: Some(25),
-            ps: None,
-        };
+        let spanning_var = VariantRecord::from_parts(98_000, 0.0, FilterStatus::RefCall, AlleleBytes::from_slice(&vec![b'A'; 105_000]), compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![25, 0], compact_slice![0.0], compact_slice![0, 30, 300, 30, 300, 300], [GenotypeAllele::allele(0), GenotypeAllele::allele(0)], false, 30, 25, Some(25), None);
 
         let mut packer = RegionWindowPacker::new(1, 300_000, 100_000);
         packer.push_variant(spanning_var.clone());
@@ -4186,24 +4130,7 @@ mod tests {
         )
         .unwrap();
 
-        let make_var = |pos: u32| VariantRecord {
-            pos,
-            qual: 45.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            payload: VariantPayload::from_parts(
-                compact_slice![AlleleBytes::from_slice(b"G")],
-                CompactSlice::from_slice(&[12, 13, 0]),
-                CompactSlice::from_slice(&[0.52, 0.0]),
-                CompactSlice::from_slice(&[300, 0, 290, 350, 340, 900]),
-            ),
-            gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 40,
-            dp: 25,
-            min_dp: Some(20),
-            ps: Some(pos),
-        };
+        let make_var = |pos: u32| VariantRecord::from_parts(pos, 45.0, FilterStatus::Pass, AlleleBytes::from_slice(b"A"), compact_slice![AlleleBytes::from_slice(b"G")], CompactSlice::from_slice(&[12, 13, 0]), CompactSlice::from_slice(&[0.52, 0.0]), CompactSlice::from_slice(&[300, 0, 290, 350, 340, 900]), [GenotypeAllele::allele(0), GenotypeAllele::allele(1)], false, 40, 25, Some(20), Some(pos));
 
         let mut b0 = PackedWindowBuffer::new();
         b0.ref_blocks

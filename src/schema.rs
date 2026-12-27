@@ -1240,132 +1240,326 @@ impl AlleleBytes {
     }
 }
 
-/// Heap-allocated payload for multiallelic (`>=2` ALT) or oversized-array variant records.
+/// Bitflags for [`VariantRecord::flags`] (and Option E arena metadata).
+pub const VAR_FLAG_PHASED: u8 = 1 << 0;
+pub const VAR_FLAG_HAS_MIN_DP: u8 = 1 << 1;
+pub const VAR_FLAG_HAS_PS: u8 = 1 << 2;
+
+/// Combined inline byte capacity for `REF` + `ALT` inside a `64 B` [`VariantRecord`].
+pub const INLINE_BASES_CAP: usize = 10;
+pub const INLINE_NO_ALT: u8 = u8::MAX;
+
+/// Heap-allocated payload for multiallelic (`>=2` ALT), oversized-array, or `REF+ALT > 10 bp` records.
 #[derive(Debug, Clone, PartialEq)]
-pub struct MultiallelicPayload {
+pub struct SpilledVariantPayload {
+    pub ref_allele: AlleleBytes,
     pub alt_alleles: CompactSlice<AlleleBytes, 3>,
     pub ad: CompactSlice<u16, 10>,
     pub vaf: CompactSlice<f32, 5>,
     pub pl: CompactSlice<u16, 15>,
 }
 
-/// Compact `56 B` payload for [`VariantRecord`], keeping common biallelic sites (`<=1` ALT,
-/// `<=3` AD, `<=2` VAF, `<=6` PL) inline without per-field `CompactSlice` headers and spilling
-/// rare multiallelic/oversized records behind a single `Box<MultiallelicPayload>`.
+/// Zero-alloc `Copy` iterator over a variant's alternate alleles as `&[u8]`.
+#[derive(Debug, Clone, Copy)]
+pub enum AltIter<'a> {
+    Empty,
+    One(&'a [u8]),
+    Slice(&'a [AlleleBytes]),
+}
+
+impl<'a> Iterator for AltIter<'a> {
+    type Item = &'a [u8];
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(b) => {
+                let out = *b;
+                *self = Self::Empty;
+                Some(out)
+            }
+            Self::Slice(s) => {
+                let (first, rest) = s.split_first()?;
+                *s = rest;
+                Some(first.as_slice())
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a> DoubleEndedIterator for AltIter<'a> {
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(b) => {
+                let out = *b;
+                *self = Self::Empty;
+                Some(out)
+            }
+            Self::Slice(s) => {
+                let (last, rest) = s.split_last()?;
+                *s = rest;
+                Some(last.as_slice())
+            }
+        }
+    }
+}
+
+impl<'a> ExactSizeIterator for AltIter<'a> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Slice(s) => s.len(),
+        }
+    }
+}
+
+impl<'a> PartialEq for AltIter<'a> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && (*self).zip(*other).all(|(a, b)| a == b)
+    }
+}
+
+impl<'a> Eq for AltIter<'a> {}
+
+impl<'a> PartialOrd for AltIter<'a> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<'a> Ord for AltIter<'a> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        Iterator::cmp(*self, *other)
+    }
+}
+
+impl<'a> Hash for AltIter<'a> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.len().hash(state);
+        for a in *self {
+            a.hash(state);
+        }
+    }
+}
+
+/// Exact `40 B` storage union for [`VariantRecord`], packing common biallelic records
+/// (`<=1` ALT, `REF.len() + ALT.len() <= 10`, `<=3` AD, `<=2` VAF, `<=6` PL) inline
+/// with zero `AlleleBytes` wrappers and spilling rare records to a single heap box.
 #[derive(Debug, Clone)]
-pub enum VariantPayload {
-    Biallelic {
-        alt: AlleleBytes,
+pub enum VariantStorage {
+    Inline {
         vaf: [f32; 2],
         pl: [u16; 6],
         ad: [u16; 3],
-        has_alt: bool,
-        ad_len: u8,
-        vaf_len: u8,
-        pl_len: u8,
+        bases: [u8; INLINE_BASES_CAP],
+        ref_len: u8,
+        alt_len: u8,
+        packed_lens: u8,
     },
-    Multiallelic(Box<MultiallelicPayload>),
+    Spill(Box<SpilledVariantPayload>),
 }
 
-impl VariantPayload {
+const _: () = assert!(std::mem::size_of::<VariantStorage>() == 40);
+
+#[inline(always)]
+const fn pack_inline_lens(ad_len: usize, vaf_len: usize, pl_len: usize) -> u8 {
+    ((ad_len as u8) & 0x03) | (((vaf_len as u8) & 0x03) << 2) | (((pl_len as u8) & 0x07) << 4)
+}
+
+impl VariantStorage {
     #[inline(always)]
-    pub fn alt_alleles(&self) -> &[AlleleBytes] {
+    pub fn ref_bytes(&self) -> &[u8] {
         match self {
-            Self::Biallelic { alt, has_alt, .. } => {
-                if *has_alt {
-                    std::slice::from_ref(alt)
+            Self::Inline { bases, ref_len, .. } => &bases[..*ref_len as usize],
+            Self::Spill(s) => s.ref_allele.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn alt_count(&self) -> usize {
+        match self {
+            Self::Inline { alt_len, .. } => usize::from(*alt_len != INLINE_NO_ALT),
+            Self::Spill(s) => s.alt_alleles.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn alt_bytes(&self, idx: usize) -> &[u8] {
+        match self {
+            Self::Inline {
+                bases,
+                ref_len,
+                alt_len,
+                ..
+            } => {
+                assert!(idx == 0 && *alt_len != INLINE_NO_ALT, "alt index {idx} out of bounds");
+                let r = *ref_len as usize;
+                &bases[r..r + *alt_len as usize]
+            }
+            Self::Spill(s) => s.alt_alleles[idx].as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn iter_alts(&self) -> AltIter<'_> {
+        match self {
+            Self::Inline {
+                bases,
+                ref_len,
+                alt_len,
+                ..
+            } => {
+                if *alt_len == INLINE_NO_ALT {
+                    AltIter::Empty
                 } else {
-                    &[]
+                    let r = *ref_len as usize;
+                    AltIter::One(&bases[r..r + *alt_len as usize])
                 }
             }
-            Self::Multiallelic(m) => m.alt_alleles.as_slice(),
+            Self::Spill(s) => AltIter::Slice(s.alt_alleles.as_slice()),
         }
     }
 
     #[inline(always)]
     pub fn ad(&self) -> &[u16] {
         match self {
-            Self::Biallelic { ad, ad_len, .. } => &ad[..*ad_len as usize],
-            Self::Multiallelic(m) => m.ad.as_slice(),
+            Self::Inline {
+                ad, packed_lens, ..
+            } => &ad[..(*packed_lens & 0x03) as usize],
+            Self::Spill(s) => s.ad.as_slice(),
         }
     }
 
     #[inline(always)]
     pub fn vaf(&self) -> &[f32] {
         match self {
-            Self::Biallelic { vaf, vaf_len, .. } => &vaf[..*vaf_len as usize],
-            Self::Multiallelic(m) => m.vaf.as_slice(),
+            Self::Inline {
+                vaf, packed_lens, ..
+            } => &vaf[..((*packed_lens >> 2) & 0x03) as usize],
+            Self::Spill(s) => s.vaf.as_slice(),
         }
     }
 
     #[inline(always)]
     pub fn pl(&self) -> &[u16] {
         match self {
-            Self::Biallelic { pl, pl_len, .. } => &pl[..*pl_len as usize],
-            Self::Multiallelic(m) => m.pl.as_slice(),
+            Self::Inline {
+                pl, packed_lens, ..
+            } => &pl[..((*packed_lens >> 4) & 0x07) as usize],
+            Self::Spill(s) => s.pl.as_slice(),
         }
     }
 
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_biallelic_raw(
-        alt: AlleleBytes,
-        has_alt: bool,
-        ad: [u16; 3],
-        ad_len: u8,
-        vaf: [f32; 2],
-        vaf_len: u8,
-        pl: [u16; 6],
-        pl_len: u8,
+    #[inline]
+    pub fn from_slices(
+        ref_bytes: &[u8],
+        alt_slice: &[AlleleBytes],
+        ad: &[u16],
+        vaf: &[f32],
+        pl: &[u16],
     ) -> Self {
-        Self::Biallelic {
-            alt,
-            vaf,
-            pl,
-            ad,
-            has_alt,
-            ad_len,
-            vaf_len,
-            pl_len,
+        let alt0_len = alt_slice.first().map_or(0, AlleleBytes::len);
+        if alt_slice.len() <= 1
+            && ref_bytes.len() + alt0_len <= INLINE_BASES_CAP
+            && ad.len() <= 3
+            && vaf.len() <= 2
+            && pl.len() <= 6
+        {
+            let mut bases = [0u8; INLINE_BASES_CAP];
+            bases[..ref_bytes.len()].copy_from_slice(ref_bytes);
+            let alt_len = if let Some(a0) = alt_slice.first() {
+                bases[ref_bytes.len()..ref_bytes.len() + a0.len()].copy_from_slice(a0.as_slice());
+                a0.len() as u8
+            } else {
+                INLINE_NO_ALT
+            };
+            let mut ad_buf = [0u16; 3];
+            ad_buf[..ad.len()].copy_from_slice(ad);
+            let mut vaf_buf = [0.0f32; 2];
+            vaf_buf[..vaf.len()].copy_from_slice(vaf);
+            let mut pl_buf = [0u16; 6];
+            pl_buf[..pl.len()].copy_from_slice(pl);
+            Self::Inline {
+                vaf: vaf_buf,
+                pl: pl_buf,
+                ad: ad_buf,
+                bases,
+                ref_len: ref_bytes.len() as u8,
+                alt_len,
+                packed_lens: pack_inline_lens(ad.len(), vaf.len(), pl.len()),
+            }
+        } else {
+            Self::Spill(Box::new(SpilledVariantPayload {
+                ref_allele: AlleleBytes::from_bytes(ref_bytes),
+                alt_alleles: CompactSlice::from_slice(alt_slice),
+                ad: CompactSlice::from_slice(ad),
+                vaf: CompactSlice::from_slice(vaf),
+                pl: CompactSlice::from_slice(pl),
+            }))
         }
     }
 
     #[inline]
     pub fn from_parts(
+        ref_allele: AlleleBytes,
         alt_alleles: CompactSlice<AlleleBytes, 1>,
         ad: CompactSlice<u16, 10>,
         vaf: CompactSlice<f32, 5>,
         pl: CompactSlice<u16, 15>,
     ) -> Self {
-        if alt_alleles.len() <= 1 && ad.len() <= 3 && vaf.len() <= 2 && pl.len() <= 6 {
-            let mut it = alt_alleles.into_iter();
-            let (alt, has_alt) = match it.next() {
-                Some(a) => (a, true),
-                None => (AlleleBytes::new(), false),
+        let alt0_len = alt_alleles.first().map_or(0, AlleleBytes::len);
+        if alt_alleles.len() <= 1
+            && ref_allele.len() + alt0_len <= INLINE_BASES_CAP
+            && ad.len() <= 3
+            && vaf.len() <= 2
+            && pl.len() <= 6
+        {
+            let mut bases = [0u8; INLINE_BASES_CAP];
+            let rb = ref_allele.as_slice();
+            bases[..rb.len()].copy_from_slice(rb);
+            let alt_len = if let Some(a0) = alt_alleles.first() {
+                bases[rb.len()..rb.len() + a0.len()].copy_from_slice(a0.as_slice());
+                a0.len() as u8
+            } else {
+                INLINE_NO_ALT
             };
             let mut ad_buf = [0u16; 3];
-            let ad_slice = ad.as_slice();
-            ad_buf[..ad_slice.len()].copy_from_slice(ad_slice);
+            let ad_s = ad.as_slice();
+            ad_buf[..ad_s.len()].copy_from_slice(ad_s);
             let mut vaf_buf = [0.0f32; 2];
-            let vaf_slice = vaf.as_slice();
-            vaf_buf[..vaf_slice.len()].copy_from_slice(vaf_slice);
+            let vaf_s = vaf.as_slice();
+            vaf_buf[..vaf_s.len()].copy_from_slice(vaf_s);
             let mut pl_buf = [0u16; 6];
-            let pl_slice = pl.as_slice();
-            pl_buf[..pl_slice.len()].copy_from_slice(pl_slice);
-            Self::Biallelic {
-                alt,
+            let pl_s = pl.as_slice();
+            pl_buf[..pl_s.len()].copy_from_slice(pl_s);
+            Self::Inline {
                 vaf: vaf_buf,
                 pl: pl_buf,
                 ad: ad_buf,
-                has_alt,
-                ad_len: ad_slice.len() as u8,
-                vaf_len: vaf_slice.len() as u8,
-                pl_len: pl_slice.len() as u8,
+                bases,
+                ref_len: rb.len() as u8,
+                alt_len,
+                packed_lens: pack_inline_lens(ad_s.len(), vaf_s.len(), pl_s.len()),
             }
         } else {
-            let alts = CompactSlice::from_iter(alt_alleles);
-            Self::Multiallelic(Box::new(MultiallelicPayload {
-                alt_alleles: alts,
+            Self::Spill(Box::new(SpilledVariantPayload {
+                ref_allele,
+                alt_alleles: CompactSlice::from_iter(alt_alleles),
                 ad,
                 vaf,
                 pl,
@@ -1373,161 +1567,290 @@ impl VariantPayload {
         }
     }
 
-    #[inline]
-    pub fn from_parts_slices(
-        alt_alleles: CompactSlice<AlleleBytes, 1>,
-        ad: &[u16],
-        vaf: &[f32],
-        pl: &[u16],
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_biallelic_raw(
+        ref_bytes: &[u8],
+        alt_bytes: &[u8],
+        ad: [u16; 3],
+        ad_len: u8,
+        vaf: [f32; 2],
+        vaf_len: u8,
+        pl: [u16; 6],
+        pl_len: u8,
     ) -> Self {
-        if alt_alleles.len() <= 1 && ad.len() <= 3 && vaf.len() <= 2 && pl.len() <= 6 {
-            let mut it = alt_alleles.into_iter();
-            let (alt, has_alt) = match it.next() {
-                Some(a) => (a, true),
-                None => (AlleleBytes::new(), false),
-            };
-            let mut ad_buf = [0u16; 3];
-            ad_buf[..ad.len()].copy_from_slice(ad);
-            let mut vaf_buf = [0.0f32; 2];
-            vaf_buf[..vaf.len()].copy_from_slice(vaf);
-            let mut pl_buf = [0u16; 6];
-            pl_buf[..pl.len()].copy_from_slice(pl);
-            Self::Biallelic {
-                alt,
-                vaf: vaf_buf,
-                pl: pl_buf,
-                ad: ad_buf,
-                has_alt,
-                ad_len: ad.len() as u8,
-                vaf_len: vaf.len() as u8,
-                pl_len: pl.len() as u8,
+        if ref_bytes.len() + alt_bytes.len() <= INLINE_BASES_CAP {
+            let mut bases = [0u8; INLINE_BASES_CAP];
+            bases[..ref_bytes.len()].copy_from_slice(ref_bytes);
+            bases[ref_bytes.len()..ref_bytes.len() + alt_bytes.len()].copy_from_slice(alt_bytes);
+            Self::Inline {
+                vaf,
+                pl,
+                ad,
+                bases,
+                ref_len: ref_bytes.len() as u8,
+                alt_len: alt_bytes.len() as u8,
+                packed_lens: pack_inline_lens(ad_len as usize, vaf_len as usize, pl_len as usize),
             }
         } else {
-            Self::Multiallelic(Box::new(MultiallelicPayload {
-                alt_alleles: CompactSlice::from_iter(alt_alleles),
-                ad: CompactSlice::from_slice(ad),
-                vaf: CompactSlice::from_slice(vaf),
-                pl: CompactSlice::from_slice(pl),
-            }))
-        }
-    }
-
-    #[inline]
-    pub fn from_slices(
-        alt_alleles: &[AlleleBytes],
-        ad: &[u16],
-        vaf: &[f32],
-        pl: &[u16],
-    ) -> Self {
-        if alt_alleles.len() <= 1 && ad.len() <= 3 && vaf.len() <= 2 && pl.len() <= 6 {
-            let (alt, has_alt) = match alt_alleles.first() {
-                Some(a) => (a.clone(), true),
-                None => (AlleleBytes::new(), false),
-            };
-            let mut ad_buf = [0u16; 3];
-            ad_buf[..ad.len()].copy_from_slice(ad);
-            let mut vaf_buf = [0.0f32; 2];
-            vaf_buf[..vaf.len()].copy_from_slice(vaf);
-            let mut pl_buf = [0u16; 6];
-            pl_buf[..pl.len()].copy_from_slice(pl);
-            Self::Biallelic {
-                alt,
-                vaf: vaf_buf,
-                pl: pl_buf,
-                ad: ad_buf,
-                has_alt,
-                ad_len: ad.len() as u8,
-                vaf_len: vaf.len() as u8,
-                pl_len: pl.len() as u8,
-            }
-        } else {
-            Self::Multiallelic(Box::new(MultiallelicPayload {
-                alt_alleles: CompactSlice::from_slice(alt_alleles),
-                ad: CompactSlice::from_slice(ad),
-                vaf: CompactSlice::from_slice(vaf),
-                pl: CompactSlice::from_slice(pl),
+            let mut alts = CompactSlice::<AlleleBytes, 3>::new();
+            alts.push(AlleleBytes::from_bytes(alt_bytes));
+            Self::Spill(Box::new(SpilledVariantPayload {
+                ref_allele: AlleleBytes::from_bytes(ref_bytes),
+                alt_alleles: alts,
+                ad: CompactSlice::from_slice(&ad[..ad_len as usize]),
+                vaf: CompactSlice::from_slice(&vaf[..vaf_len as usize]),
+                pl: CompactSlice::from_slice(&pl[..pl_len as usize]),
             }))
         }
     }
 }
 
-impl PartialEq for VariantPayload {
+impl PartialEq for VariantStorage {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.alt_alleles() == other.alt_alleles()
+        self.ref_bytes() == other.ref_bytes()
+            && self.iter_alts() == other.iter_alts()
             && self.ad() == other.ad()
             && self.vaf() == other.vaf()
             && self.pl() == other.pl()
     }
 }
 
-/// Compact `112 B` representation of a DeepVariant variant site record.
+/// Exact `64 B` (1 CPU cache line) representation of a DeepVariant variant site record.
 ///
-/// Stores common biallelic `ALT`/`AD`/`VAF`/`PL` inline inside `VariantPayload::Biallelic`
-/// (`56 B`) and boxes rare multiallelic/oversized payloads (`-30%` struct size vs `160 B`).
-#[derive(Debug, Clone, PartialEq)]
+/// Packs `REF`+`ALT` (up to `10` combined bytes), `AD[3]`, `VAF[2]`, `PL[6]`, and bitpacked
+/// scalar `Option` flags inline, spilling rare multiallelic/long-allele records behind a single `Box`.
+#[derive(Debug, Clone)]
 pub struct VariantRecord {
+    /// Inline biallelic or boxed spilled payload (`REF`, `ALT`, `AD`, `VAF`, `PL`).
+    pub storage: VariantStorage,
     /// 1-based genomic coordinate.
     pub pos: u32,
     /// Phred-scaled variant quality (`QUAL`).
     pub qual: f32,
-    /// Filter status (`PASS`, `RefCall`, etc.).
-    pub filter: FilterStatus,
-    /// Reference allele bases.
-    pub ref_allele: AlleleBytes,
-    /// Inline biallelic or boxed multiallelic payload (`ALT`, `AD`, `VAF`, `PL`).
-    pub payload: VariantPayload,
+    /// Phase set identifier (`FORMAT/PS`) when [`VAR_FLAG_HAS_PS`] is set.
+    pub ps_raw: u32,
     /// Called diploid genotype alleles (`0` = REF, `1..=m` = concrete ALT).
     pub gt: [GenotypeAllele; 2],
-    /// Whether the genotype separator was phased (`|`).
-    pub phased: bool,
-    /// Genotype quality (`FORMAT/GQ`).
-    pub gq: u8,
     /// Total read depth at site (`FORMAT/DP`).
     pub dp: u16,
-    /// Minimum read depth at site (`FORMAT/MIN_DP`), if present.
-    pub min_dp: Option<u16>,
-    /// Phase set identifier (`FORMAT/PS`), if present.
-    pub ps: Option<u32>,
+    /// Minimum read depth at site (`FORMAT/MIN_DP`) when [`VAR_FLAG_HAS_MIN_DP`] is set.
+    pub min_dp_raw: u16,
+    /// Genotype quality (`FORMAT/GQ`).
+    pub gq: u8,
+    /// Filter status (`PASS`, `RefCall`, etc.).
+    pub filter: FilterStatus,
+    /// Bitflags (`VAR_FLAG_*`).
+    pub flags: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<VariantRecord>() == 64);
+
+#[inline(always)]
+const fn pack_var_flags(phased: bool, min_dp: Option<u16>, ps: Option<u32>) -> (u8, u16, u32) {
+    let mut flags = 0u8;
+    if phased {
+        flags |= VAR_FLAG_PHASED;
+    }
+    let min_dp_raw = match min_dp {
+        Some(v) => {
+            flags |= VAR_FLAG_HAS_MIN_DP;
+            v
+        }
+        None => 0,
+    };
+    let ps_raw = match ps {
+        Some(v) => {
+            flags |= VAR_FLAG_HAS_PS;
+            v
+        }
+        None => 0,
+    };
+    (flags, min_dp_raw, ps_raw)
 }
 
 impl VariantRecord {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        pos: u32,
+        qual: f32,
+        filter: FilterStatus,
+        ref_allele: AlleleBytes,
+        alt_alleles: CompactSlice<AlleleBytes, 1>,
+        ad: CompactSlice<u16, 10>,
+        vaf: CompactSlice<f32, 5>,
+        pl: CompactSlice<u16, 15>,
+        gt: [GenotypeAllele; 2],
+        phased: bool,
+        gq: u8,
+        dp: u16,
+        min_dp: Option<u16>,
+        ps: Option<u32>,
+    ) -> Self {
+        let (flags, min_dp_raw, ps_raw) = pack_var_flags(phased, min_dp, ps);
+        Self {
+            storage: VariantStorage::from_parts(ref_allele, alt_alleles, ad, vaf, pl),
+            pos,
+            qual,
+            ps_raw,
+            gt,
+            dp,
+            min_dp_raw,
+            gq,
+            filter,
+            flags,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_storage(
+        pos: u32,
+        qual: f32,
+        filter: FilterStatus,
+        storage: VariantStorage,
+        gt: [GenotypeAllele; 2],
+        phased: bool,
+        gq: u8,
+        dp: u16,
+        min_dp: Option<u16>,
+        ps: Option<u32>,
+    ) -> Self {
+        let (flags, min_dp_raw, ps_raw) = pack_var_flags(phased, min_dp, ps);
+        Self {
+            storage,
+            pos,
+            qual,
+            ps_raw,
+            gt,
+            dp,
+            min_dp_raw,
+            gq,
+            filter,
+            flags,
+        }
+    }
+
     #[inline(always)]
-    pub fn alt_alleles(&self) -> &[AlleleBytes] {
-        self.payload.alt_alleles()
+    pub fn phased(&self) -> bool {
+        (self.flags & VAR_FLAG_PHASED) != 0
+    }
+
+    #[inline(always)]
+    pub fn set_phased(&mut self, v: bool) {
+        if v {
+            self.flags |= VAR_FLAG_PHASED;
+        } else {
+            self.flags &= !VAR_FLAG_PHASED;
+        }
+    }
+
+    #[inline(always)]
+    pub fn min_dp(&self) -> Option<u16> {
+        if (self.flags & VAR_FLAG_HAS_MIN_DP) != 0 {
+            Some(self.min_dp_raw)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn ps(&self) -> Option<u32> {
+        if (self.flags & VAR_FLAG_HAS_PS) != 0 {
+            Some(self.ps_raw)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_ps(&mut self, v: Option<u32>) {
+        match v {
+            Some(p) => {
+                self.flags |= VAR_FLAG_HAS_PS;
+                self.ps_raw = p;
+            }
+            None => {
+                self.flags &= !VAR_FLAG_HAS_PS;
+                self.ps_raw = 0;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn ref_bytes(&self) -> &[u8] {
+        self.storage.ref_bytes()
+    }
+
+    #[inline(always)]
+    pub fn ref_len(&self) -> usize {
+        self.storage.ref_bytes().len()
+    }
+
+    #[inline(always)]
+    pub fn alt_count(&self) -> usize {
+        self.storage.alt_count()
+    }
+
+    #[inline(always)]
+    pub fn alt_bytes(&self, idx: usize) -> &[u8] {
+        self.storage.alt_bytes(idx)
+    }
+
+    #[inline(always)]
+    pub fn iter_alts(&self) -> AltIter<'_> {
+        self.storage.iter_alts()
     }
 
     #[inline(always)]
     pub fn ad(&self) -> &[u16] {
-        self.payload.ad()
+        self.storage.ad()
     }
 
     #[inline(always)]
     pub fn vaf(&self) -> &[f32] {
-        self.payload.vaf()
+        self.storage.vaf()
     }
 
     #[inline(always)]
     pub fn pl(&self) -> &[u16] {
-        self.payload.pl()
+        self.storage.pl()
     }
 
     /// Total number of alleles in the original gVCF record, including `REF`, concrete `ALT`s, and `<*>`.
     #[inline]
     pub fn total_gvcf_alleles(&self) -> usize {
-        1 + self.alt_alleles().len() + 1
+        1 + self.alt_count() + 1
     }
 
     /// Inclusive 1-based end coordinate of this variant's reference span.
     #[inline]
     pub fn end_pos(&self) -> u32 {
-        self.pos + (self.ref_allele.len() as u32).saturating_sub(1)
+        self.pos + (self.ref_len() as u32).saturating_sub(1)
     }
 
     /// Returns true if this record carries a haploid genotype (`gt[1] == GenotypeAllele::NONE`).
     #[inline]
     pub const fn is_haploid(&self) -> bool {
         self.gt[1].is_none()
+    }
+}
+
+impl PartialEq for VariantRecord {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.pos == other.pos
+            && self.qual == other.qual
+            && self.filter == other.filter
+            && self.gt == other.gt
+            && self.phased() == other.phased()
+            && self.gq == other.gq
+            && self.dp == other.dp
+            && self.min_dp() == other.min_dp()
+            && self.ps() == other.ps()
+            && self.storage == other.storage
     }
 }
 
@@ -1587,8 +1910,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<CompactSlice<u16, 10>>(), 24);
         assert_eq!(std::mem::size_of::<CompactSlice<f32, 5>>(), 24);
         assert_eq!(std::mem::size_of::<CompactSlice<AlleleBytes, 1>>(), 32);
-        assert_eq!(std::mem::size_of::<VariantPayload>(), 56);
-        assert_eq!(std::mem::size_of::<VariantRecord>(), 112);
+        assert_eq!(std::mem::size_of::<VariantStorage>(), 40);
+        assert_eq!(std::mem::size_of::<VariantRecord>(), 64);
 
         use std::collections::hash_map::DefaultHasher;
         let hash_of = |a: &AlleleBytes| {
