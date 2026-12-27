@@ -17,11 +17,108 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+#[cfg(not(feature = "alloc-stats"))]
 use mimalloc::MiMalloc;
 use rayon::prelude::*;
 
+#[cfg(not(feature = "alloc-stats"))]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
+
+#[cfg(not(feature = "alloc-stats"))]
+#[inline]
+pub fn dump_alloc_stats_if_requested() {}
+
+#[cfg(feature = "alloc-stats")]
+mod alloc_stats {
+    use std::alloc::{GlobalAlloc, Layout};
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+    use mimalloc::MiMalloc;
+
+    struct CountingMiMalloc;
+
+    static INNER: MiMalloc = MiMalloc;
+    static ALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
+    static DEALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
+    static REALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
+    static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+    static LIVE_BYTES: AtomicI64 = AtomicI64::new(0);
+    static PEAK_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    fn record_peak(live: i64) {
+        if live > 0 {
+            PEAK_LIVE_BYTES.fetch_max(live as u64, Ordering::Relaxed);
+        }
+    }
+
+    unsafe impl GlobalAlloc for CountingMiMalloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { INNER.alloc(layout) };
+            if !ptr.is_null() {
+                let sz = layout.size();
+                ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+                ALLOC_BYTES.fetch_add(sz as u64, Ordering::Relaxed);
+                let live = LIVE_BYTES.fetch_add(sz as i64, Ordering::Relaxed) + sz as i64;
+                record_peak(live);
+            }
+            ptr
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { INNER.alloc_zeroed(layout) };
+            if !ptr.is_null() {
+                let sz = layout.size();
+                ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+                ALLOC_BYTES.fetch_add(sz as u64, Ordering::Relaxed);
+                let live = LIVE_BYTES.fetch_add(sz as i64, Ordering::Relaxed) + sz as i64;
+                record_peak(live);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            DEALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            LIVE_BYTES.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+            unsafe { INNER.dealloc(ptr, layout) };
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let new_ptr = unsafe { INNER.realloc(ptr, layout, new_size) };
+            if !new_ptr.is_null() {
+                let delta = new_size as i64 - layout.size() as i64;
+                REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+                ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+                let live = LIVE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
+                record_peak(live);
+            }
+            new_ptr
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingMiMalloc = CountingMiMalloc;
+
+    pub fn dump_if_requested() {
+        if std::env::var_os("GLOBSTER_ALLOC_STATS").is_some() {
+            eprintln!(
+                "{{\"alloc_stats\":{{\"alloc_calls\":{},\"dealloc_calls\":{},\"realloc_calls\":{},\"alloc_bytes\":{},\"live_bytes\":{},\"peak_live_bytes\":{}}}}}",
+                ALLOC_CALLS.load(Ordering::Relaxed),
+                DEALLOC_CALLS.load(Ordering::Relaxed),
+                REALLOC_CALLS.load(Ordering::Relaxed),
+                ALLOC_BYTES.load(Ordering::Relaxed),
+                LIVE_BYTES.load(Ordering::Relaxed),
+                PEAK_LIVE_BYTES.load(Ordering::Relaxed),
+            );
+        }
+    }
+}
+
+#[cfg(feature = "alloc-stats")]
+pub fn dump_alloc_stats_if_requested() {
+    alloc_stats::dump_if_requested();
+}
 
 use crate::genotyper::{
     DefaultDeepVariantAggregator, FilterConfig, MergedSiteRecord, VariantIdMode,

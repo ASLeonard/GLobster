@@ -552,6 +552,7 @@ fn main() -> Result<()> {
             output_dir.display(),
             elapsed.as_secs_f64(),
         );
+        globster::dump_alloc_stats_if_requested();
         return Ok(());
     }
 
@@ -633,6 +634,7 @@ fn main() -> Result<()> {
         io_note,
     );
 
+    globster::dump_alloc_stats_if_requested();
     Ok(())
 }
 
