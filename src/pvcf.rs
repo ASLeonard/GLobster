@@ -44,7 +44,7 @@ use crate::parser::{
 use crate::pl::{allele_deletes_pos, allele_matches_padded, diploid_pl_index};
 use crate::ploidy::{ContigPloidyContext, EffectivePloidy};
 use crate::schema::{
-    AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer,
+    AlleleBytes, CompactSlice, CompactVec, FilterStatus, GenotypeAllele, PackedWindowBuffer,
     REF_FLAG_EXACT_SITE_ONLY, REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT,
     REF_FLAG_PHASED, RefBlock, VariantPayload, VariantRecord,
 };
@@ -1080,16 +1080,17 @@ fn decode_raw_bcf_record(
     // REF
     let (ref_ty, ref_len) = read_bcf_typed_header(shared, &mut pos_cur)?;
     let ref_bytes = bcf_slice(shared, &mut pos_cur, ref_len * bcf_elem_size(ref_ty)?)?;
-    let ref_allele = AlleleBytes::from_slice(ref_bytes);
+    let ref_allele = AlleleBytes::from_bytes(ref_bytes);
 
     // ALTs
     let k = n_allele - 1;
-    let mut alt_alleles: CompactSlice<AlleleBytes, 2> = CompactSlice::new();
+    let mut alt_alleles_b: CompactVec<AlleleBytes, 2> = CompactVec::new();
     for _ in 0..k {
         let (a_ty, a_len) = read_bcf_typed_header(shared, &mut pos_cur)?;
         let a_bytes = bcf_slice(shared, &mut pos_cur, a_len * bcf_elem_size(a_ty)?)?;
-        alt_alleles.push(AlleleBytes::from_slice(a_bytes));
+        alt_alleles_b.push(AlleleBytes::from_bytes(a_bytes));
     }
+    let alt_alleles = alt_alleles_b.into_compact();
 
     // FILTER
     let (flt_ty, flt_len) = read_bcf_typed_header(shared, &mut pos_cur)?;
@@ -1110,10 +1111,10 @@ fn decode_raw_bcf_record(
     let mut info_dp_opt: Option<u32> = None;
     let mut info_ns_opt: Option<u32> = None;
     let mut info_an_opt: Option<u32> = None;
-    let mut info_ac: Vec<u32> = Vec::new();
-    let mut info_af: Vec<f32> = Vec::new();
-    let mut info_aq: Vec<u32> = Vec::new();
-    let mut uncalled_alts: CompactSlice<AlleleBytes, 1> = CompactSlice::new();
+    let mut info_ac_b: CompactVec<u32, 5> = CompactVec::new();
+    let mut info_af_b: CompactVec<f32, 5> = CompactVec::new();
+    let mut info_aq_b: CompactVec<u32, 5> = CompactVec::new();
+    let mut uncalled_alts_b: CompactVec<AlleleBytes, 1> = CompactVec::new();
 
     for _ in 0..n_info {
         let key_id = read_bcf_scalar_int(shared, &mut pos_cur)?;
@@ -1135,30 +1136,31 @@ fn decode_raw_bcf_record(
                 info_an_opt = Some(v.max(0) as u32);
             }
         } else if Some(kid) == maps.info_ac {
-            info_ac.reserve(v_len);
             for i in 0..v_len {
-                info_ac.push(bcf_int_at(v_bytes, v_ty, i).unwrap_or(0).max(0) as u32);
+                info_ac_b.push(bcf_int_at(v_bytes, v_ty, i).unwrap_or(0).max(0) as u32);
             }
         } else if Some(kid) == maps.info_aq {
-            info_aq.reserve(v_len);
             for i in 0..v_len {
-                info_aq.push(bcf_int_at(v_bytes, v_ty, i).unwrap_or(0).max(0) as u32);
+                info_aq_b.push(bcf_int_at(v_bytes, v_ty, i).unwrap_or(0).max(0) as u32);
             }
         } else if Some(kid) == maps.info_af && v_ty == 5 {
-            info_af.reserve(v_len);
             for i in 0..v_len {
                 let off = i * 4;
                 let bits = u32::from_le_bytes(v_bytes[off..off + 4].try_into().unwrap());
                 if bits == BCF_FLOAT_MISSING_BITS || bits == BCF_FLOAT_EOV_BITS {
-                    info_af.push(0.0);
+                    info_af_b.push(0.0);
                 } else {
-                    info_af.push(f32::from_bits(bits));
+                    info_af_b.push(f32::from_bits(bits));
                 }
             }
         } else if Some(kid) == maps.info_uncalled && v_ty == 7 {
-            push_uncalled_tokens(&mut uncalled_alts, trim_nul(v_bytes));
+            push_uncalled_tokens(&mut uncalled_alts_b, trim_nul(v_bytes));
         }
     }
+    let mut info_ac = info_ac_b.into_compact();
+    let mut info_af = info_af_b.into_compact();
+    let mut info_aq = info_aq_b.into_compact();
+    let uncalled_alts = uncalled_alts_b.into_compact();
 
     // FORMAT metadata scan (n_fmt hops over indiv)
     struct FmtCol<'a> {
@@ -1538,7 +1540,11 @@ fn decode_raw_bcf_record(
     let mut derived_dp = 0u32;
     let mut derived_ns = 0u32;
     let mut derived_an = 0u32;
-    let mut derived_ac = vec![0u32; k];
+    let mut derived_ac: CompactSlice<u32, 5> = if need_derived_counts {
+        CompactSlice::from_elem(0, k)
+    } else {
+        CompactSlice::new()
+    };
     if need_derived_counts {
         for s_idx in 0..n_sample {
             if cols.dp[s_idx] != i32::MIN {
@@ -1561,9 +1567,10 @@ fn decode_raw_bcf_record(
     if info_aq.len() != k {
         info_aq.clear();
         info_aq.resize(k, 0);
+        let mut call_buf = SampleGenotypeCall::default();
         for s_idx in 0..n_sample {
-            let call = cols.get(s_idx);
-            update_sample_allele_aq(&call, k, local_alleles, &mut info_aq);
+            cols.read_into(s_idx, &mut call_buf);
+            update_sample_allele_aq(&call_buf, k, local_alleles, &mut info_aq);
         }
     }
 
@@ -1892,13 +1899,14 @@ pub fn parse_pvcf_line(line: &[u8], expected_num_samples: usize) -> Result<Merge
         .ok_or_else(|| anyhow!("missing sample columns in --pvcf"))?;
 
     let pos = parse_u32_fast(pos_b).ok_or_else(|| anyhow!("invalid POS in --pvcf"))?;
-    let ref_allele = AlleleBytes::from_slice(ref_b);
-    let mut alt_alleles: CompactSlice<AlleleBytes, 2> = CompactSlice::new();
+    let ref_allele = AlleleBytes::from_bytes(ref_b);
+    let mut alt_alleles_b: CompactVec<AlleleBytes, 2> = CompactVec::new();
     if alt_b != b"." && !alt_b.is_empty() {
         for alt in alt_b.split(|&b| b == b',') {
-            alt_alleles.push(AlleleBytes::from_slice(alt));
+            alt_alleles_b.push(AlleleBytes::from_bytes(alt));
         }
     }
+    let alt_alleles = alt_alleles_b.into_compact();
     let k = alt_alleles.len();
     let qual = parse_f32_fast(qual_b).unwrap_or(0.0);
     let filter = parse_pvcf_site_filter(filter_b);
@@ -1906,10 +1914,10 @@ pub fn parse_pvcf_line(line: &[u8], expected_num_samples: usize) -> Result<Merge
     let mut info_dp_opt: Option<u32> = None;
     let mut info_ns_opt: Option<u32> = None;
     let mut info_an_opt: Option<u32> = None;
-    let mut info_ac: Vec<u32> = Vec::new();
-    let mut info_af: Vec<f32> = Vec::new();
-    let mut info_aq: Vec<u32> = Vec::new();
-    let mut uncalled_alts: CompactSlice<AlleleBytes, 1> = CompactSlice::new();
+    let mut info_ac_b: CompactVec<u32, 5> = CompactVec::new();
+    let mut info_af_b: CompactVec<f32, 5> = CompactVec::new();
+    let mut info_aq_b: CompactVec<u32, 5> = CompactVec::new();
+    let mut uncalled_alts_b: CompactVec<AlleleBytes, 1> = CompactVec::new();
 
     if info_b != b"." && !info_b.is_empty() {
         for item in info_b.split(|&b| b == b';') {
@@ -1921,21 +1929,25 @@ pub fn parse_pvcf_line(line: &[u8], expected_num_samples: usize) -> Result<Merge
                 info_an_opt = parse_u32_fast(v);
             } else if let Some(v) = item.strip_prefix(b"AC=") {
                 for tok in v.split(|&b| b == b',') {
-                    info_ac.push(parse_u32_fast(tok).unwrap_or(0));
+                    info_ac_b.push(parse_u32_fast(tok).unwrap_or(0));
                 }
             } else if let Some(v) = item.strip_prefix(b"AF=") {
                 for tok in v.split(|&b| b == b',') {
-                    info_af.push(parse_f32_fast(tok).unwrap_or(0.0));
+                    info_af_b.push(parse_f32_fast(tok).unwrap_or(0.0));
                 }
             } else if let Some(v) = item.strip_prefix(b"AQ=") {
                 for tok in v.split(|&b| b == b',') {
-                    info_aq.push(parse_u32_fast(tok).unwrap_or(0));
+                    info_aq_b.push(parse_u32_fast(tok).unwrap_or(0));
                 }
             } else if let Some(v) = item.strip_prefix(b"UNCALLED=") {
-                push_uncalled_tokens(&mut uncalled_alts, v);
+                push_uncalled_tokens(&mut uncalled_alts_b, v);
             }
         }
     }
+    let mut info_ac = info_ac_b.into_compact();
+    let mut info_af = info_af_b.into_compact();
+    let mut info_aq = info_aq_b.into_compact();
+    let uncalled_alts = uncalled_alts_b.into_compact();
 
     let local_alleles = format_b
         .split(|&b| b == b':')
@@ -1948,10 +1960,10 @@ pub fn parse_pvcf_line(line: &[u8], expected_num_samples: usize) -> Result<Merge
     let mut derived_dp = 0u32;
     let mut derived_ns = 0u32;
     let mut derived_an = 0u32;
-    let mut derived_ac = if need_derived_counts {
-        vec![0u32; k]
+    let mut derived_ac: CompactSlice<u32, 5> = if need_derived_counts {
+        CompactSlice::from_elem(0, k)
     } else {
-        Vec::new()
+        CompactSlice::new()
     };
     if need_derived_aq {
         info_aq.clear();
@@ -2010,10 +2022,10 @@ pub fn parse_pvcf_line(line: &[u8], expected_num_samples: usize) -> Result<Merge
     })
 }
 
-fn push_uncalled_tokens(out: &mut CompactSlice<AlleleBytes, 1>, raw: &[u8]) {
+fn push_uncalled_tokens(out: &mut CompactVec<AlleleBytes, 1>, raw: &[u8]) {
     for tok in raw.split(|&b| b == b',') {
         if !tok.is_empty() && tok != b"." {
-            out.push(AlleleBytes::from_slice(tok));
+            out.push(AlleleBytes::from_bytes(tok));
         }
     }
 }
@@ -2035,16 +2047,18 @@ fn bcf_record_buf_to_merged(
     fn info_u32_vec(
         info: &noodles::vcf::variant::record_buf::Info,
         key: &str,
-    ) -> Vec<u32> {
-        let mut out = Vec::new();
+    ) -> CompactSlice<u32, 5> {
+        let mut out: CompactVec<u32, 5> = CompactVec::new();
         match info.get(key).and_then(|v| v) {
             Some(InfoValue::Integer(v)) => out.push((*v).max(0) as u32),
             Some(InfoValue::Array(InfoArray::Integer(vals))) => {
-                out.extend(vals.iter().map(|v| v.unwrap_or(0).max(0) as u32));
+                for v in vals {
+                    out.push(v.unwrap_or(0).max(0) as u32);
+                }
             }
             _ => {}
         }
-        out
+        out.into_compact()
     }
 
     fn sample_nonneg_u32(
@@ -2117,25 +2131,29 @@ fn bcf_record_buf_to_merged(
     let info_ac = info_u32_vec(info, "AC");
     let info_aq = info_u32_vec(info, "AQ");
 
-    let mut info_af: Vec<f32> = Vec::new();
+    let mut info_af_b: CompactVec<f32, 5> = CompactVec::new();
     match info.get("AF").and_then(|v| v) {
-        Some(InfoValue::Float(v)) => info_af.push(*v),
+        Some(InfoValue::Float(v)) => info_af_b.push(*v),
         Some(InfoValue::Array(InfoArray::Float(vals))) => {
-            info_af.extend(vals.iter().map(|v| v.unwrap_or(0.0)));
-        }
-        _ => {}
-    }
-
-    let mut uncalled_alts: CompactSlice<AlleleBytes, 1> = CompactSlice::new();
-    match info.get("UNCALLED").and_then(|v| v) {
-        Some(InfoValue::String(s)) => push_uncalled_tokens(&mut uncalled_alts, s.as_bytes()),
-        Some(InfoValue::Array(InfoArray::String(vals))) => {
-            for item in vals.iter().flatten() {
-                push_uncalled_tokens(&mut uncalled_alts, item.as_bytes());
+            for v in vals {
+                info_af_b.push(v.unwrap_or(0.0));
             }
         }
         _ => {}
     }
+    let info_af = info_af_b.into_compact();
+
+    let mut uncalled_alts_b: CompactVec<AlleleBytes, 1> = CompactVec::new();
+    match info.get("UNCALLED").and_then(|v| v) {
+        Some(InfoValue::String(s)) => push_uncalled_tokens(&mut uncalled_alts_b, s.as_bytes()),
+        Some(InfoValue::Array(InfoArray::String(vals))) => {
+            for item in vals.iter().flatten() {
+                push_uncalled_tokens(&mut uncalled_alts_b, item.as_bytes());
+            }
+        }
+        _ => {}
+    }
+    let uncalled_alts = uncalled_alts_b.into_compact();
 
     let bcf_samples: &BcfSamples = rec_buf.samples();
     let local_alleles = bcf_samples
@@ -2264,9 +2282,9 @@ fn finalize_parsed_merged_record(
     info_dp_opt: Option<u32>,
     info_ns_opt: Option<u32>,
     info_an_opt: Option<u32>,
-    mut info_ac: Vec<u32>,
-    mut info_af: Vec<f32>,
-    mut info_aq: Vec<u32>,
+    mut info_ac: CompactSlice<u32, 5>,
+    mut info_af: CompactSlice<f32, 5>,
+    mut info_aq: CompactSlice<u32, 5>,
     samples: Vec<SampleGenotypeCall>,
     k: usize,
     local_alleles: bool,
@@ -2278,7 +2296,11 @@ fn finalize_parsed_merged_record(
     let mut derived_dp = 0u32;
     let mut derived_ns = 0u32;
     let mut derived_an = 0u32;
-    let mut derived_ac = vec![0u32; k];
+    let mut derived_ac: CompactSlice<u32, 5> = if need_derived_counts {
+        CompactSlice::from_elem(0, k)
+    } else {
+        CompactSlice::new()
+    };
     if need_derived_counts {
         for call in &samples {
             if let Some(dp) = call.dp {
@@ -2542,8 +2564,9 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
             None
         };
 
+        let mut call = SampleGenotypeCall::default();
         for s_idx in 0..num_existing {
-            let mut call = merged.samples.get(s_idx);
+            merged.samples.read_into(s_idx, &mut call);
             let eff_ploidy = resolve_effective_ploidy(
                 existing_ploidy_context,
                 s_idx,
@@ -2619,9 +2642,9 @@ pub fn update_clean_sites_with_new_samples<A: FormatAggregator>(
             merged.info_ac.fill(0);
             merged.samples.has_ps = merged.samples.ps.iter().any(|&p| p >= 0);
             for s_idx in 0..num_existing {
-                let c = merged.samples.get(s_idx);
+                merged.samples.read_into(s_idx, &mut call);
                 accumulate_gt_counts(
-                    c.gt,
+                    call.gt,
                     &mut merged.info_ns,
                     &mut merged.info_an,
                     &mut merged.info_ac,
@@ -2734,12 +2757,13 @@ pub fn synthesize_existing_sample_window_buffer(
 ) -> PackedWindowBuffer {
     let mut buf = PackedWindowBuffer::new();
     buf.is_pvcf_synthesized = true;
+    let mut call = SampleGenotypeCall::default();
 
     for rec in spanning_records.iter().chain(base_records.iter()) {
         if sample_idx >= rec.samples.len() {
             continue;
         }
-        let mut call = rec.samples.get(sample_idx);
+        rec.samples.read_into(sample_idx, &mut call);
 
         let is_uninformative_missing = call.gt[0].is_missing()
             && (call.is_haploid() || call.gt[1].is_missing())
@@ -3006,8 +3030,8 @@ pub fn synthesize_existing_sample_window_buffer(
                     rec.site.ref_allele.clone(),
                     rec.site.alt_alleles.iter().cloned().collect(),
                     call.gt,
-                    CompactSlice::from_vec(call.ad),
-                    CompactSlice::from_vec(call.vaf),
+                    CompactSlice::from_slice(&call.ad),
+                    CompactSlice::from_slice(&call.vaf),
                     CompactSlice::from_vec(pl),
                 )
             };
@@ -3105,9 +3129,9 @@ mod tests {
             filter: SiteFilter::PASS,
             info_ns: 2,
             info_an: 4,
-            info_ac: vec![1],
-            info_af: vec![0.25],
-            info_aq: vec![500],
+            info_ac: compact_slice![1],
+            info_af: compact_slice![0.25],
+            info_aq: compact_slice![500],
             info_dp: 58,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls(
@@ -3219,9 +3243,9 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
                 filter: SiteFilter::PASS,
                 info_ns: 2,
                 info_an: 4,
-                info_ac: vec![1],
-                info_af: vec![0.25],
-                info_aq: vec![500],
+                info_ac: compact_slice![1],
+                info_af: compact_slice![0.25],
+                info_aq: compact_slice![500],
                 info_dp: 50,
                 rich_info: RichInfoFields::default(),
                 samples: SampleColumns::from_calls(
@@ -3269,9 +3293,9 @@ chr1\t4500\t.\tG\tA,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:30:0,30,0:1,0
                 filter: SiteFilter::PASS,
                 info_ns: 2,
                 info_an: 4,
-                info_ac: vec![1],
-                info_af: vec![0.25],
-                info_aq: vec![450],
+                info_ac: compact_slice![1],
+                info_af: compact_slice![0.25],
+                info_aq: compact_slice![450],
                 info_dp: 52,
                 rich_info: RichInfoFields::default(),
                 samples: SampleColumns::from_calls(
@@ -3439,21 +3463,21 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=5000\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,50,500
             filter: SiteFilter::PASS,
             info_ns: 1,
             info_an: 2,
-            info_ac: vec![1],
-            info_af: vec![0.5],
-            info_aq: vec![500],
+            info_ac: compact_slice![1],
+            info_af: compact_slice![0.5],
+            info_aq: compact_slice![500],
             info_dp: 40,
             rich_info: RichInfoFields {
                 flags: ExtraInfoFlags::ALL,
                 maf: Some(0.5),
                 f_missing: Some(0.5),
-                ac_hom: vec![0],
-                ac_het: vec![1],
-                ac_hemi: vec![0],
-                hwe: vec![1.0],
-                exc_het: vec![1.0],
-                ab: vec![Some(0.5)],
-                pass_ac: vec![1],
+                ac_hom: compact_slice![0],
+                ac_het: compact_slice![1],
+                ac_hemi: compact_slice![0],
+                hwe: compact_slice![1.0],
+                exc_het: compact_slice![1.0],
+                ab: compact_slice![Some(0.5)],
+                pass_ac: compact_slice![1],
                 hp: Some(0),
             },
             samples: base_cols,
@@ -3718,9 +3742,9 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             filter: SiteFilter::PASS,
             info_ns: 1,
             info_an: 2,
-            info_ac: vec![1],
-            info_af: vec![0.5],
-            info_aq: vec![400],
+            info_ac: compact_slice![1],
+            info_af: compact_slice![0.5],
+            info_aq: compact_slice![400],
             info_dp: 20,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls(
@@ -3761,9 +3785,9 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             filter: SiteFilter::PASS,
             info_ns: 1,
             info_an: 2,
-            info_ac: vec![0],
-            info_af: vec![0.0],
-            info_aq: vec![0],
+            info_ac: compact_slice![0],
+            info_af: compact_slice![0.0],
+            info_aq: compact_slice![0],
             info_dp: 25,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls(
@@ -3800,9 +3824,9 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             filter: SiteFilter::PASS,
             info_ns: 2,
             info_an: 4,
-            info_ac: vec![2],
-            info_af: vec![0.5],
-            info_aq: vec![300],
+            info_ac: compact_slice![2],
+            info_af: compact_slice![0.5],
+            info_aq: compact_slice![300],
             info_dp: 35,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls(
@@ -3894,9 +3918,9 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             filter: SiteFilter::PASS,
             info_ns: 2,
             info_an: 4,
-            info_ac: vec![0, 1],
-            info_af: vec![0.0, 0.25],
-            info_aq: vec![0, 400],
+            info_ac: compact_slice![0, 1],
+            info_af: compact_slice![0.0, 0.25],
+            info_aq: compact_slice![0, 400],
             info_dp: 55,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls_with_mode(
@@ -4114,9 +4138,9 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             filter: SiteFilter::PASS,
             info_ns: 2,
             info_an: 2,
-            info_ac: vec![1, 0],
-            info_af: vec![0.5, 0.0],
-            info_aq: vec![400, 0],
+            info_ac: compact_slice![1, 0],
+            info_af: compact_slice![0.5, 0.0],
+            info_aq: compact_slice![400, 0],
             info_dp: 50,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls_with_mode(
@@ -4319,9 +4343,9 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             filter: SiteFilter::LOW_QUAL,
             info_ns: 3,
             info_an: 5,
-            info_ac: vec![1, 1],
-            info_af: vec![0.2, 0.2],
-            info_aq: vec![45, 30],
+            info_ac: compact_slice![1, 1],
+            info_af: compact_slice![0.2, 0.2],
+            info_aq: compact_slice![45, 30],
             info_dp: 42,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls_with_mode(
@@ -4388,14 +4412,14 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             info_ac: {
                 let mut ac = vec![0; 66];
                 ac[64] = 1;
-                ac
+                ac.into()
             },
             info_af: {
                 let mut af = vec![0.0; 66];
                 af[64] = 1.0 / 6.0;
-                af
+                af.into()
             },
-            info_aq: vec![60; 66],
+            info_aq: CompactSlice::from_elem(60, 66),
             info_dp: 60,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls_with_mode(
@@ -4690,9 +4714,9 @@ chr1\t3001\t.\tN\t<*>\t0\t.\tEND=3010\tGT:GQ:DP:MIN_DP:PL\t0/0:45:25:25:0,45,450
                 filter: SiteFilter::PASS,
                 info_ns: 0,
                 info_an: 0,
-                info_ac: vec![0],
-                info_af: vec![0.0],
-                info_aq: vec![0],
+                info_ac: compact_slice![0],
+                info_af: compact_slice![0.0],
+                info_aq: compact_slice![0],
                 info_dp: u32::from(call.dp.unwrap_or(0)),
                 rich_info: RichInfoFields::default(),
                 samples,
@@ -4918,9 +4942,9 @@ chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
             filter: SiteFilter::PASS,
             info_ns: 1,
             info_an: 2,
-            info_ac: vec![0, 1],
-            info_af: vec![0.0, 0.5],
-            info_aq: vec![0, 350],
+            info_ac: compact_slice![0, 1],
+            info_af: compact_slice![0.0, 0.5],
+            info_aq: compact_slice![0, 350],
             info_dp: 16,
             rich_info: RichInfoFields::default(),
             samples: star_cols.clone(),
@@ -4985,9 +5009,9 @@ chr1\t1013\t.\tN\t<*>\t0\t.\tEND=1050\tGT:GQ:DP:MIN_DP:PL\t0/0:50:25:25:0,50,500
                 filter: SiteFilter::PASS,
                 info_ns: 1,
                 info_an: 2,
-                info_ac: vec![1],
-                info_af: vec![0.5],
-                info_aq: vec![400],
+                info_ac: compact_slice![1],
+                info_af: compact_slice![0.5],
+                info_aq: compact_slice![400],
                 info_dp: 20,
                 rich_info: RichInfoFields::default(),
                 samples: cols,

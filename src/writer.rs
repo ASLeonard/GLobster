@@ -2848,7 +2848,7 @@ mod tests {
     use super::*;
     use crate::genotyper::{RichInfoFields, SampleGenotypeCall};
     use crate::index::LoadedIndex;
-    use crate::schema::FilterStatus;
+    use crate::schema::{CompactSlice, FilterStatus};
     use crate::unifier::UnifiedSite;
     use crate::compact_slice;
     use std::io::{BufRead, Read};
@@ -2923,9 +2923,9 @@ mod tests {
                 filter: SiteFilter::PASS,
                 info_ns: 2,
                 info_an: 4,
-                info_ac: vec![1],
-                info_af: vec![0.25],
-                info_aq: vec![],
+                info_ac: compact_slice![1],
+                info_af: compact_slice![0.25],
+                info_aq: CompactSlice::new(),
             };
 
             let rec2 = MergedSiteRecord {
@@ -2974,9 +2974,9 @@ mod tests {
                 filter: SiteFilter::LOW_QUAL.with(SiteFilter::LOW_CALL_RATE),
                 info_ns: 1,
                 info_an: 2,
-                info_ac: vec![2],
-                info_af: vec![1.0],
-                info_aq: vec![],
+                info_ac: compact_slice![2],
+                info_af: compact_slice![1.0],
+                info_aq: CompactSlice::new(),
             };
 
             // Compress two windows independently and concatenate them with on-the-fly indexing
@@ -3117,9 +3117,9 @@ mod tests {
             filter: SiteFilter::PASS,
             info_ns: 2,
             info_an: 4,
-            info_ac: vec![1],
-            info_af: vec![0.25],
-            info_aq: vec![45],
+            info_ac: compact_slice![1],
+            info_af: compact_slice![0.25],
+            info_aq: compact_slice![45],
         };
 
         let rec2 = MergedSiteRecord {
@@ -3168,9 +3168,9 @@ mod tests {
             filter: SiteFilter::LOW_QUAL.with(SiteFilter::LOW_CALL_RATE),
             info_ns: 1,
             info_an: 2,
-            info_ac: vec![2],
-            info_af: vec![1.0],
-            info_aq: vec![120],
+            info_ac: compact_slice![2],
+            info_af: compact_slice![1.0],
+            info_aq: compact_slice![120],
         };
 
         let chunk1 = encode_indexed_window_records_for_format_with_options(
@@ -3605,9 +3605,9 @@ mod tests {
                 filter: SiteFilter::PASS,
                 info_ns: num_samples as u32,
                 info_an: (num_samples as u32) * 2,
-                info_ac: vec![1],
-                info_af: vec![1.0 / (2 * num_samples) as f32],
-                info_aq: vec![40],
+                info_ac: compact_slice![1],
+                info_af: compact_slice![1.0 / (2 * num_samples) as f32],
+                info_aq: compact_slice![40],
             }
         };
 
@@ -3844,21 +3844,21 @@ mod tests {
             filter: SiteFilter::PASS,
             info_ns: 4,
             info_an: 7,
-            info_ac: vec![3],
-            info_af: vec![3.0 / 7.0],
-            info_aq: vec![600],
+            info_ac: compact_slice![3],
+            info_af: compact_slice![3.0 / 7.0],
+            info_aq: compact_slice![600],
             info_dp: 99,
             rich_info: RichInfoFields {
                 flags: ExtraInfoFlags::ALL,
                 maf: Some(3.0 / 7.0),
                 f_missing: Some(0.0),
-                ac_hom: vec![2],
-                ac_het: vec![0],
-                ac_hemi: vec![1],
-                hwe: vec![1e-12],
-                exc_het: vec![1.0],
-                ab: vec![None],
-                pass_ac: vec![3],
+                ac_hom: compact_slice![2],
+                ac_het: compact_slice![0],
+                ac_hemi: compact_slice![1],
+                hwe: compact_slice![1e-12],
+                exc_het: compact_slice![1.0],
+                ab: compact_slice![None],
+                pass_ac: compact_slice![3],
                 hp: Some(0),
             },
             samples: r1_samples,
@@ -3910,21 +3910,21 @@ mod tests {
             filter: SiteFilter::PASS,
             info_ns: 1,
             info_an: 2,
-            info_ac: vec![1, 0],
-            info_af: vec![0.5, 0.0],
-            info_aq: vec![500, 0],
+            info_ac: compact_slice![1, 0],
+            info_af: compact_slice![0.5, 0.0],
+            info_aq: compact_slice![500, 0],
             info_dp: 59,
             rich_info: RichInfoFields {
                 flags: ExtraInfoFlags::ALL,
                 maf: Some(0.5),
                 f_missing: Some(0.75),
-                ac_hom: vec![0, 0],
-                ac_het: vec![1, 0],
-                ac_hemi: vec![0, 0],
-                hwe: vec![1.0, 0.25],
-                exc_het: vec![0.5, 0.75],
-                ab: vec![Some(0.5), None],
-                pass_ac: vec![1, 0],
+                ac_hom: compact_slice![0, 0],
+                ac_het: compact_slice![1, 0],
+                ac_hemi: compact_slice![0, 0],
+                hwe: compact_slice![1.0, 0.25],
+                exc_het: compact_slice![0.5, 0.75],
+                ab: compact_slice![Some(0.5), None],
+                pass_ac: compact_slice![1, 0],
                 hp: Some(2),
             },
             samples: r2_samples,
@@ -4164,9 +4164,9 @@ mod tests {
             filter: SiteFilter::PASS,
             info_ns: 1,
             info_an: 2,
-            info_ac: vec![1],
-            info_af: vec![0.5],
-            info_aq: vec![30],
+            info_ac: compact_slice![1],
+            info_af: compact_slice![0.5],
+            info_aq: compact_slice![30],
             info_dp: 20,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls(
@@ -4366,9 +4366,9 @@ mod tests {
                 filter: SiteFilter::PASS,
                 info_ns: calls.len() as u32,
                 info_an: calls.len() as u32 * 2,
-                info_ac: vec![1; num_alts],
-                info_af: vec![0.01; num_alts],
-                info_aq: vec![30; num_alts],
+                info_ac: CompactSlice::from_elem(1, num_alts),
+                info_af: CompactSlice::from_elem(0.01, num_alts),
+                info_aq: CompactSlice::from_elem(30, num_alts),
                 info_dp: 200,
                 rich_info: RichInfoFields::default(),
                 samples: SampleColumns::from_calls(calls.len(), calls),
@@ -4434,9 +4434,9 @@ mod tests {
                 filter: SiteFilter::PASS,
                 info_ns: 4,
                 info_an: 4,
-                info_ac: vec![1; num_alts],
-                info_af: vec![0.25; num_alts],
-                info_aq: vec![30; num_alts],
+                info_ac: CompactSlice::from_elem(1, num_alts),
+                info_af: CompactSlice::from_elem(0.25, num_alts),
+                info_aq: CompactSlice::from_elem(30, num_alts),
                 info_dp: 80,
                 rich_info: RichInfoFields::default(),
                 samples: SampleColumns::from_calls(hap_calls.len(), hap_calls),
@@ -4559,7 +4559,7 @@ mod tests {
                 ac[279] = 1;
                 ac[298] = 1;
                 ac[299] = 1;
-                ac
+                ac.into()
             },
             info_af: {
                 let mut af = vec![0.0f32; num_alts];
@@ -4567,9 +4567,9 @@ mod tests {
                 af[279] = 1.0 / 7.0;
                 af[298] = 1.0 / 7.0;
                 af[299] = 1.0 / 7.0;
-                af
+                af.into()
             },
-            info_aq: vec![300u32; num_alts],
+            info_aq: CompactSlice::from_elem(300u32, num_alts),
             info_dp: 100,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls_with_mode(
@@ -4636,9 +4636,9 @@ mod tests {
             filter: SiteFilter::PASS.with(SiteFilter::REF_CALL),
             info_ns: 4,
             info_an: 8,
-            info_ac: vec![0],
-            info_af: vec![0.0],
-            info_aq: vec![0],
+            info_ac: compact_slice![0],
+            info_af: compact_slice![0.0],
+            info_aq: compact_slice![0],
             info_dp: 80,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls_with_mode(
@@ -4842,7 +4842,7 @@ mod tests {
                 ac[32_767] = 1;
                 ac[32_768] = 1;
                 ac[34_999] = 1;
-                ac
+                ac.into()
             },
             info_af: {
                 let mut af = vec![0.0f32; num_alts];
@@ -4850,9 +4850,9 @@ mod tests {
                 af[32_767] = 0.125;
                 af[32_768] = 0.125;
                 af[34_999] = 0.125;
-                af
+                af.into()
             },
-            info_aq: vec![300u32; num_alts],
+            info_aq: CompactSlice::from_elem(300u32, num_alts),
             info_dp: 100,
             rich_info: RichInfoFields::default(),
             samples: SampleColumns::from_calls_with_mode(

@@ -8,8 +8,8 @@ use crate::pl::{
 };
 use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, EffectivePloidy, PloidyConfig};
 use crate::schema::{
-    AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock,
-    StackVec, VariantRecord,
+    AlleleBytes, CompactSlice, CompactVec, FilterStatus, GenotypeAllele, PackedWindowBuffer,
+    RefBlock, StackVec, VariantRecord,
 };
 use crate::unifier::{
     UnifiedSite, UnifiedWindow, has_called_spanning_deletion, is_local_allele_called,
@@ -456,13 +456,13 @@ pub struct RichInfoFields {
     pub flags: ExtraInfoFlags,
     pub maf: Option<f32>,
     pub f_missing: Option<f32>,
-    pub ac_hom: Vec<u32>,
-    pub ac_het: Vec<u32>,
-    pub ac_hemi: Vec<u32>,
-    pub hwe: Vec<f32>,
-    pub exc_het: Vec<f32>,
-    pub ab: Vec<Option<f32>>,
-    pub pass_ac: Vec<u32>,
+    pub ac_hom: CompactSlice<u32, 5>,
+    pub ac_het: CompactSlice<u32, 5>,
+    pub ac_hemi: CompactSlice<u32, 5>,
+    pub hwe: CompactSlice<f32, 5>,
+    pub exc_het: CompactSlice<f32, 5>,
+    pub ab: CompactSlice<Option<f32>, 2>,
+    pub pass_ac: CompactSlice<u32, 5>,
     pub hp: Option<u32>,
 }
 
@@ -487,12 +487,12 @@ impl RichInfoFields {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RichInfoAccum {
     pub n_diploid_called: u32,
-    pub ac_hom: Vec<u32>,
-    pub ac_het: Vec<u32>,
-    pub ac_hemi: Vec<u32>,
-    pub pass_ac: Vec<u32>,
-    pub ab_sum: Vec<f64>,
-    pub ab_cnt: Vec<u32>,
+    pub ac_hom: CompactSlice<u32, 5>,
+    pub ac_het: CompactSlice<u32, 5>,
+    pub ac_hemi: CompactSlice<u32, 5>,
+    pub pass_ac: CompactSlice<u32, 5>,
+    pub ab_sum: CompactSlice<f64, 2>,
+    pub ab_cnt: CompactSlice<u32, 5>,
 }
 
 impl RichInfoAccum {
@@ -1556,47 +1556,50 @@ impl SampleColumns {
         }
     }
 
-    pub fn get(&self, idx: usize) -> SampleGenotypeCall {
-        let ft = if self.ft[idx] == SOA_FT_MISSING {
+    #[inline]
+    pub fn read_into(&self, idx: usize, out: &mut SampleGenotypeCall) {
+        out.gt = [self.gt0[idx], self.gt1[idx]];
+        out.phased = self.any_phased && self.phased[idx] != 0;
+        out.ft = if self.ft[idx] == SOA_FT_MISSING {
             None
         } else {
             Some(FilterStatus::from_u8(self.ft[idx]))
         };
-        let gq = if self.gq[idx] == i16::MIN {
+        out.gq = if self.gq[idx] == i16::MIN {
             None
         } else {
             Some(self.gq[idx] as u8)
         };
-        let dp = if self.dp[idx] == i32::MIN {
+        out.dp = if self.dp[idx] == i32::MIN {
             None
         } else {
             Some(self.dp[idx] as u16)
         };
-        let min_dp = if self.min_dp[idx] == i32::MIN {
+        out.min_dp = if self.min_dp[idx] == i32::MIN {
             None
         } else {
             Some(self.min_dp[idx] as u16)
         };
-        let ps = if !self.has_ps || self.ps[idx] == i32::MIN {
+        out.ps = if !self.has_ps || self.ps[idx] == i32::MIN {
             None
         } else {
             Some(self.ps[idx] as u32)
         };
-        let rnc = self.rnc_pair(idx);
-        SampleGenotypeCall {
-            gt: [self.gt0[idx], self.gt1[idx]],
-            phased: self.any_phased && self.phased[idx] != 0,
-            ft,
-            gq,
-            dp,
-            min_dp,
-            laa: self.laa_slice(idx).to_vec(),
-            ad: self.ad_slice(idx).to_vec(),
-            vaf: self.vaf_slice(idx).to_vec(),
-            pl: self.pl_slice(idx).to_vec(),
-            ps,
-            rnc,
-        }
+        out.rnc = self.rnc_pair(idx);
+        out.laa.clear();
+        out.laa.extend_from_slice(self.laa_slice(idx));
+        out.ad.clear();
+        out.ad.extend_from_slice(self.ad_slice(idx));
+        out.vaf.clear();
+        out.vaf.extend_from_slice(self.vaf_slice(idx));
+        out.pl.clear();
+        out.pl.extend_from_slice(self.pl_slice(idx));
+    }
+
+    pub fn get(&self, idx: usize) -> SampleGenotypeCall {
+        let mut call = SampleGenotypeCall::default();
+        self.read_into(idx, &mut call);
+        call
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = SampleGenotypeCall> + '_ {
@@ -1623,11 +1626,11 @@ pub struct MergedSiteRecord {
     /// Total number of called alleles across all samples (`INFO/AN`).
     pub info_an: u32,
     /// Alternate allele counts for each cohort ALT allele (`INFO/AC`).
-    pub info_ac: Vec<u32>,
+    pub info_ac: CompactSlice<u32, 5>,
     /// Alternate allele frequencies (`AC / AN`) for each cohort ALT allele (`INFO/AF`).
-    pub info_af: Vec<f32>,
+    pub info_af: CompactSlice<f32, 5>,
     /// Phred-scaled per-allele quality scores (`INFO/AQ`) for each cohort ALT allele.
-    pub info_aq: Vec<u32>,
+    pub info_aq: CompactSlice<u32, 5>,
     /// Combined read depth across all samples (`INFO/DP`).
     pub info_dp: u32,
     /// Opt-in rich cohort `INFO` annotations (`--info`).
@@ -3073,9 +3076,9 @@ impl TileSlot {
                 filter: SiteFilter::PASS,
                 info_ns: 0,
                 info_an: 0,
-                info_ac: Vec::new(),
-                info_af: Vec::new(),
-                info_aq: Vec::new(),
+                info_ac: CompactSlice::new(),
+                info_af: CompactSlice::new(),
+                info_aq: CompactSlice::new(),
                 info_dp: 0,
                 rich_info: RichInfoFields::default(),
                 samples: SampleColumns::with_capacity(num_samples, 1),
@@ -4145,12 +4148,8 @@ pub(crate) fn finalize_merged_site(
             }
             if extra.contains(ExtraInfoFlags::HWE) || extra.contains(ExtraInfoFlags::EXC_HET) {
                 let k = acc.ac_hom.len();
-                if extra.contains(ExtraInfoFlags::HWE) {
-                    rich.hwe.reserve(k);
-                }
-                if extra.contains(ExtraInfoFlags::EXC_HET) {
-                    rich.exc_het.reserve(k);
-                }
+                let mut hwe_b: CompactVec<f32, 5> = CompactVec::new();
+                let mut exc_b: CompactVec<f32, 5> = CompactVec::new();
                 for idx in 0..k {
                     // Per-ALT one-vs-rest biallelic collapse (matches `bcftools norm -m -any | bcftools +fill-tags`):
                     // every called diploid genotype carrying 0 copies of ALT `idx` counts as `n_hom_other`.
@@ -4161,22 +4160,29 @@ pub(crate) fn finalize_merged_site(
                         .saturating_sub(n_het.saturating_add(n_hom_alt));
                     let (hwe, exc_het) = exact_hwe_and_exchet(n_hom_other, n_het, n_hom_alt);
                     if extra.contains(ExtraInfoFlags::HWE) {
-                        rich.hwe.push(hwe);
+                        hwe_b.push(hwe);
                     }
                     if extra.contains(ExtraInfoFlags::EXC_HET) {
-                        rich.exc_het.push(exc_het);
+                        exc_b.push(exc_het);
                     }
+                }
+                if extra.contains(ExtraInfoFlags::HWE) {
+                    rich.hwe = hwe_b.into_compact();
+                }
+                if extra.contains(ExtraInfoFlags::EXC_HET) {
+                    rich.exc_het = exc_b.into_compact();
                 }
             }
             if extra.contains(ExtraInfoFlags::AB) {
-                rich.ab.reserve(acc.ab_sum.len());
+                let mut ab_b: CompactVec<Option<f32>, 2> = CompactVec::new();
                 for (&sum, &cnt) in acc.ab_sum.iter().zip(acc.ab_cnt.iter()) {
-                    rich.ab.push(if cnt > 0 {
+                    ab_b.push(if cnt > 0 {
                         Some((sum / cnt as f64) as f32)
                     } else {
                         None
                     });
                 }
+                rich.ab = ab_b.into_compact();
             }
             if extra.contains(ExtraInfoFlags::PASS_AC) {
                 rich.pass_ac.clone_from(&acc.pass_ac);
@@ -5349,9 +5355,9 @@ mod tests {
             filter: SiteFilter::PASS,
             info_ns: cols.len() as u32,
             info_an: (cols.len() as u32) * 2,
-            info_ac: vec![1; num_alts],
-            info_af: vec![0.1; num_alts],
-            info_aq: vec![30; num_alts],
+            info_ac: CompactSlice::from_elem(1, num_alts),
+            info_af: CompactSlice::from_elem(0.1, num_alts),
+            info_aq: CompactSlice::from_elem(30, num_alts),
             info_dp: 100,
             rich_info: RichInfoFields::default(),
             samples: cols,

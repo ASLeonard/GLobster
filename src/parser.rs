@@ -1205,7 +1205,7 @@ fn parse_alt_alleles(mut alt_col: &[u8]) -> (CompactSlice<AlleleBytes, 1>, bool)
         && alt_col[0] != b','
         && alt_col[0] != b'.'
     {
-        alt_alleles.push(AlleleBytes::from_slice(&alt_col[..1]));
+        alt_alleles.push(AlleleBytes::from_bytes(&alt_col[..1]));
         return (alt_alleles, true);
     }
     let mut saw_symbolic_non_ref = false;
@@ -1217,7 +1217,7 @@ fn parse_alt_alleles(mut alt_col: &[u8]) -> (CompactSlice<AlleleBytes, 1>, bool)
         if alt == b"." || alt.is_empty() {
             continue;
         }
-        alt_alleles.push(AlleleBytes::from_slice(alt));
+        alt_alleles.push(AlleleBytes::from_bytes(alt));
     }
     (alt_alleles, saw_symbolic_non_ref)
 }
@@ -1279,6 +1279,86 @@ fn pad_vcf_variant_non_ref_fields(
     }
 }
 
+#[inline(always)]
+fn parse_u16_fixed<const CAP: usize, const STOP_AT_COLON: bool>(
+    rem: &mut &[u8],
+) -> Option<([u16; CAP], u8)> {
+    let bytes = *rem;
+    let len = bytes.len();
+    if len == 0 || (STOP_AT_COLON && bytes[0] == b':') || bytes[0] == b'.' {
+        return None;
+    }
+    let mut out = [0u16; CAP];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    'outer: loop {
+        if n >= CAP || i >= len || (STOP_AT_COLON && bytes[i] == b':') {
+            return None;
+        }
+        let d0 = bytes[i].wrapping_sub(b'0');
+        if d0 > 9 {
+            return None;
+        }
+        let mut val: u32 = d0 as u32;
+        i += 1;
+        while i < len {
+            let b = bytes[i];
+            if b == b',' {
+                out[n] = val.min(u16::MAX as u32) as u16;
+                n += 1;
+                i += 1;
+                continue 'outer;
+            }
+            if STOP_AT_COLON && b == b':' {
+                out[n] = val.min(u16::MAX as u32) as u16;
+                n += 1;
+                *rem = &bytes[i + 1..];
+                return Some((out, n as u8));
+            }
+            let d = b.wrapping_sub(b'0');
+            if d <= 9 {
+                val = val.saturating_mul(10).saturating_add(d as u32);
+            } else {
+                return None;
+            }
+            i += 1;
+        }
+        out[n] = val.min(u16::MAX as u32) as u16;
+        n += 1;
+        *rem = &[];
+        return Some((out, n as u8));
+    }
+}
+
+#[inline(always)]
+fn parse_f32_fixed<const CAP: usize>(rem: &mut &[u8]) -> Option<([f32; CAP], u8)> {
+    let bytes = *rem;
+    if bytes.is_empty() {
+        return None;
+    }
+    let field_end = find_byte(bytes, b':').unwrap_or(bytes.len());
+    let field = &bytes[..field_end];
+    if field.is_empty() || field == b"." {
+        return None;
+    }
+    let mut out = [0.0f32; CAP];
+    let mut n = 0usize;
+    let mut f_rem = field;
+    while let Some(item) = next_delim_field(&mut f_rem, b',') {
+        if n >= CAP {
+            return None;
+        }
+        out[n] = parse_f32_fast(item)?;
+        n += 1;
+    }
+    *rem = if field_end < bytes.len() {
+        &bytes[field_end + 1..]
+    } else {
+        &[]
+    };
+    Some((out, n as u8))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_variant_record(
     pos: u32,
@@ -1293,7 +1373,59 @@ fn parse_variant_record(
     let qual = parse_f32_fast(qual_col).unwrap_or(0.0);
     let filter = parse_filter_status(filter_col);
 
-    let ref_allele = AlleleBytes::from_slice(ref_allele_col);
+    // Zero-intermediate-buffer fast path for biallelic DeepVariant records (`ALT=...,<*>`).
+    if alt_col.len() >= 5
+        && alt_col.ends_with(b",<*>")
+        && format_col.len() >= 18
+        && format_col[0..16] == *b"GT:GQ:DP:AD:VAF:"
+        && (&format_col[16..] == b"PL" || &format_col[16..] == b"PS:PL")
+    {
+        let a0 = &alt_col[..alt_col.len() - 4];
+        if !a0.is_empty() && a0 != b"." && find_byte(a0, b',').is_none() {
+            let has_ps = format_col.len() == 21;
+            let mut rem = sample_col;
+            let (gt, phased) = consume_gt_colon(&mut rem);
+            let gq_opt = parse_u8_delim(&mut rem, b':').1;
+            let dp_opt = parse_u16_delim(&mut rem, b':').1;
+            if let Some(gq) = gq_opt
+                && let Some(dp) = dp_opt
+                && let Some((ad, ad_len)) = parse_u16_fixed::<3, true>(&mut rem)
+                && let Some((vaf, vaf_len)) = parse_f32_fixed::<2>(&mut rem)
+            {
+                let ps = if has_ps {
+                    parse_u32_delim(&mut rem, b':').1
+                } else {
+                    None
+                };
+                if let Some((pl, pl_len)) = parse_u16_fixed::<6, true>(&mut rem) {
+                    return Ok(VariantRecord {
+                        pos,
+                        qual,
+                        filter,
+                        ref_allele: AlleleBytes::from_bytes(ref_allele_col),
+                        payload: VariantPayload::from_biallelic_raw(
+                            AlleleBytes::from_bytes(a0),
+                            true,
+                            ad,
+                            ad_len,
+                            vaf,
+                            vaf_len,
+                            pl,
+                            pl_len,
+                        ),
+                        gt,
+                        phased,
+                        gq,
+                        dp,
+                        min_dp: None,
+                        ps,
+                    });
+                }
+            }
+        }
+    }
+
+    let ref_allele = AlleleBytes::from_bytes(ref_allele_col);
     let (alt_alleles, saw_symbolic_non_ref) = parse_alt_alleles(alt_col);
 
     if alt_alleles.is_empty() {

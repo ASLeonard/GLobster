@@ -1322,7 +1322,7 @@ fn decode_tile_blob(
                         }
                         None
                     } else {
-                        Some(CompactSlice::<u16, 10>::try_from_fn(pl_len, |_| {
+                        Some(CompactSlice::<u16, 15>::try_from_fn(pl_len, |_| {
                             Ok::<u16, anyhow::Error>(read_uleb128(&var_raw, &mut vp)? as u16)
                         })?)
                     };

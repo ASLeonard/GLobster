@@ -844,17 +844,32 @@ impl<T: Default, const N: usize> FromIterator<T> for CompactSlice<T, N> {
     #[inline]
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         const { assert!(N <= u8::MAX as usize) };
-        let iter = iter.into_iter();
+        let mut iter = iter.into_iter();
         let (low, _) = iter.size_hint();
         if low > N {
             let v: Vec<T> = iter.collect();
             Self::from_vec(v)
         } else {
-            let mut out = Self::new();
-            for item in iter {
-                out.push(item);
+            let mut buf: [T; N] = std::array::from_fn(|_| T::default());
+            let mut len = 0usize;
+            while let Some(item) = iter.next() {
+                if len < N {
+                    buf[len] = item;
+                    len += 1;
+                } else {
+                    let mut v = Vec::with_capacity((N * 2).max(N + 1));
+                    for slot in &mut buf[..N] {
+                        v.push(std::mem::take(slot));
+                    }
+                    v.push(item);
+                    v.extend(iter);
+                    return Self::Heap(v.into_boxed_slice());
+                }
             }
-            out
+            Self::Inline {
+                len: len as u8,
+                buf,
+            }
         }
     }
 }
@@ -1126,15 +1141,112 @@ macro_rules! compact_slice {
     };
 }
 
+/// Safe stack-backed growable builder that spills to a `Vec<T>` only when `len > N`,
+/// converting into a [`CompactSlice<T, N>`] with at most a single heap allocation.
+pub(crate) enum CompactVec<T, const N: usize> {
+    Inline { len: u8, buf: [T; N] },
+    Heap(Vec<T>),
+}
+
+impl<T: Default, const N: usize> CompactVec<T, N> {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        const { assert!(N <= u8::MAX as usize) };
+        Self::Inline {
+            len: 0,
+            buf: std::array::from_fn(|_| T::default()),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&mut self, value: T) {
+        match self {
+            Self::Inline { len, buf } => {
+                let l = *len as usize;
+                if l < N {
+                    buf[l] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity((N * 2).max(N + 1));
+                    for slot in &mut buf[..N] {
+                        v.push(std::mem::take(slot));
+                    }
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_compact(self) -> CompactSlice<T, N> {
+        match self {
+            Self::Inline { len, buf } => CompactSlice::Inline { len, buf },
+            Self::Heap(v) => CompactSlice::Heap(v.into_boxed_slice()),
+        }
+    }
+}
+
+impl<T, const N: usize> CompactVec<T, N> {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { len, buf } => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len as usize,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<T, const N: usize> Deref for CompactVec<T, N> {
+    type Target = [T];
+
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
 pub type AlleleBytes = CompactSlice<u8, 22>;
+
+impl AlleleBytes {
+    /// Fast byte-slice constructor avoiding generic `std::array::from_fn` closure overhead.
+    #[inline(always)]
+    pub fn from_bytes(src: &[u8]) -> Self {
+        let len = src.len();
+        if len <= 22 {
+            let mut buf = [0u8; 22];
+            buf[..len].copy_from_slice(src);
+            Self::Inline {
+                len: len as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(src.into())
+        }
+    }
+}
 
 /// Heap-allocated payload for multiallelic (`>=2` ALT) or oversized-array variant records.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MultiallelicPayload {
-    pub alt_alleles: CompactSlice<AlleleBytes, 2>,
+    pub alt_alleles: CompactSlice<AlleleBytes, 3>,
     pub ad: CompactSlice<u16, 10>,
     pub vaf: CompactSlice<f32, 5>,
-    pub pl: CompactSlice<u16, 10>,
+    pub pl: CompactSlice<u16, 15>,
 }
 
 /// Compact `56 B` payload for [`VariantRecord`], keeping common biallelic sites (`<=1` ALT,
@@ -1194,12 +1306,36 @@ impl VariantPayload {
         }
     }
 
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_biallelic_raw(
+        alt: AlleleBytes,
+        has_alt: bool,
+        ad: [u16; 3],
+        ad_len: u8,
+        vaf: [f32; 2],
+        vaf_len: u8,
+        pl: [u16; 6],
+        pl_len: u8,
+    ) -> Self {
+        Self::Biallelic {
+            alt,
+            vaf,
+            pl,
+            ad,
+            has_alt,
+            ad_len,
+            vaf_len,
+            pl_len,
+        }
+    }
+
     #[inline]
     pub fn from_parts(
         alt_alleles: CompactSlice<AlleleBytes, 1>,
         ad: CompactSlice<u16, 10>,
         vaf: CompactSlice<f32, 5>,
-        pl: CompactSlice<u16, 10>,
+        pl: CompactSlice<u16, 15>,
     ) -> Self {
         if alt_alleles.len() <= 1 && ad.len() <= 3 && vaf.len() <= 2 && pl.len() <= 6 {
             let mut it = alt_alleles.into_iter();

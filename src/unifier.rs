@@ -3,7 +3,9 @@ use crate::pl::{
     allele_deletes_pos, allele_matches_padded, normalize_allele, trim_common_allele_suffix,
 };
 use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, EffectivePloidy};
-use crate::schema::{AlleleBytes, CompactSlice, FilterStatus, PackedWindowBuffer, VariantRecord};
+use crate::schema::{
+    AlleleBytes, CompactSlice, CompactVec, FilterStatus, PackedWindowBuffer, VariantRecord,
+};
 use std::cell::RefCell;
 
 /// A unified cohort variant site discovered within a Micro-Window.
@@ -245,7 +247,7 @@ thread_local! {
 
 #[inline]
 fn push_normalized_cohort_alt(
-    cohort_alts: &mut CompactSlice<AlleleBytes, 2>,
+    cohort_alts: &mut CompactVec<AlleleBytes, 2>,
     sample_ref: &[u8],
     alt: &[u8],
     cohort_ref: &[u8],
@@ -253,7 +255,7 @@ fn push_normalized_cohort_alt(
 ) {
     if same_ref {
         if alt != cohort_ref && !cohort_alts.iter().any(|c| c.as_slice() == alt) {
-            cohort_alts.push(AlleleBytes::from_slice(alt));
+            cohort_alts.push(AlleleBytes::from_bytes(alt));
         }
         return;
     }
@@ -430,10 +432,10 @@ pub fn unify_window_sites_with_carriers(
                 }
             }
 
-            let mut cohort_ref = AlleleBytes::from_slice(longest_ref);
+            let mut cohort_ref = AlleleBytes::from_bytes(longest_ref);
 
             // 2. Collect called concrete ALT alleles (pruning uncalled candidate alleles)
-            let mut cohort_alts: CompactSlice<AlleleBytes, 2> = CompactSlice::new();
+            let mut cohort_alts_b: CompactVec<AlleleBytes, 2> = CompactVec::new();
             let mut any_uncalled = false;
             for cand in records {
                 let r = record_ref(cand);
@@ -446,7 +448,7 @@ pub fn unify_window_sites_with_carriers(
                         continue;
                     }
                     push_normalized_cohort_alt(
-                        &mut cohort_alts,
+                        &mut cohort_alts_b,
                         &r.ref_allele,
                         alt,
                         &cohort_ref,
@@ -458,7 +460,7 @@ pub fn unify_window_sites_with_carriers(
             // Fallback for `FILTER=PASS` records with `GT=0/0` where no alternate allele was called
             // across any sample at `pos` (emitted downstream with `FILTER=RefCall` and `AC=0`).
             let mut used_uncalled_fallback = false;
-            if cohort_alts.is_empty() {
+            if cohort_alts_b.is_empty() {
                 used_uncalled_fallback = true;
                 for cand in records {
                     let r = record_ref(cand);
@@ -468,7 +470,7 @@ pub fn unify_window_sites_with_carriers(
                     let same_ref = r.ref_allele.as_slice() == cohort_ref.as_slice();
                     for alt in r.alt_alleles() {
                         push_normalized_cohort_alt(
-                            &mut cohort_alts,
+                            &mut cohort_alts_b,
                             &r.ref_allele,
                             alt,
                             &cohort_ref,
@@ -478,9 +480,11 @@ pub fn unify_window_sites_with_carriers(
                 }
             }
 
-            if cohort_alts.is_empty() {
+            if cohort_alts_b.is_empty() {
                 continue;
             }
+
+            let mut cohort_alts = cohort_alts_b.into_compact();
 
             // 3. Minimally right-trim shared trailing bases across `cohort_ref` and `cohort_alts`
             trim_common_allele_suffix(&mut cohort_ref, &mut cohort_alts);
@@ -494,7 +498,7 @@ pub fn unify_window_sites_with_carriers(
             }
 
             // 4. Record any pruned uncalled candidate ALT alleles for `INFO/UNCALLED`
-            let mut uncalled_alts: CompactSlice<AlleleBytes, 1> = CompactSlice::new();
+            let mut uncalled_alts_b: CompactVec<AlleleBytes, 1> = CompactVec::new();
             if !used_uncalled_fallback && any_uncalled {
                 for cand in records {
                     if cand.eff_ploidy == EffectivePloidy::Zero {
@@ -512,12 +516,13 @@ pub fn unify_window_sites_with_carriers(
                         }
                         let formatted_uncalled =
                             format_uncalled_alt(&r.ref_allele, alt, &cohort_ref);
-                        if !uncalled_alts.contains(&formatted_uncalled) {
-                            uncalled_alts.push(formatted_uncalled);
+                        if !uncalled_alts_b.contains(&formatted_uncalled) {
+                            uncalled_alts_b.push(formatted_uncalled);
                         }
                     }
                 }
             }
+            let uncalled_alts = uncalled_alts_b.into_compact();
 
             let site_end = pos + (cohort_ref.len() as u32).saturating_sub(1);
             if let Some(ivs) = target_intervals
