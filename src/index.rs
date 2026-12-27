@@ -728,7 +728,30 @@ pub(crate) fn overlaps_sorted_intervals(
     idx < intervals.len() && intervals[idx].start <= end
 }
 
-/// A scheduled genomic Macro-Region (e.g., 30 Mb on a single contig) processed as an independent batch.
+/// Minimum Tabix Level-5 bin width in base pairs (`16,384 bp`).
+pub(crate) const TABIX_MIN_BIN_WIDTH: u32 = 16_384;
+
+/// Coalesces sorted target intervals separated by at most one Tabix Level-5 bin width
+/// (`16,384 bp`) to avoid duplicate bin lookups, returning the coalesced intervals and max end.
+pub(crate) fn coalesce_intervals_for_tabix(
+    intervals: &[TargetInterval],
+) -> (Vec<TargetInterval>, u32) {
+    let mut query_intervals: Vec<TargetInterval> = Vec::with_capacity(intervals.len());
+    let mut max_end = 0u32;
+    for iv in intervals {
+        max_end = max_end.max(iv.end);
+        if let Some(last) = query_intervals.last_mut()
+            && iv.start <= last.end.saturating_add(TABIX_MIN_BIN_WIDTH)
+        {
+            last.end = last.end.max(iv.end);
+        } else {
+            query_intervals.push(*iv);
+        }
+    }
+    (query_intervals, max_end)
+}
+
+/// A scheduled genomic Macro-Region (e.g., 33.55 Mb on a single contig) processed as an independent batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacroRegion {
     pub contig_id: u16,
@@ -766,23 +789,28 @@ impl MacroRegion {
             return true;
         };
         let (win_start, win_end) = self.window_bounds(window_id);
-        targets.iter().any(|iv| iv.overlaps(win_start, win_end))
+        overlaps_sorted_intervals(targets, win_start, win_end)
     }
 
     /// Returns the target intervals clipped to `window_id`'s bounds, or `None` if no target filter is active.
     pub fn window_target_intervals(&self, window_id: u32) -> Option<Vec<TargetInterval>> {
         let targets = self.target_intervals.as_ref()?;
         let (win_start, win_end) = self.window_bounds(window_id);
-        Some(
-            targets
-                .iter()
-                .filter(|iv| iv.overlaps(win_start, win_end))
-                .map(|iv| TargetInterval {
-                    start: iv.start.max(win_start),
-                    end: iv.end.min(win_end),
-                })
-                .collect(),
-        )
+        if targets.is_empty() || win_end < win_start {
+            return Some(Vec::new());
+        }
+        let first = targets.partition_point(|iv| iv.end < win_start);
+        let mut clipped = Vec::new();
+        for iv in &targets[first..] {
+            if iv.start > win_end {
+                break;
+            }
+            clipped.push(TargetInterval {
+                start: iv.start.max(win_start),
+                end: iv.end.min(win_end),
+            });
+        }
+        Some(clipped)
     }
 }
 
@@ -1628,19 +1656,7 @@ fn read_sample_sub_region_inner(
             if intervals.is_empty() {
                 return Ok((Vec::new(), IoCounters::default()));
             }
-            const TABIX_MIN_BIN_WIDTH: u32 = 16_384;
-            let mut query_intervals: Vec<TargetInterval> = Vec::new();
-            let mut max_end = 0u32;
-            for iv in intervals {
-                max_end = max_end.max(iv.end);
-                if let Some(last) = query_intervals.last_mut()
-                    && iv.start <= last.end.saturating_add(TABIX_MIN_BIN_WIDTH)
-                {
-                    last.end = last.end.max(iv.end);
-                } else {
-                    query_intervals.push(*iv);
-                }
-            }
+            let (query_intervals, max_end) = coalesce_intervals_for_tabix(intervals);
             let mut all_chunks = Vec::new();
             for qiv in query_intervals {
                 let sub = sample.index.query_chunks(contig_name, qiv.start, qiv.end)?;
@@ -3604,7 +3620,7 @@ pub fn read_sample_intervals(
 
 /// Seeks directly to the BGZF chunks overlapping `region` in `sample.vcf_path`, parses all
 /// overlapping DeepVariant records (`RefBlock` and `VariantRecord`), and packs them into
-/// 100 kb `PackedWindowBuffer`s.
+/// `PackedWindowBuffer`s (e.g., 131,072 bp windows).
 pub fn read_sample_macro_region(
     sample: &SampleDataset,
     region: &MacroRegion,

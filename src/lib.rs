@@ -125,9 +125,9 @@ pub struct MergeConfig {
     pub ploidy_config: PloidyConfig,
     /// Site-level `FILTER` (`PASS` / `<REASON>`) quality control thresholds.
     pub filter_config: FilterConfig,
-    /// Genomic Macro-Region size in base pairs (default: 30,000,000 bp).
+    /// Genomic Macro-Region size in base pairs (default: 33,554,432 bp).
     pub macro_region_size: u32,
-    /// Genomic Micro-Window size in base pairs (default: 100,000 bp).
+    /// Genomic Micro-Window size in base pairs (default: 131,072 bp).
     pub window_size: u32,
     /// Optional total process memory budget in bytes (`None` = unthrottled throughput-first defaults).
     pub memory_budget_bytes: Option<u64>,
@@ -153,8 +153,8 @@ impl Default for MergeConfig {
             target_regions: None,
             ploidy_config: PloidyConfig::new(),
             filter_config: FilterConfig::default(),
-            macro_region_size: 30_000_000,
-            window_size: 100_000,
+            macro_region_size: 33_554_432,
+            window_size: 131_072,
             memory_budget_bytes: None,
             allow_vcf: false,
             verbose: false,
@@ -604,24 +604,22 @@ pub struct MergeStats {
 }
 
 const SUB_REGION_WINDOWS: u32 = 32;
-const EST_BYTES_PER_SAMPLE_WINDOW: usize = 256 * 1024;
-const AUTO_WINDOW_DEFAULT: u32 = 100_000;
+const AUTO_WINDOW_DEFAULT: u32 = 131_072;
 
-/// Estimates per-sample per-window memory consumption proportionally to `window_size`
-/// (with a `256 KiB` baseline at `100_000 bp` and a `16 KiB` floor).
+/// Estimates per-sample per-window memory consumption at exact `2 bytes/bp`
+/// (with a `256 KiB` baseline at `131,072 bp` and a `16 KiB` floor).
 #[inline]
 pub fn est_bytes_per_sample_window(window_size: u32) -> usize {
-    let scaled = (EST_BYTES_PER_SAMPLE_WINDOW as u64)
-        .saturating_mul(window_size.max(1) as u64)
-        / u64::from(AUTO_WINDOW_DEFAULT);
-    scaled.max(16 * 1024) as usize
+    (window_size.max(1) as u64)
+        .saturating_mul(2)
+        .max(16 * 1024) as usize
 }
 
 /// Chooses `--window-size` when the user does not override it.
 ///
-/// By default (`memory_budget_bytes == None`), returns `100_000 bp` across all cohort sizes
+/// By default (`memory_budget_bytes == None`), returns `131,072 bp` across all cohort sizes
 /// for maximum genotyping/encoding throughput. When `--memory-budget` is set, steps down
-/// along power-of-two window sizes (`100_000` -> `50_000` -> `25_000` -> `12_500` -> `6_250`)
+/// along power-of-two window sizes (`131,072` -> `65,536` -> `32,768` -> `16,384` -> `8,192`)
 /// so `4` buffered windows fit within `(budget / 20).max(64 MiB)`.
 #[inline]
 pub fn auto_window_size_with_budget(
@@ -633,7 +631,7 @@ pub fn auto_window_size_with_budget(
     };
     let batch_memtable_cap = (budget / 20).max(64 * 1024 * 1024);
     let samples = num_samples.max(1) as u64;
-    for w in [100_000u32, 50_000, 25_000, 12_500, 6_250] {
+    for w in [131_072u32, 65_536, 32_768, 16_384, 8_192] {
         let four_wins = 4u64
             .saturating_mul(samples)
             .saturating_mul(est_bytes_per_sample_window(w) as u64);
@@ -641,7 +639,7 @@ pub fn auto_window_size_with_budget(
             return w;
         }
     }
-    6_250
+    8_192
 }
 
 /// Detects the effective process memory limit in bytes (Linux cgroup limit, falling back to
@@ -1044,9 +1042,9 @@ struct IngestTask<'a> {
 }
 
 /// Default estimated memtable ceiling (32 GiB) for unbudgeted `--pvcf` sub-regions.
-/// Keeps small/medium cohorts (`N <= ~436` at 100 kb windows) at full 30 Mb with zero
-/// extra `.tbi`/`.csi` seeks on Lustre, while bounding large cohorts (e.g. `N = 2,507` ->
-/// 5.2 Mb) deterministically across Linux and macOS without OOMing.
+/// Keeps small/medium cohorts (`N <= 512` at 131,072 bp windows) at full 33.55 Mb (256 windows)
+/// with zero extra `.tbi`/`.csi` seeks on Lustre, while bounding large cohorts (e.g. `N = 2,507`
+/// -> 52 windows = 6.82 Mb) deterministically across Linux and macOS without OOMing.
 const PVCF_DEFAULT_MEMTABLE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 /// Returns the maximum Micro-Windows per batch that fit within `byte_budget` for `num_samples`,
@@ -1243,11 +1241,10 @@ fn build_batch_slots_and_tasks<'a>(
 
         for win_id in start_win..=end_win {
             let (win_start, win_end) = region.window_bounds(win_id);
-            let overlaps_targets = region.window_overlaps_targets(win_id);
-            let win_targets = if overlaps_targets {
-                region.window_target_intervals(win_id)
-            } else {
-                None
+            let (overlaps_targets, win_targets) = match region.window_target_intervals(win_id) {
+                None => (true, None),
+                Some(clipped) if clipped.is_empty() => (false, None),
+                Some(clipped) => (true, Some(clipped)),
             };
             slots.push(WindowSlot {
                 batch_contig_idx,
@@ -1876,11 +1873,10 @@ fn build_batch_slots_and_region_plans<'a>(
 
         for win_id in start_win..=end_win {
             let (win_start, win_end) = region.window_bounds(win_id);
-            let overlaps_targets = region.window_overlaps_targets(win_id);
-            let win_targets = if overlaps_targets {
-                region.window_target_intervals(win_id)
-            } else {
-                None
+            let (overlaps_targets, win_targets) = match region.window_target_intervals(win_id) {
+                None => (true, None),
+                Some(clipped) if clipped.is_empty() => (false, None),
+                Some(clipped) => (true, Some(clipped)),
             };
             slots.push(WindowSlot {
                 batch_contig_idx,
@@ -1916,7 +1912,7 @@ fn assemble_ingested_batch(
     slots: Vec<WindowSlot>,
     ploidy_contexts: Vec<ContigPloidyContext>,
     samples: &[SampleDataset],
-    task_outputs: Vec<IngestTaskOutput>,
+    mut task_outputs: Vec<IngestTaskOutput>,
     sample_coverage: &SampleCoverageTracker,
 ) -> IngestedBatch {
     let num_slots = slots.len();
@@ -1930,6 +1926,7 @@ fn assemble_ingested_batch(
     let mut slowest_pread_ns = 0u64;
 
     let t_transpose = Instant::now();
+    task_outputs.sort_unstable_by_key(|o| o.sample_idx);
     let mut slot_has_variants = vec![false; num_slots];
     let mut table: Vec<Vec<PackedWindowBuffer>> = (0..num_slots)
         .map(|_| vec![PackedWindowBuffer::new(); num_samples])
@@ -5417,11 +5414,12 @@ fn run_pvcf_update_pipeline(
             .into_par_iter()
             .map(|w_idx| {
                 let win_id = start_win + (w_idx as u32);
-                if !region.window_overlaps_targets(win_id) {
-                    return (Vec::new(), Vec::new());
-                }
+                let win_targets = match region.window_target_intervals(win_id) {
+                    None => None,
+                    Some(clipped) if clipped.is_empty() => return (Vec::new(), Vec::new()),
+                    Some(clipped) => Some(clipped),
+                };
                 let (win_start, win_end) = region.window_bounds(win_id);
-                let win_targets = region.window_target_intervals(win_id);
                 classify_window_dirty_intervals(
                     &pvcf_data.window_records[w_idx],
                     &pvcf_data.spanning_records[w_idx],
@@ -5532,13 +5530,15 @@ fn run_pvcf_update_pipeline(
             .target_regions
             .as_ref()
             .and_then(|tr| tr.contig_intervals(&region.contig_name));
-        let build_window_records = |w_idx: usize| -> Result<Vec<MergedSiteRecord>> {
-            let win_id = start_win + (w_idx as u32);
-            if !region.window_overlaps_targets(win_id) {
-                return Ok(Vec::new());
-            }
-            let (win_start, win_end) = region.window_bounds(win_id);
-            let win_targets = region.window_target_intervals(win_id);
+        let build_window_records =
+            |w_idx: usize, mut sample_buffers: Vec<PackedWindowBuffer>| -> Result<Vec<MergedSiteRecord>> {
+                let win_id = start_win + (w_idx as u32);
+                let win_targets = match region.window_target_intervals(win_id) {
+                    None => None,
+                    Some(clipped) if clipped.is_empty() => return Ok(Vec::new()),
+                    Some(clipped) => Some(clipped),
+                };
+                let (win_start, win_end) = region.window_bounds(win_id);
             if let (Some(targets), Some(contig_targets)) =
                 (win_targets.as_deref(), contig_targets)
             {
@@ -5582,7 +5582,6 @@ fn run_pvcf_update_pipeline(
             let dirty_records = if win_dirty.is_empty() {
                 Vec::new()
             } else {
-                let mut sample_buffers = dirty_existing[w_idx].clone();
                 let mut any_synthesized_existing = false;
                 for s_idx in 0..num_existing {
                     let has_backing = existing_has_gvcf[s_idx]
@@ -5632,9 +5631,10 @@ fn run_pvcf_update_pipeline(
 
         let encoded_windows: Vec<(usize, EncodedWindowChunk)> =
             if config.filter_config.id_mode == VariantIdMode::Sequential {
-                let window_records = (0..num_windows)
+                let window_records = dirty_existing
                     .into_par_iter()
-                    .map(build_window_records)
+                    .enumerate()
+                    .map(|(w_idx, existing_win)| build_window_records(w_idx, existing_win))
                     .collect::<Result<Vec<_>>>()?;
                 let mut win_base_ids = Vec::with_capacity(num_windows);
                 for recs in &window_records {
@@ -5663,10 +5663,11 @@ fn run_pvcf_update_pipeline(
                     })
                     .collect::<Result<Vec<_>>>()?
             } else {
-                (0..num_windows)
+                dirty_existing
                     .into_par_iter()
-                    .map(|w_idx| -> Result<(usize, EncodedWindowChunk)> {
-                        let merged_records = build_window_records(w_idx)?;
+                    .enumerate()
+                    .map(|(w_idx, existing_win)| -> Result<(usize, EncodedWindowChunk)> {
+                        let merged_records = build_window_records(w_idx, existing_win)?;
                         if merged_records.is_empty() {
                             return Ok((0, EncodedWindowChunk::default()));
                         }
@@ -7099,17 +7100,17 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
         let contigs = vec![ContigInfo {
             id: 0,
             name: "chr4".to_string(),
-            length: Some(120_000_000),
+            length: Some(134_217_728),
         }];
-        let macro_regions = plan_macro_regions_with_targets(&contigs, 30_000_000, 100_000, None);
+        let macro_regions = plan_macro_regions_with_targets(&contigs, 33_554_432, 131_072, None);
         assert_eq!(macro_regions.len(), 4);
 
-        // 1,200 total windows / 11 windows/batch = 109 x 11-window regions + 1 x 1-window tail
-        // (zero mid-contig 300 % 11 = 3-window stubs!)
+        // 1,024 total windows / 11 windows/batch = 93 x 11-window regions + 1 x 1-window tail
+        // (zero mid-contig 256 % 11 = 3-window stubs!)
         let split = split_regions_for_batch_budget(&macro_regions, 11);
         let batches = build_macro_batches(&split, 11);
-        assert_eq!(batches.len(), 110);
-        for b in &batches[..109] {
+        assert_eq!(batches.len(), 94);
+        for b in &batches[..93] {
             let wins: usize = b
                 .iter()
                 .map(|r| {
@@ -7119,113 +7120,121 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=100000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
                 .sum();
             assert_eq!(wins, 11);
         }
-        let (sw, ew) = batches[109][0].window_id_range();
+        let (sw, ew) = batches[93][0].window_id_range();
         assert_eq!(ew - sw + 1, 1);
     }
 
     #[test]
     fn test_auto_sizing_1000_plus_samples_and_cgroup_cap() {
-        assert_eq!(est_bytes_per_sample_window(100_000), 256 * 1024);
-        assert_eq!(est_bytes_per_sample_window(50_000), 128 * 1024);
-        assert_eq!(est_bytes_per_sample_window(25_000), 64 * 1024);
-        assert_eq!(est_bytes_per_sample_window(12_500), 32 * 1024);
-        assert_eq!(est_bytes_per_sample_window(6_250), 16 * 1024);
+        assert_eq!(est_bytes_per_sample_window(131_072), 256 * 1024);
+        assert_eq!(est_bytes_per_sample_window(65_536), 128 * 1024);
+        assert_eq!(est_bytes_per_sample_window(32_768), 64 * 1024);
+        assert_eq!(est_bytes_per_sample_window(16_384), 32 * 1024);
+        assert_eq!(est_bytes_per_sample_window(8_192), 16 * 1024);
         assert_eq!(est_bytes_per_sample_window(1), 16 * 1024);
 
         const GIB: u64 = 1024 * 1024 * 1024;
 
         // Throughput-first defaults never silently shrink window size with cohort size
-        assert_eq!(auto_window_size_with_budget(10, None), 100_000);
-        assert_eq!(auto_window_size_with_budget(365, None), 100_000);
-        assert_eq!(auto_window_size_with_budget(1087, None), 100_000);
-        assert_eq!(auto_window_size_with_budget(4000, None), 100_000);
-        assert_eq!(auto_window_size_with_budget(10_000, None), 100_000);
+        assert_eq!(auto_window_size_with_budget(10, None), 131_072);
+        assert_eq!(auto_window_size_with_budget(365, None), 131_072);
+        assert_eq!(auto_window_size_with_budget(1087, None), 131_072);
+        assert_eq!(auto_window_size_with_budget(4000, None), 131_072);
+        assert_eq!(auto_window_size_with_budget(10_000, None), 131_072);
 
         // Opt-in --memory-budget steps down windows cleanly to fit 4 windows in budget/20
-        assert_eq!(auto_window_size_with_budget(365, Some(64 * GIB)), 100_000);
-        assert_eq!(auto_window_size_with_budget(1200, Some(64 * GIB)), 100_000);
-        assert_eq!(auto_window_size_with_budget(4000, Some(64 * GIB)), 50_000);
-        assert_eq!(auto_window_size_with_budget(4000, Some(16 * GIB)), 12_500);
-        assert_eq!(auto_window_size_with_budget(10_000, Some(16 * GIB)), 6_250);
-        assert_eq!(auto_window_size_with_budget(4000, Some(2 * GIB)), 6_250);
+        assert_eq!(auto_window_size_with_budget(365, Some(64 * GIB)), 131_072);
+        assert_eq!(auto_window_size_with_budget(1200, Some(64 * GIB)), 131_072);
+        assert_eq!(auto_window_size_with_budget(4000, Some(64 * GIB)), 65_536);
+        assert_eq!(auto_window_size_with_budget(4000, Some(16 * GIB)), 16_384);
+        assert_eq!(auto_window_size_with_budget(10_000, Some(16 * GIB)), 8_192);
+        assert_eq!(auto_window_size_with_budget(4000, Some(2 * GIB)), 8_192);
 
         // Without --memory-budget, memtable scales by thread count (12..32 windows) without silent caps
-        assert_eq!(auto_memtable_mb_with_budget(10, 100_000, 32, None), 256);
-        assert_eq!(auto_memtable_mb_with_budget(365, 100_000, 32, None), 1472);
-        assert_eq!(auto_memtable_mb_with_budget(1087, 100_000, 32, None), 4352);
-        assert_eq!(auto_memtable_mb_with_budget(1087, 100_000, 64, None), 8704);
+        assert_eq!(auto_memtable_mb_with_budget(10, 131_072, 32, None), 256);
+        assert_eq!(auto_memtable_mb_with_budget(365, 131_072, 32, None), 1472);
+        assert_eq!(auto_memtable_mb_with_budget(1087, 131_072, 32, None), 4352);
+        assert_eq!(auto_memtable_mb_with_budget(1087, 131_072, 64, None), 8704);
 
         // With --memory-budget, memtable caps near budget/20 while preserving >=2 windows within budget/8
         assert_eq!(
-            auto_memtable_mb_with_budget(365, 100_000, 32, Some(16 * GIB)),
+            auto_memtable_mb_with_budget(365, 131_072, 32, Some(16 * GIB)),
             768
         );
         assert_eq!(
-            auto_memtable_mb_with_budget(365, 100_000, 32, Some(32 * GIB)),
+            auto_memtable_mb_with_budget(365, 131_072, 32, Some(32 * GIB)),
             1472
         );
         assert_eq!(
-            auto_memtable_mb_with_budget(365, 100_000, 32, Some(64 * GIB)),
+            auto_memtable_mb_with_budget(365, 131_072, 32, Some(64 * GIB)),
             1472
         );
         assert_eq!(
-            auto_memtable_mb_with_budget(4000, 25_000, 32, Some(64 * GIB)),
+            auto_memtable_mb_with_budget(4000, 32_768, 32, Some(64 * GIB)),
             3264
         );
         assert_eq!(
-            auto_memtable_mb_with_budget(4000, 25_000, 32, Some(128 * GIB)),
+            auto_memtable_mb_with_budget(4000, 32_768, 32, Some(128 * GIB)),
             4032
         );
         assert_eq!(
-            auto_memtable_mb_with_budget(4000, 25_000, 32, Some(2 * GIB)),
+            auto_memtable_mb_with_budget(4000, 32_768, 32, Some(2 * GIB)),
             256
         );
 
         // Shared batch-window budgeting caps large cohorts without changing small-cohort
         // behavior or overriding smaller --macro-region-size.
         assert_eq!(
-            compute_max_batch_windows(2_507, 100_000, 30_000_000, 96, None),
+            compute_max_batch_windows(2_507, 131_072, 33_554_432, 96, None),
             32
         );
         assert_eq!(
-            compute_max_batch_windows(2_005, 100_000, 30_000_000, 96, Some(64 * GIB)),
+            compute_max_batch_windows(2_005, 131_072, 33_554_432, 96, Some(64 * GIB)),
             6
         );
         assert_eq!(
-            compute_max_batch_windows(2_005, 100_000, 1_000_000, 96, None),
-            10
+            compute_max_batch_windows(2_005, 131_072, 1_048_576, 96, None),
+            8
         );
         assert_eq!(
-            compute_max_batch_windows(3, 100_000, 30_000_000, 8, None),
-            300
+            compute_max_batch_windows(3, 131_072, 33_554_432, 8, None),
+            256
         );
 
         // --pvcf sub-region sizing uses a deterministic 32 GiB ceiling when --memory-budget is
         // unset (zero extra seeks for small/medium cohorts across Linux and macOS, while capping
         // large cohorts without OOMing) and honors explicit --memory-budget identically.
         assert_eq!(
-            compute_pvcf_max_batch_windows(10, 100_000, 30_000_000, 8, None),
-            300
+            compute_pvcf_max_batch_windows(10, 131_072, 33_554_432, 8, None),
+            256
         );
         assert_eq!(
-            compute_pvcf_max_batch_windows(400, 100_000, 30_000_000, 96, None),
-            300
+            compute_pvcf_max_batch_windows(400, 131_072, 33_554_432, 96, None),
+            256
         );
         assert_eq!(
-            compute_pvcf_max_batch_windows(1_005, 100_000, 30_000_000, 96, None),
+            compute_pvcf_max_batch_windows(512, 131_072, 33_554_432, 96, None),
+            256
+        );
+        assert_eq!(
+            compute_pvcf_max_batch_windows(513, 131_072, 33_554_432, 96, None),
+            255
+        );
+        assert_eq!(
+            compute_pvcf_max_batch_windows(1_005, 131_072, 33_554_432, 96, None),
             130
         );
         assert_eq!(
-            compute_pvcf_max_batch_windows(2_507, 100_000, 30_000_000, 96, None),
+            compute_pvcf_max_batch_windows(2_507, 131_072, 33_554_432, 96, None),
             52
         );
         assert_eq!(
-            compute_pvcf_max_batch_windows(2_005, 100_000, 30_000_000, 96, Some(64 * GIB)),
+            compute_pvcf_max_batch_windows(2_005, 131_072, 33_554_432, 96, Some(64 * GIB)),
             6
         );
         assert_eq!(
-            compute_pvcf_max_batch_windows(2_005, 100_000, 1_000_000, 96, None),
-            10
+            compute_pvcf_max_batch_windows(2_005, 131_072, 1_048_576, 96, None),
+            8
         );
     }
 
@@ -8473,7 +8482,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=400000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:22:0,45,450
             Ok(txt)
         };
 
-        // 1. BGZF base pVCF: unsplit (1 macro-region) vs --memory-budget 1G (4 split sub-regions).
+        // 1. BGZF base pVCF: unsplit (1 macro-region) vs --memory-budget 512M (4 split sub-regions).
         let bgzf_unsplit = dir.path().join("bgzf_unsplit.vcf.gz");
         let bgzf_budget = dir.path().join("bgzf_budget.vcf.gz");
         let stats_unsplit = run_merge_pipeline(&MergeConfig {
@@ -8493,7 +8502,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=400000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:22:0,45,450
             index_format: OutputIndexFormat::Tbi,
             macro_region_size: 400_000,
             window_size: 100_000,
-            memory_budget_bytes: Some(GIB),
+            memory_budget_bytes: Some(GIB / 2),
             ..MergeConfig::default()
         })?;
         assert_eq!(stats_unsplit.num_macro_regions, 1);
@@ -8535,7 +8544,7 @@ chr1\t1\t.\tN\t<*>\t0\t.\tEND=400000\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:22:0,45,450
             index_format: OutputIndexFormat::Tbi,
             macro_region_size: 400_000,
             window_size: 100_000,
-            memory_budget_bytes: Some(GIB),
+            memory_budget_bytes: Some(GIB / 2),
             ..MergeConfig::default()
         })?;
         assert_eq!(stats_bcf_unsplit.num_macro_regions, 1);

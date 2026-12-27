@@ -351,7 +351,7 @@ impl VariantRecord {
     }
 }
 
-/// All DeepVariant records for a single sample within a single Micro-Window (e.g., 100 kb).
+/// All DeepVariant records for a single sample within a single Micro-Window (e.g., 131,072 bp).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PackedWindowBuffer {
     pub ref_blocks: Vec<RefBlock>,
@@ -399,5 +399,14 @@ mod tests {
         assert_eq!(clamped_w1.end, 105_000);
 
         assert!(block.clamp(200_001, 300_000).is_none());
+    }
+
+    #[test]
+    fn test_variant_record_inline_smallvec_sizes() {
+        assert_eq!(std::mem::size_of::<AlleleBytes>(), 24);
+        assert_eq!(std::mem::size_of::<SmallVec<[u16; 3]>>(), 24);
+        assert_eq!(std::mem::size_of::<SmallVec<[f32; 2]>>(), 24);
+        assert_eq!(std::mem::size_of::<SmallVec<[u16; 6]>>(), 24);
+        assert_eq!(std::mem::size_of::<VariantRecord>(), 160);
     }
 }
