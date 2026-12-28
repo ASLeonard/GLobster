@@ -216,12 +216,12 @@ fn trimmed_qualifying_ref_len(
     var: &crate::schema::VariantRecord,
     eff_ploidy: crate::ploidy::EffectivePloidy,
 ) -> usize {
-    let ref_bytes = var.ref_allele.as_slice();
+    let ref_bytes = var.ref_bytes();
     if ref_bytes.is_empty() {
         return 0;
     }
-    let has_called = var.alt_alleles.iter().enumerate().any(|(idx, alt)| {
-        alt.as_slice() != ref_bytes
+    let has_called = var.iter_alts().enumerate().any(|(idx, alt)| {
+        alt != ref_bytes
             && crate::unifier::is_local_allele_called(var, idx + 1, eff_ploidy)
     });
     if !has_called && var.filter != crate::schema::FilterStatus::Pass {
@@ -231,11 +231,11 @@ fn trimmed_qualifying_ref_len(
     let mut any = false;
     let mut has_concrete = false;
     let mut has_symbolic_angle = false;
-    for (idx, alt) in var.alt_alleles.iter().enumerate() {
+    for (idx, alt) in var.iter_alts().enumerate() {
         if has_called && !crate::unifier::is_local_allele_called(var, idx + 1, eff_ploidy) {
             continue;
         }
-        if alt.as_slice() == ref_bytes {
+        if alt == ref_bytes {
             continue;
         }
         any = true;
@@ -243,7 +243,7 @@ fn trimmed_qualifying_ref_len(
             has_symbolic_angle = true;
             continue;
         }
-        if alt.as_slice() == b"*" {
+        if alt == b"*" {
             continue;
         }
         has_concrete = true;

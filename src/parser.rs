@@ -1,9 +1,9 @@
 use crate::schema::{
-    AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
-    REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, VariantRecord,
+    AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
+    REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, StackVec, VariantRecord,
+    VariantStorage,
 };
 use anyhow::{Result, bail};
-use smallvec::SmallVec;
 
 /// A single parsed line from a DeepVariant gVCF.
 #[derive(Debug, Clone, PartialEq)]
@@ -797,8 +797,8 @@ fn parse_ref_block_gt_flags(gt_b: &[u8]) -> u8 {
 #[cold]
 #[inline(never)]
 fn parse_ref_block_pl_slow(mut pl_b: &[u8], is_haploid: bool) -> (u16, u16, u16) {
-    let mut vals: SmallVec<[u16; 3]> = SmallVec::new();
-    parse_u16_list::<3, true>(&mut pl_b, &mut vals);
+    let mut vals: StackVec<u16, 4> = StackVec::new();
+    parse_u16_list::<_, true>(&mut pl_b, &mut vals);
     let pl_00 = vals.first().copied().unwrap_or(0);
     let pl_01 = vals.get(1).copied().unwrap_or(0);
     let pl_11 = match vals.get(2).copied() {
@@ -1042,10 +1042,28 @@ fn parse_ref_block(
 
 /// Parses comma-separated `u16` values (for `AD` / `PL`), pushing `0` for empty, `.`, or
 /// invalid elements, and pushing a trailing `0` when the field ends in `,` (matching VCF split behavior).
+trait PushSink<T> {
+    fn push_item(&mut self, val: T);
+}
+
+impl<T> PushSink<T> for Vec<T> {
+    #[inline(always)]
+    fn push_item(&mut self, val: T) {
+        self.push(val);
+    }
+}
+
+impl<T: Copy + Default, const N: usize> PushSink<T> for StackVec<T, N> {
+    #[inline(always)]
+    fn push_item(&mut self, val: T) {
+        self.push(val);
+    }
+}
+
 #[inline]
-fn parse_u16_list<const N: usize, const STOP_AT_COLON: bool>(
+fn parse_u16_list<S: PushSink<u16>, const STOP_AT_COLON: bool>(
     rem: &mut &[u8],
-    out: &mut SmallVec<[u16; N]>,
+    out: &mut S,
 ) {
     let bytes = *rem;
     let len = bytes.len();
@@ -1064,7 +1082,7 @@ fn parse_u16_list<const N: usize, const STOP_AT_COLON: bool>(
     let mut i = 0usize;
     'outer: loop {
         if i >= len || (STOP_AT_COLON && bytes[i] == b':') {
-            out.push(0);
+            out.push_item(0);
             *rem = if STOP_AT_COLON && i < len { &bytes[i + 1..] } else { &[] };
             return;
         }
@@ -1074,7 +1092,7 @@ fn parse_u16_list<const N: usize, const STOP_AT_COLON: bool>(
         if valid {
             val = d0 as u32;
         } else if bytes[i] == b',' {
-            out.push(0);
+            out.push_item(0);
             i += 1;
             continue 'outer;
         }
@@ -1082,12 +1100,12 @@ fn parse_u16_list<const N: usize, const STOP_AT_COLON: bool>(
         while i < len {
             let b = bytes[i];
             if b == b',' {
-                out.push(if valid { val.min(u16::MAX as u32) as u16 } else { 0 });
+                out.push_item(if valid { val.min(u16::MAX as u32) as u16 } else { 0 });
                 i += 1;
                 continue 'outer;
             }
             if STOP_AT_COLON && b == b':' {
-                out.push(if valid { val.min(u16::MAX as u32) as u16 } else { 0 });
+                out.push_item(if valid { val.min(u16::MAX as u32) as u16 } else { 0 });
                 *rem = &bytes[i + 1..];
                 return;
             }
@@ -1099,7 +1117,7 @@ fn parse_u16_list<const N: usize, const STOP_AT_COLON: bool>(
             }
             i += 1;
         }
-        out.push(if valid { val.min(u16::MAX as u32) as u16 } else { 0 });
+        out.push_item(if valid { val.min(u16::MAX as u32) as u16 } else { 0 });
         *rem = &[];
         return;
     }
@@ -1108,7 +1126,7 @@ fn parse_u16_list<const N: usize, const STOP_AT_COLON: bool>(
 /// Parses comma-separated `f32` values (for `VAF`). Does NOT append an extra `0.0` after a
 /// trailing `,` (matching `next_delim_field` on `VAF`), while preserving leading `0.0` on `,x`.
 #[inline]
-fn parse_f32_list<const STOP_AT_COLON: bool>(rem: &mut &[u8], out: &mut SmallVec<[f32; 2]>) {
+fn parse_f32_list<S: PushSink<f32>, const STOP_AT_COLON: bool>(rem: &mut &[u8], out: &mut S) {
     let bytes = *rem;
     if bytes.is_empty() {
         return;
@@ -1129,23 +1147,23 @@ fn parse_f32_list<const STOP_AT_COLON: bool>(rem: &mut &[u8], out: &mut SmallVec
     }
     let mut f_rem = field;
     while let Some(item) = next_delim_field(&mut f_rem, b',') {
-        out.push(parse_f32_fast(item).unwrap_or(0.0));
+        out.push_item(parse_f32_fast(item).unwrap_or(0.0));
     }
 }
 
 #[inline]
-pub(crate) fn parse_ad_slice(mut v: &[u8], ad: &mut SmallVec<[u16; 3]>) {
-    parse_u16_list::<3, false>(&mut v, ad);
+pub(crate) fn parse_ad_slice(mut v: &[u8], ad: &mut Vec<u16>) {
+    parse_u16_list::<_, false>(&mut v, ad);
 }
 
 #[inline]
-pub(crate) fn parse_vaf_slice(mut v: &[u8], vaf: &mut SmallVec<[f32; 2]>) {
-    parse_f32_list::<false>(&mut v, vaf);
+pub(crate) fn parse_vaf_slice(mut v: &[u8], vaf: &mut Vec<f32>) {
+    parse_f32_list::<_, false>(&mut v, vaf);
 }
 
 #[inline]
-pub(crate) fn parse_pl_slice(mut v: &[u8], pl: &mut SmallVec<[u16; 6]>) {
-    parse_u16_list::<6, false>(&mut v, pl);
+pub(crate) fn parse_pl_slice(mut v: &[u8], pl: &mut Vec<u16>) {
+    parse_u16_list::<_, false>(&mut v, pl);
 }
 
 #[cold]
@@ -1180,14 +1198,14 @@ fn consume_gt_colon(rem: &mut &[u8]) -> ([GenotypeAllele; 2], bool) {
 }
 
 #[inline]
-fn parse_alt_alleles(mut alt_col: &[u8]) -> (SmallVec<[AlleleBytes; 1]>, bool) {
-    let mut alt_alleles: SmallVec<[AlleleBytes; 1]> = SmallVec::new();
+fn parse_alt_alleles(mut alt_col: &[u8]) -> (CompactSlice<AlleleBytes, 1>, bool) {
+    let mut alt_alleles: CompactSlice<AlleleBytes, 1> = CompactSlice::new();
     if alt_col.len() == 5
         && alt_col[1..5] == *b",<*>"
         && alt_col[0] != b','
         && alt_col[0] != b'.'
     {
-        alt_alleles.push(AlleleBytes::from_slice(&alt_col[..1]));
+        alt_alleles.push(AlleleBytes::from_bytes(&alt_col[..1]));
         return (alt_alleles, true);
     }
     let mut saw_symbolic_non_ref = false;
@@ -1199,7 +1217,7 @@ fn parse_alt_alleles(mut alt_col: &[u8]) -> (SmallVec<[AlleleBytes; 1]>, bool) {
         if alt == b"." || alt.is_empty() {
             continue;
         }
-        alt_alleles.push(AlleleBytes::from_slice(alt));
+        alt_alleles.push(AlleleBytes::from_bytes(alt));
     }
     (alt_alleles, saw_symbolic_non_ref)
 }
@@ -1210,9 +1228,9 @@ fn pad_vcf_variant_non_ref_fields(
     k: usize,
     gt: [GenotypeAllele; 2],
     gq: u8,
-    ad: &mut SmallVec<[u16; 3]>,
-    vaf: &mut SmallVec<[f32; 2]>,
-    pl: &mut SmallVec<[u16; 6]>,
+    ad: &mut StackVec<u16, 10>,
+    vaf: &mut StackVec<f32, 5>,
+    pl: &mut StackVec<u16, 28>,
 ) {
     if ad.len() == 1 + k {
         ad.push(0);
@@ -1261,6 +1279,86 @@ fn pad_vcf_variant_non_ref_fields(
     }
 }
 
+#[inline(always)]
+fn parse_u16_fixed<const CAP: usize, const STOP_AT_COLON: bool>(
+    rem: &mut &[u8],
+) -> Option<([u16; CAP], u8)> {
+    let bytes = *rem;
+    let len = bytes.len();
+    if len == 0 || (STOP_AT_COLON && bytes[0] == b':') || bytes[0] == b'.' {
+        return None;
+    }
+    let mut out = [0u16; CAP];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    'outer: loop {
+        if n >= CAP || i >= len || (STOP_AT_COLON && bytes[i] == b':') {
+            return None;
+        }
+        let d0 = bytes[i].wrapping_sub(b'0');
+        if d0 > 9 {
+            return None;
+        }
+        let mut val: u32 = d0 as u32;
+        i += 1;
+        while i < len {
+            let b = bytes[i];
+            if b == b',' {
+                out[n] = val.min(u16::MAX as u32) as u16;
+                n += 1;
+                i += 1;
+                continue 'outer;
+            }
+            if STOP_AT_COLON && b == b':' {
+                out[n] = val.min(u16::MAX as u32) as u16;
+                n += 1;
+                *rem = &bytes[i + 1..];
+                return Some((out, n as u8));
+            }
+            let d = b.wrapping_sub(b'0');
+            if d <= 9 {
+                val = val.saturating_mul(10).saturating_add(d as u32);
+            } else {
+                return None;
+            }
+            i += 1;
+        }
+        out[n] = val.min(u16::MAX as u32) as u16;
+        n += 1;
+        *rem = &[];
+        return Some((out, n as u8));
+    }
+}
+
+#[inline(always)]
+fn parse_f32_fixed<const CAP: usize>(rem: &mut &[u8]) -> Option<([f32; CAP], u8)> {
+    let bytes = *rem;
+    if bytes.is_empty() {
+        return None;
+    }
+    let field_end = find_byte(bytes, b':').unwrap_or(bytes.len());
+    let field = &bytes[..field_end];
+    if field.is_empty() || field == b"." {
+        return None;
+    }
+    let mut out = [0.0f32; CAP];
+    let mut n = 0usize;
+    let mut f_rem = field;
+    while let Some(item) = next_delim_field(&mut f_rem, b',') {
+        if n >= CAP {
+            return None;
+        }
+        out[n] = parse_f32_fast(item)?;
+        n += 1;
+    }
+    *rem = if field_end < bytes.len() {
+        &bytes[field_end + 1..]
+    } else {
+        &[]
+    };
+    Some((out, n as u8))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_variant_record(
     pos: u32,
@@ -1275,7 +1373,58 @@ fn parse_variant_record(
     let qual = parse_f32_fast(qual_col).unwrap_or(0.0);
     let filter = parse_filter_status(filter_col);
 
-    let ref_allele = AlleleBytes::from_slice(ref_allele_col);
+    // Zero-intermediate-buffer fast path for biallelic DeepVariant records (`ALT=...,<*>`).
+    if alt_col.len() >= 5
+        && alt_col.ends_with(b",<*>")
+        && format_col.len() >= 18
+        && format_col[0..16] == *b"GT:GQ:DP:AD:VAF:"
+        && (&format_col[16..] == b"PL" || &format_col[16..] == b"PS:PL")
+    {
+        let a0 = &alt_col[..alt_col.len() - 4];
+        if !a0.is_empty() && a0 != b"." && find_byte(a0, b',').is_none() {
+            let has_ps = format_col.len() == 21;
+            let mut rem = sample_col;
+            let (gt, phased) = consume_gt_colon(&mut rem);
+            let gq_opt = parse_u8_delim(&mut rem, b':').1;
+            let dp_opt = parse_u16_delim(&mut rem, b':').1;
+            if let Some(gq) = gq_opt
+                && let Some(dp) = dp_opt
+                && let Some((ad, ad_len)) = parse_u16_fixed::<3, true>(&mut rem)
+                && let Some((vaf, vaf_len)) = parse_f32_fixed::<2>(&mut rem)
+            {
+                let ps = if has_ps {
+                    parse_u32_delim(&mut rem, b':').1
+                } else {
+                    None
+                };
+                if let Some((pl, pl_len)) = parse_u16_fixed::<6, true>(&mut rem) {
+                    return Ok(VariantRecord::from_storage(
+                        pos,
+                        qual,
+                        filter,
+                        VariantStorage::from_biallelic_raw(
+                            ref_allele_col,
+                            a0,
+                            ad,
+                            ad_len,
+                            vaf,
+                            vaf_len,
+                            pl,
+                            pl_len,
+                        ),
+                        gt,
+                        phased,
+                        gq,
+                        dp,
+                        None,
+                        ps,
+                    ));
+                }
+            }
+        }
+    }
+
+    let ref_allele = AlleleBytes::from_bytes(ref_allele_col);
     let (alt_alleles, saw_symbolic_non_ref) = parse_alt_alleles(alt_col);
 
     if alt_alleles.is_empty() {
@@ -1295,9 +1444,9 @@ fn parse_variant_record(
     let mut dp_opt: Option<u16> = None;
     let mut min_dp: Option<u16> = None;
     let mut ps: Option<u32> = None;
-    let mut ad: SmallVec<[u16; 3]> = SmallVec::new();
-    let mut vaf: SmallVec<[f32; 2]> = SmallVec::new();
-    let mut pl: SmallVec<[u16; 6]> = SmallVec::new();
+    let mut ad: StackVec<u16, 10> = StackVec::new();
+    let mut vaf: StackVec<f32, 5> = StackVec::new();
+    let mut pl: StackVec<u16, 28> = StackVec::new();
 
     if format_col.len() >= 18
         && format_col[0..16] == *b"GT:GQ:DP:AD:VAF:"
@@ -1308,12 +1457,12 @@ fn parse_variant_record(
         (gt, phased) = consume_gt_colon(&mut rem);
         gq = parse_u8_delim(&mut rem, b':').1.unwrap_or(0);
         dp_opt = parse_u16_delim(&mut rem, b':').1;
-        parse_u16_list::<3, true>(&mut rem, &mut ad);
-        parse_f32_list::<true>(&mut rem, &mut vaf);
+        parse_u16_list::<_, true>(&mut rem, &mut ad);
+        parse_f32_list::<_, true>(&mut rem, &mut vaf);
         if has_ps {
             ps = parse_u32_delim(&mut rem, b':').1;
         }
-        parse_u16_list::<6, true>(&mut rem, &mut pl);
+        parse_u16_list::<_, true>(&mut rem, &mut pl);
     } else {
         for (k, v) in format_col
             .split(|&b| b == b':')
@@ -1329,9 +1478,18 @@ fn parse_variant_record(
                 b"DP" => dp_opt = parse_u16_clamped(v),
                 b"MIN_DP" => min_dp = parse_u16_clamped(v),
                 b"PS" => ps = parse_u32_fast(v),
-                b"AD" => parse_ad_slice(v, &mut ad),
-                b"VAF" => parse_vaf_slice(v, &mut vaf),
-                b"PL" => parse_pl_slice(v, &mut pl),
+                b"AD" => {
+                    let mut vr = v;
+                    parse_u16_list::<_, false>(&mut vr, &mut ad);
+                }
+                b"VAF" => {
+                    let mut vr = v;
+                    parse_f32_list::<_, false>(&mut vr, &mut vaf);
+                }
+                b"PL" => {
+                    let mut vr = v;
+                    parse_u16_list::<_, false>(&mut vr, &mut pl);
+                }
                 _ => {}
             }
         }
@@ -1343,22 +1501,24 @@ fn parse_variant_record(
 
     let dp = dp_opt.or(min_dp).unwrap_or(0);
 
-    Ok(VariantRecord {
+    Ok(VariantRecord::from_storage(
         pos,
         qual,
         filter,
-        ref_allele,
-        alt_alleles,
+        VariantStorage::from_parts(
+            ref_allele,
+            alt_alleles,
+            CompactSlice::from_slice(&ad),
+            CompactSlice::from_slice(&vaf),
+            CompactSlice::from_slice(&pl),
+        ),
         gt,
         phased,
         gq,
         dp,
         min_dp,
-        ad,
-        vaf,
-        pl,
         ps,
-    })
+    ))
 }
 
 /// Slices a single sample's parsed DeepVariant records across a Macro-Region `[region_start, region_end]`
@@ -1578,6 +1738,7 @@ impl RegionWindowPacker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compact_slice;
 
     fn parse_gvcf_line<'a>(line: &'a [u8]) -> Result<Option<ParsedGvcfRecord<'a>>> {
         let line = strip_cr(line);
@@ -1633,17 +1794,17 @@ mod tests {
                 assert_eq!(record.pos, 10496);
                 assert!((record.qual - 42.6).abs() < 1e-4);
                 assert_eq!(record.filter, FilterStatus::Pass);
-                assert_eq!(record.ref_allele.as_slice(), b"C");
-                assert_eq!(record.alt_alleles.len(), 1);
-                assert_eq!(record.alt_alleles[0].as_slice(), b"T");
+                assert_eq!(record.ref_bytes(), b"C");
+                assert_eq!(record.alt_count(), 1);
+                assert_eq!(record.alt_bytes(0), b"T");
                 assert_eq!(record.gt, [GenotypeAllele::REF, GenotypeAllele::allele(1)]);
-                assert!(record.phased);
+                assert!(record.phased());
                 assert_eq!(record.gq, 42);
                 assert_eq!(record.dp, 31);
-                assert_eq!(record.min_dp, None);
-                assert_eq!(record.ps, Some(10001));
-                assert_eq!(record.ad.as_slice(), &[15, 16, 0]);
-                assert_eq!(record.pl.as_slice(), &[420, 0, 390, 460, 430, 990]);
+                assert_eq!(record.min_dp(), None);
+                assert_eq!(record.ps(), Some(10001));
+                assert_eq!(record.ad(), &[15, 16, 0]);
+                assert_eq!(record.pl(), &[420, 0, 390, 460, 430, 990]);
             }
             _ => panic!("Expected Variant"),
         }
@@ -1672,22 +1833,7 @@ mod tests {
     fn test_window_packer_shift_and_variant_fast_path() {
         assert_eq!(std::mem::size_of::<RegionWindowPacker>(), 72);
 
-        let mk_var = |pos: u32, ref_b: &[u8]| VariantRecord {
-            pos,
-            qual: 30.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(ref_b),
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 30,
-            dp: 20,
-            min_dp: None,
-            ad: smallvec::smallvec![10, 10],
-            vaf: smallvec::smallvec![0.5],
-            pl: smallvec::smallvec![100, 0, 100, 120, 120, 120],
-            ps: None,
-        };
+        let mk_var = |pos: u32, ref_b: &[u8]| VariantRecord::from_parts(pos, 30.0, FilterStatus::Pass, AlleleBytes::from_slice(ref_b), compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![10, 10], compact_slice![0.5], compact_slice![100, 0, 100, 120, 120, 120], [GenotypeAllele::REF, GenotypeAllele::allele(1)], false, 30, 20, None, None);
 
         for window_size in [8u32, 10u32] {
             let mut packer = RegionWindowPacker::new(17, 48, window_size);
@@ -1745,7 +1891,7 @@ mod tests {
                 assert_eq!(record.gq, 3);
                 assert_eq!(record.dp, 330);
                 assert_eq!(record.gt, [GenotypeAllele::MISSING, GenotypeAllele::MISSING]);
-                assert_eq!(record.pl.as_slice(), &[0, 2, 7, 990, 990, 990]);
+                assert_eq!(record.pl(), &[0, 2, 7, 990, 990, 990]);
             }
             _ => panic!("Expected Variant"),
         }
@@ -1881,7 +2027,7 @@ mod tests {
         assert_eq!(parse_ref_block_pl_eol(b"29,0,2369:100\n"), None);
 
         // Verify `parse_ad_slice`, `parse_pl_slice`, and `parse_vaf_slice` edge cases & colon stop
-        let mut pl = SmallVec::new();
+        let mut pl = Vec::new();
         parse_pl_slice(b"0,45,1800,", &mut pl);
         assert_eq!(pl.as_slice(), &[0, 45, 1800, 0]);
 
@@ -1896,10 +2042,10 @@ mod tests {
             b"0,45,1800,".as_slice(),
             b"70000,99999999999999999999".as_slice(),
         ] {
-            let mut fast_ad: SmallVec<[u16; 3]> = SmallVec::new();
+            let mut fast_ad: Vec<u16> = Vec::new();
             parse_ad_slice(list_in, &mut fast_ad);
 
-            let mut expected_ad: SmallVec<[u16; 3]> = SmallVec::new();
+            let mut expected_ad: Vec<u16> = Vec::new();
             if list_in != b"." && !list_in.is_empty() {
                 let mut v = list_in;
                 let had_trailing = v.last() == Some(&b',');
@@ -1916,9 +2062,9 @@ mod tests {
             let mut colon_in = list_in.to_vec();
             colon_in.extend_from_slice(b":NEXT");
             let mut rem = colon_in.as_slice();
-            let mut fast_colon: SmallVec<[u16; 3]> = SmallVec::new();
-            parse_u16_list::<3, true>(&mut rem, &mut fast_colon);
-            assert_eq!(fast_colon, expected_ad, "AD colon mismatch for {:?}", list_in);
+            let mut fast_colon: StackVec<u16, 10> = StackVec::new();
+            parse_u16_list::<_, true>(&mut rem, &mut fast_colon);
+            assert_eq!(fast_colon.as_slice(), expected_ad.as_slice(), "AD colon mismatch for {:?}", list_in);
             assert_eq!(rem, b"NEXT");
         }
 
@@ -1934,9 +2080,9 @@ mod tests {
             b",0.5".as_slice(),
             b".5,1e-4,.,1.2.3,0.12345678901234".as_slice(),
         ] {
-            let mut fast_vaf: SmallVec<[f32; 2]> = SmallVec::new();
+            let mut fast_vaf: Vec<f32> = Vec::new();
             parse_vaf_slice(vaf_in, &mut fast_vaf);
-            let mut slow_vaf: SmallVec<[f32; 2]> = SmallVec::new();
+            let mut slow_vaf: Vec<f32> = Vec::new();
             if vaf_in != b"." && !vaf_in.is_empty() {
                 let mut rem = vaf_in;
                 while let Some(item) = next_delim_field(&mut rem, b',') {
@@ -1948,9 +2094,9 @@ mod tests {
             let mut colon_in = vaf_in.to_vec();
             colon_in.extend_from_slice(b":PL");
             let mut rem = colon_in.as_slice();
-            let mut fast_colon: SmallVec<[f32; 2]> = SmallVec::new();
-            parse_f32_list::<true>(&mut rem, &mut fast_colon);
-            assert_eq!(fast_colon, slow_vaf, "VAF colon mismatch for {:?}", vaf_in);
+            let mut fast_colon: StackVec<f32, 5> = StackVec::new();
+            parse_f32_list::<_, true>(&mut rem, &mut fast_colon);
+            assert_eq!(fast_colon.as_slice(), slow_vaf.as_slice(), "VAF colon mismatch for {:?}", vaf_in);
             assert_eq!(rem, b"PL");
         }
     }
@@ -2274,12 +2420,12 @@ mod tests {
             panic!("expected haploid Variant");
         };
         assert_eq!(hv.gt, [GenotypeAllele::allele(1), GenotypeAllele::NONE]);
-        assert!(!hv.phased);
+        assert!(!hv.phased());
         assert_eq!(hv.gq, 45);
         assert_eq!(hv.dp, 20);
-        assert_eq!(hv.ad.as_slice(), &[0, 20, 0]);
-        assert_eq!(hv.vaf.as_slice(), &[1.0, 0.0]);
-        assert_eq!(hv.pl.as_slice(), &[450, 0]);
+        assert_eq!(hv.ad(), &[0, 20, 0]);
+        assert_eq!(hv.vaf(), &[1.0, 0.0]);
+        assert_eq!(hv.pl(), &[450, 0]);
 
         // 4) DV 1.10+ variant formats: unphased, phased PS:PL, WhatsHap PL:PS,
         //    methylation-enabled MF:MD:MT (both with and without PS), plus filters.
@@ -2291,10 +2437,10 @@ mod tests {
         };
         assert_eq!(r1.filter, FilterStatus::RefCall);
         assert_eq!(r1.gt, [GenotypeAllele::REF, GenotypeAllele::REF]);
-        assert_eq!(r1.ps, None);
+        assert_eq!(r1.ps(), None);
         assert_eq!(r1.gq, 15);
         assert_eq!(r1.dp, 24);
-        assert_eq!(r1.pl.as_slice(), &[0, 18, 220, 990, 990, 990]);
+        assert_eq!(r1.pl(), &[0, 18, 220, 990, 990, 990]);
 
         let lr_ps_pl = b"1\t10003010\t.\tA\tG,<*>\t38.5\tPASS\t.\tGT:GQ:DP:AD:VAF:PS:PL\t0|1:38:30:14,16,0:0.533333,0:10000001:380,0,350,990,990,990";
         let whatshap_pl_ps = b"1\t10003010\t.\tA\tG,<*>\t38.5\tPASS\t.\tGT:GQ:DP:AD:VAF:PL:PS\t0|1:38:30:14,16,0:0.533333,0:380,0,350,990,990,990:10000001";
@@ -2323,13 +2469,13 @@ mod tests {
         };
 
         assert_eq!(v_ps_pl, v_pl_ps);
-        assert_eq!(v_ps_pl.ps, Some(10000001));
-        assert!(v_ps_pl.phased);
-        assert_eq!(v_meth_no_ps.ps, None);
-        assert_eq!(v_meth_no_ps.pl, v_ps_pl.pl);
+        assert_eq!(v_ps_pl.ps(), Some(10000001));
+        assert!(v_ps_pl.phased());
+        assert_eq!(v_meth_no_ps.ps(), None);
+        assert_eq!(v_meth_no_ps.pl(), v_ps_pl.pl());
         assert_eq!(v_meth_ps.filter, FilterStatus::LowQual);
-        assert_eq!(v_meth_ps.ps, Some(10000001));
-        assert_eq!(v_meth_ps.pl, v_ps_pl.pl);
+        assert_eq!(v_meth_ps.ps(), Some(10000001));
+        assert_eq!(v_meth_ps.pl(), v_ps_pl.pl());
 
         let nocall_var = b"1\t10003020\t.\tT\tC,<*>\t1.5\tNoCall\t.\tGT:GQ:DP:AD:VAF:PL\t./.:1:0:0,0,0:0,0:0,0,0,0,0,0";
         let ParsedGvcfRecord::Variant { record: v_nc, .. } =
@@ -2379,9 +2525,9 @@ mod tests {
         else {
             panic!("expected Variant");
         };
-        assert_eq!(v_bi.ad.as_slice(), &[15, 15, 0]);
-        assert_eq!(v_bi.vaf.as_slice(), &[0.5, 0.0]);
-        assert_eq!(v_bi.pl.as_slice(), &[550, 0, 520, 990, 990, 990]);
+        assert_eq!(v_bi.ad(), &[15, 15, 0]);
+        assert_eq!(v_bi.vaf(), &[0.5, 0.0]);
+        assert_eq!(v_bi.pl(), &[550, 0, 520, 990, 990, 990]);
 
         // 2. Diploid multiallelic regular VCF uses uncalled zero-AD allele u=2 as <*> proxy.
         let multi = b"101\t.\tA\tG,T\t50\tPASS\t.\tGT:GQ:DP:AD:PL\t0/1:48:30:15,15,0:550,0,520,550,580,990\n";
@@ -2390,9 +2536,9 @@ mod tests {
         else {
             panic!("expected Variant");
         };
-        assert_eq!(v_multi.ad.as_slice(), &[15, 15, 0, 0]);
+        assert_eq!(v_multi.ad(), &[15, 15, 0, 0]);
         assert_eq!(
-            v_multi.pl.as_slice(),
+            v_multi.pl(),
             &[550, 0, 520, 550, 580, 990, 550, 580, 990, 990]
         );
 
@@ -2403,7 +2549,7 @@ mod tests {
             panic!("expected Variant");
         };
         assert!(v_hap.is_haploid());
-        assert_eq!(v_hap.pl.as_slice(), &[400, 0, 990]);
+        assert_eq!(v_hap.pl(), &[400, 0, 990]);
 
         // 4. Monomorphic ALT=. becomes a RefBlock with synthesized (pl_01, pl_11) when PL absent.
         let mono_no_end = b"103\t.\tACGT\t.\t0\tPASS\t.\tGT:GQ:DP\t0/0:45:20\n";
