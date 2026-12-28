@@ -17,9 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "mimalloc")]
 use mimalloc::MiMalloc;
 use rayon::prelude::*;
 
+#[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
@@ -792,14 +794,17 @@ fn trim_allocator_memory() {
 
 #[inline]
 fn trim_allocator_memory_startup() {
-    unsafe extern "C" {
-        fn mi_collect(force: bool);
-    }
-    rayon::broadcast(|_| unsafe {
-        mi_collect(true);
-    });
-    unsafe {
-        mi_collect(true);
+    #[cfg(feature = "mimalloc")]
+    {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        rayon::broadcast(|_| unsafe {
+            mi_collect(true);
+        });
+        unsafe {
+            mi_collect(true);
+        }
     }
     trim_allocator_memory();
 }
