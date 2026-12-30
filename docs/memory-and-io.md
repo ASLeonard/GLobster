@@ -78,7 +78,7 @@ Any explicit tuning flag (`--window-size`, `--read-buffer-kb`, or `--read-ahead-
 
 ## 3. Streaming Ring Prefetcher, Wave Dispatch & Adaptive Concurrency
 
-For whole-genome merges without out-of-order `-r` targets, `--io-mode auto` selects **monotonic zero-seek streaming** over cached file descriptors (`Read + pread`):
+For whole-genome merges and contiguous `--regions`/`-r`/`-R` targets (a single chromosome, a contiguous multi-Mb window, or consecutive whole chromosomes) with monotonically ordered contigs, `--io-mode auto` runs the asynchronous **`RingPrefetcher`** over cached file descriptors (`Read + pread`). Targeted contiguous slices resolve a single `[start_vpos, end_vpos)` envelope per sample from `.tbi`/`.csi`, drop index bin tables, and stream normal `1–4 MiB` async blocks; disjoint multi-region queries fall back to `.tbi`/`.csi` indexed reads:
 
 - **Urgency & Runway Scheduling (`RingPrefetcher`):** Reader threads prioritize slots using a 3-tier queue:
   1. Consumers actively waiting in `refill_buf` (woken individually via 64-way striped condition variables),

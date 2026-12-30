@@ -29,10 +29,10 @@ use crate::genotyper::{
 };
 use crate::index::MacroRegion;
 use crate::index::{
-    ContigInfo, IoCounters, RingPrefetcher, RingReaderStats, SampleDataset, SampleStreamState,
-    TargetInterval, TargetRegions, load_cohort_metadata_full, overlaps_sorted_intervals,
-    plan_macro_regions_with_targets, read_sample_intervals, read_sample_macro_region,
-    read_sample_sub_region_with_options,
+    ContigInfo, IoCounters, RingPrefetcher, RingReaderStats, SampleDataset, SampleStreamBounds,
+    SampleStreamState, TargetInterval, TargetRegions, load_cohort_metadata_full,
+    overlaps_sorted_intervals, plan_contiguous_stream_bounds, plan_macro_regions_with_targets,
+    read_sample_intervals, read_sample_macro_region, read_sample_sub_region_with_options,
 };
 use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, PloidyConfig};
 use crate::pvcf::{
@@ -59,12 +59,15 @@ pub const TABIX_MAX_CONTIG_LEN: u32 = 1 << 29;
 /// Input reading strategy for Phase 1 cohort gVCF ingestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IoMode {
-    /// Automatically use persistent sequential BGZF streaming for whole-genome passes with
-    /// monotonically ordered contigs, and `.tbi`/`.csi` indexed reads otherwise.
+    /// Automatically use asynchronous ring streaming for whole-genome passes and contiguous
+    /// `--regions`/`-r`/`-R` slices (whole chromosomes, multi-Mb windows, or consecutive contigs)
+    /// when samples have monotonically ordered contigs, falling back to `.tbi`/`.csi` indexed
+    /// reads for disjoint multi-region queries or non-monotonic contig orders.
     #[default]
     Auto,
-    /// Prefer persistent sequential BGZF streaming (falls back to indexed if `-r`/`-R` is set
-    /// or samples have non-monotonic contig orders).
+    /// Prefer asynchronous ring streaming for whole-genome and contiguous `--regions`/`-r`/`-R`
+    /// passes (falls back to indexed on disjoint regions, non-monotonic contigs, or when ring
+    /// read-ahead is disabled).
     Stream,
     /// Force per-batch `.tbi`/`.csi` indexed reads.
     Indexed,
@@ -1841,6 +1844,52 @@ fn format_ingest_diagnostics(stats: &BatchIngestStats) -> String {
     )
 }
 
+type OptionalCohortStreamBounds = Option<Vec<Option<SampleStreamBounds>>>;
+
+fn resolve_target_stream_bounds(
+    samples: &[SampleDataset],
+    active_contigs: &[ContigInfo],
+    window_size: u32,
+    targets: Option<&TargetRegions>,
+) -> Result<std::result::Result<OptionalCohortStreamBounds, &'static str>> {
+    let Some(tr) = targets else {
+        return Ok(Ok(None));
+    };
+    match plan_contiguous_stream_bounds(samples, active_contigs, window_size, tr)? {
+        Some(bounds) => Ok(Ok(Some(bounds))),
+        None => Ok(Err(
+            "target regions are non-contiguous; falling back to indexed mode",
+        )),
+    }
+}
+
+fn spawn_sample_ring(
+    samples: &mut [SampleDataset],
+    buf_cap: usize,
+    read_ahead_blocks: usize,
+    initial_readers: usize,
+    max_readers: usize,
+    bounds: OptionalCohortStreamBounds,
+    trim_startup: bool,
+) -> Result<RingPrefetcher> {
+    if bounds.is_some() {
+        for s in samples.iter_mut() {
+            s.index.strip_to_metadata_only();
+        }
+        if trim_startup {
+            trim_allocator_memory_startup();
+        }
+    }
+    RingPrefetcher::new_with_bounds(
+        samples,
+        buf_cap,
+        read_ahead_blocks,
+        initial_readers,
+        max_readers,
+        bounds.as_deref(),
+    )
+}
+
 fn build_batch_slots_and_region_plans<'a>(
     batch_regions: &'a [MacroRegion],
     sample_names: &[String],
@@ -1889,15 +1938,17 @@ fn build_batch_slots_and_region_plans<'a>(
             });
         }
 
-        region_plans.push(BatchRegionPlan {
-            region_slot_base,
-            region_start_win: start_win,
-            contig_name: &region.contig_name,
-            target_rank: region.contig_id as usize,
-            start: region.start,
-            end: region.end,
-            window_size: region.window_size,
-        });
+        if let Some((first_win, sub_start, sub_end)) = region.active_window_envelope() {
+            region_plans.push(BatchRegionPlan {
+                region_slot_base: region_slot_base + (first_win - start_win) as usize,
+                region_start_win: first_win,
+                contig_name: &region.contig_name,
+                target_rank: region.contig_id as usize,
+                start: sub_start,
+                end: sub_end,
+                window_size: region.window_size,
+            });
+        }
     }
 
     (slots, ploidy_contexts, region_plans)
@@ -2747,17 +2798,23 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     }
     let capture_raw_headers =
         config.write_store.is_some() && config.store_options.include_raw_headers;
-    let wants_stream = config.target_regions.is_none()
-        && config.io_config.mode != IoMode::Indexed
+    let wants_stream = config.io_config.mode != IoMode::Indexed
         && config.io_config.read_ahead_blocks != Some(0);
+    let keep_indexes = config.target_regions.is_some() || !wants_stream;
     let (cohort, mut use_stream, mut stream_fallback_reason) = if wants_stream {
-        let meta = load_cohort_metadata_full(&config.input_gvcfs, false, capture_raw_headers)?;
+        let meta =
+            load_cohort_metadata_full(&config.input_gvcfs, keep_indexes, capture_raw_headers)?;
         if meta.is_monotonically_ordered() {
-            trim_allocator_memory_startup();
+            if !keep_indexes {
+                trim_allocator_memory_startup();
+            }
             (meta, true, None)
         } else {
-            let full_meta =
-                load_cohort_metadata_full(&config.input_gvcfs, true, capture_raw_headers)?;
+            let full_meta = if keep_indexes {
+                meta
+            } else {
+                load_cohort_metadata_full(&config.input_gvcfs, true, capture_raw_headers)?
+            };
             (
                 full_meta,
                 false,
@@ -2772,6 +2829,25 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         )
     };
 
+    let active_contigs = cohort.active_contigs();
+    let mut sample_bounds: OptionalCohortStreamBounds = if use_stream {
+        match resolve_target_stream_bounds(
+            &cohort.samples,
+            &active_contigs,
+            config.window_size,
+            config.target_regions.as_ref(),
+        )? {
+            Ok(bounds) => bounds,
+            Err(reason) => {
+                use_stream = false;
+                stream_fallback_reason = Some(reason);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let num_threads = rayon::current_num_threads().max(1);
     let mut has_cached_fds = cohort.samples.iter().any(|s| s.file.is_some());
     let mut io_params = auto_stream_io_params_with_budget(
@@ -2784,10 +2860,14 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     );
     let mut cohort = if use_stream && io_params.read_ahead_blocks == 0 {
         use_stream = false;
+        sample_bounds = None;
         stream_fallback_reason =
             Some("stream read-ahead disabled or file handles uncached; falling back to indexed mode");
-        let full_meta =
-            load_cohort_metadata_full(&config.input_gvcfs, true, capture_raw_headers)?;
+        let full_meta = if keep_indexes {
+            cohort
+        } else {
+            load_cohort_metadata_full(&config.input_gvcfs, true, capture_raw_headers)?
+        };
         has_cached_fds = full_meta.samples.iter().any(|s| s.file.is_some());
         io_params = auto_stream_io_params_with_budget(
             full_meta.samples.len(),
@@ -2821,7 +2901,6 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         None
     };
 
-    let active_contigs = cohort.active_contigs();
     let macro_regions = plan_macro_regions_with_targets(
         &active_contigs,
         config.macro_region_size,
@@ -2923,12 +3002,14 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         } else {
             initial_readers
         };
-        let ring = RingPrefetcher::new_with_concurrency(
-            &cohort.samples,
+        let ring = spawn_sample_ring(
+            &mut cohort.samples,
             buf_cap,
             read_ahead_blocks,
             initial_readers,
             max_readers,
+            sample_bounds,
+            true,
         )?;
         (Some(ring), Some((initial_readers, max_readers)))
     } else {
@@ -4024,11 +4105,26 @@ fn run_store_merge_pipeline(
     let total_planned_windows: usize = batches.iter().map(|b| batch_window_count(b)).sum();
 
     let store_smap: Vec<(usize, usize)> = (0..num_store).map(|i| (i, i)).collect();
-    let wants_new_stream = !new_samples.is_empty()
-        && config.target_regions.is_none()
+    let mut wants_new_stream = !new_samples.is_empty()
         && config.io_config.mode != IoMode::Indexed
         && config.io_config.read_ahead_blocks != Some(0)
         && samples_are_monotonically_ordered(&new_samples, &contigs);
+    let new_sample_bounds: OptionalCohortStreamBounds = if wants_new_stream {
+        match resolve_target_stream_bounds(
+            &new_samples,
+            &active_contigs,
+            config.window_size,
+            config.target_regions.as_ref(),
+        )? {
+            Ok(bounds) => bounds,
+            Err(_) => {
+                wants_new_stream = false;
+                None
+            }
+        }
+    } else {
+        None
+    };
     let store_prefetch_depth = recommended_store_prefetch_depth(config.memory_budget_bytes);
     let ingest_threads = ingest_pool_thread_count(num_threads, total_samples, wants_new_stream);
     let ingest_pool = if batches.is_empty() {
@@ -4056,12 +4152,14 @@ fn run_store_merge_pipeline(
     );
     let new_ring = if wants_new_stream && new_io_params.read_ahead_blocks > 0 {
         let readers = num_threads.min(num_new).max(1);
-        Some(RingPrefetcher::new_with_concurrency(
-            &new_samples,
+        Some(spawn_sample_ring(
+            &mut new_samples,
             new_io_params.buf_cap,
             new_io_params.read_ahead_blocks,
             readers,
             readers,
+            new_sample_bounds,
+            false,
         )?)
     } else {
         None
@@ -4204,10 +4302,12 @@ fn run_store_merge_pipeline(
                     let mut read_bytes = 0u64;
                     let mut read_calls = 0usize;
                     let mut pread_ns = 0u64;
-                    for (r_idx, region) in batch_regions.iter().enumerate() {
-                        let slot_base = region_plans[r_idx].region_slot_base;
+                    let mut cur_slot_base = 0usize;
+                    for region in batch_regions.iter() {
+                        let slot_base = cur_slot_base;
                         let (sw, ew) = region.window_id_range();
                         let n_win = (ew - sw + 1) as usize;
+                        cur_slot_base += n_win;
                         let plan = store_reader_ref.plan_region_tiles(
                             region,
                             window_size,
@@ -4354,33 +4454,32 @@ fn run_store_merge_pipeline(
                                         .par_iter()
                                         .map(|sample| {
                                             let mut out_regions =
-                                                Vec::with_capacity(region_plans.len());
-                                            for (reg, rp) in
-                                                batch_regions.iter().zip(region_plans.iter())
-                                            {
-                                                let (sparse, _) = read_sample_sub_region_with_options(
-                                                    sample,
-                                                    rp.contig_name,
-                                                    rp.start,
-                                                    rp.end,
-                                                    rp.window_size,
-                                                    reg.target_intervals.as_deref(),
-                                                    new_buf_cap,
-                                                )?;
+                                                Vec::with_capacity(batch_regions.len());
+                                            let mut cur_slot_base = 0usize;
+                                            for reg in batch_regions.iter() {
+                                                let (sw, ew) = reg.window_id_range();
+                                                let n_win = (ew - sw + 1) as usize;
+                                                let (sparse, _) =
+                                                    read_sample_sub_region_with_options(
+                                                        sample,
+                                                        &reg.contig_name,
+                                                        reg.start,
+                                                        reg.end,
+                                                        reg.window_size,
+                                                        reg.target_intervals.as_deref(),
+                                                        new_buf_cap,
+                                                    )?;
                                                 for (_, buf) in &sparse {
                                                     ploidy_ref.validate_sample_window(
-                                                        rp.contig_name,
+                                                        &reg.contig_name,
                                                         &sample.sample_name,
                                                         buf,
                                                     )?;
                                                 }
                                                 if !sparse.is_empty() {
-                                                    out_regions.push((
-                                                        rp.region_slot_base,
-                                                        rp.region_start_win,
-                                                        sparse,
-                                                    ));
+                                                    out_regions.push((cur_slot_base, sw, sparse));
                                                 }
+                                                cur_slot_base += n_win;
                                             }
                                             Ok(out_regions)
                                         })
@@ -5170,11 +5269,26 @@ fn run_pvcf_update_pipeline(
         .map(|sw| AsyncStoreWriter::spawn(sw, store_writer_q_cap))
         .transpose()?;
 
-    let wants_new_stream = !new_samples.is_empty()
-        && config.target_regions.is_none()
+    let mut wants_new_stream = !new_samples.is_empty()
         && config.io_config.mode != IoMode::Indexed
         && config.io_config.read_ahead_blocks != Some(0)
         && samples_are_monotonically_ordered(&new_samples, &contigs);
+    let new_sample_bounds: OptionalCohortStreamBounds = if wants_new_stream {
+        match resolve_target_stream_bounds(
+            &new_samples,
+            &active_contigs,
+            config.window_size,
+            config.target_regions.as_ref(),
+        )? {
+            Ok(bounds) => bounds,
+            Err(_) => {
+                wants_new_stream = false;
+                None
+            }
+        }
+    } else {
+        None
+    };
     let new_has_cached_fds = new_samples.iter().any(|s| s.file.is_some());
     let new_io_params = auto_stream_io_params_with_budget(
         new_samples.len().max(1),
@@ -5186,12 +5300,14 @@ fn run_pvcf_update_pipeline(
     );
     let new_ring = if wants_new_stream && new_io_params.read_ahead_blocks > 0 {
         let readers = num_threads.min(new_samples.len()).max(1);
-        Some(RingPrefetcher::new_with_concurrency(
-            &new_samples,
+        Some(spawn_sample_ring(
+            &mut new_samples,
             new_io_params.buf_cap,
             new_io_params.read_ahead_blocks,
             readers,
             readers,
+            new_sample_bounds,
+            false,
         )?)
     } else {
         None
@@ -5300,6 +5416,9 @@ fn run_pvcf_update_pipeline(
             || read_pvcf_macro_region(&pvcf, region),
             || -> Result<Vec<Vec<(u32, PackedWindowBuffer)>>> {
                 if let (Some(ring), Some(streams)) = (new_ring.as_ref(), new_streams.as_mut()) {
+                    let Some((_, sub_start, sub_end)) = region.active_window_envelope() else {
+                        return Ok(vec![Vec::new(); new_samples.len()]);
+                    };
                     let target_rank = *new_contig_ranks
                         .get(region.contig_name.as_bytes())
                         .ok_or_else(|| {
@@ -5315,8 +5434,8 @@ fn run_pvcf_update_pipeline(
                                     &region.contig_name,
                                     target_rank,
                                     &new_contig_ranks,
-                                    region.start,
-                                    region.end,
+                                    sub_start,
+                                    sub_end,
                                     region.window_size,
                                 )
                                 .with_context(|| {
@@ -8824,6 +8943,167 @@ chr1\t501\t.\tA\t<*>\t0\t.\tEND=10000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
         })?;
         assert_eq!(stats.input_warnings.variant_only_samples, 0);
         assert_eq!(stats.input_warnings.variant_only_example, None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_contiguous_target_regions_stream_via_ring_and_disjoint_fallback() -> Result<()> {
+        let dir = tempdir()?;
+        let (s1, s2, s3) = (
+            dir.path().join("S1.g.vcf.gz"),
+            dir.path().join("S2.g.vcf.gz"),
+            dir.path().join("S3.g.vcf.gz"),
+        );
+        write_indexed_gvcf_from_str(
+            &s1,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=65536>
+##contig=<ID=chr2,length=32768>
+##contig=<ID=chr3,length=32768>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=4999\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr1\t5000\t.\tG\tA,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:32:16,16,0:0.5,0:600,0,560,630,590,990
+chr1\t5001\t.\tT\t<*>\t0\t.\tEND=20499\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr1\t20500\t.\tA\tG,<*>\t65.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:52:34:17,17,0:0.5,0:650,0,610,680,640,990
+chr1\t20501\t.\tC\t<*>\t0\t.\tEND=32766\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr1\t32767\t.\tACGTA\tA,<*>\t72.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0:0.5,0:720,0,680,750,710,990
+chr1\t32772\t.\tG\t<*>\t0\t.\tEND=65536\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr2\t1\t.\tN\t<*>\t0\t.\tEND=9999\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr2\t10000\t.\tC\tT,<*>\t58.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:32:16,16,0:0.5,0:580,0,540,610,570,990
+chr2\t10001\t.\tA\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
+chr3\t1\t.\tN\t<*>\t0\t.\tEND=9999\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,60,600
+chr3\t10000\t.\tG\tA,<*>\t62.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0:0.5,0:620,0,580,650,610,990
+chr3\t10001\t.\tT\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
+",
+        )?;
+        write_indexed_gvcf_from_str(
+            &s2,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=65536>
+##contig=<ID=chr2,length=32768>
+##contig=<ID=chr3,length=32768>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr1\t32769\t.\tT\tC,<*>\t90.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:900,120,0,900,120,900
+chr1\t32770\t.\tA\t<*>\t0\t.\tEND=65536\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
+chr3\t1\t.\tN\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
+",
+        )?;
+        write_indexed_gvcf_from_str(
+            &s3,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=65536>
+##contig=<ID=chr2,length=32768>
+##contig=<ID=chr3,length=32768>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS3
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=65536\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
+chr2\t1\t.\tN\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
+chr3\t1\t.\tN\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
+",
+        )?;
+
+        let all = vec![s1.clone(), s2.clone(), s3.clone()];
+        let idx_io = IoConfig {
+            mode: IoMode::Indexed,
+            read_buffer_kb: Some(4),
+            read_ahead_blocks: Some(0),
+            ..IoConfig::default()
+        };
+        let st_io = IoConfig {
+            mode: IoMode::Auto,
+            read_buffer_kb: Some(4),
+            read_ahead_blocks: Some(2),
+            ..IoConfig::default()
+        };
+        let read_vcf = |p: &Path| -> Result<Vec<u8>> {
+            let mut r = bgzf::io::Reader::new(File::open(p)?);
+            let mut out = Vec::new();
+            r.read_to_end(&mut out)?;
+            Ok(out)
+        };
+        let parse_t = |spec: &str| -> Result<TargetRegions> {
+            let mut t = TargetRegions::new();
+            t.add_region_str(spec)?;
+            Ok(t)
+        };
+
+        for (label, spec, expect_stream) in [
+            ("chr2", "chr2", true),
+            ("win", "chr1:20000-40000", true),
+            ("consec", "chr2,chr3", true),
+            ("disjoint", "chr1:1-10000,chr3:1-30000", false),
+        ] {
+            let targets = parse_t(spec)?;
+            let meta = load_cohort_metadata_full(&all, true, false)?;
+            assert_eq!(
+                plan_contiguous_stream_bounds(&meta.samples, &meta.active_contigs(), 16_384, &targets)?
+                    .is_some(),
+                expect_stream,
+                "case={label}"
+            );
+            let idx_out = dir.path().join(format!("{label}_idx.vcf.gz"));
+            let st_out = dir.path().join(format!("{label}_st.vcf.gz"));
+            let _ = run_merge_pipeline(&MergeConfig {
+                input_gvcfs: all.clone(),
+                output_vcf: idx_out.clone(),
+                target_regions: Some(targets.clone()),
+                macro_region_size: 32_768,
+                window_size: 16_384,
+                io_config: idx_io,
+                ..MergeConfig::default()
+            })?;
+            let st_stats = run_merge_pipeline(&MergeConfig {
+                input_gvcfs: all.clone(),
+                output_vcf: st_out.clone(),
+                target_regions: Some(targets),
+                macro_region_size: 32_768,
+                window_size: 16_384,
+                io_config: st_io,
+                ..MergeConfig::default()
+            })?;
+            assert_eq!(read_vcf(&st_out)?, read_vcf(&idx_out)?, "case={label}");
+            if expect_stream {
+                assert!(st_stats.total_pread_calls > 0, "case={label}");
+                assert!(st_stats.total_seeks <= 3, "case={label} seeks={}", st_stats.total_seeks);
+            }
+        }
+
+        // Verify --store and --pvcf incoming gVCF streaming parity on contiguous target window.
+        let win_targets = parse_t("chr1:20000-40000")?;
+        let base_store = dir.path().join("base.glst");
+        let base_pvcf = dir.path().join("base.vcf.gz");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: vec![s1],
+            output_vcf: base_pvcf.clone(),
+            write_store: Some(base_store.clone()),
+            macro_region_size: 32_768,
+            window_size: 16_384,
+            ..MergeConfig::default()
+        })?;
+        for (label, input_store, base_pvcf_opt) in [
+            ("store", Some(base_store), None),
+            ("pvcf", None, Some(base_pvcf)),
+        ] {
+            let idx_out = dir.path().join(format!("{label}_idx.vcf.gz"));
+            let st_out = dir.path().join(format!("{label}_st.vcf.gz"));
+            for (out, io_config) in [(&idx_out, idx_io), (&st_out, st_io)] {
+                run_merge_pipeline(&MergeConfig {
+                    input_gvcfs: vec![s2.clone(), s3.clone()],
+                    input_store: input_store.clone(),
+                    base_pvcf: base_pvcf_opt.clone(),
+                    output_vcf: out.clone(),
+                    target_regions: Some(win_targets.clone()),
+                    macro_region_size: 32_768,
+                    window_size: 16_384,
+                    io_config,
+                    ..MergeConfig::default()
+                })?;
+            }
+            assert_eq!(read_vcf(&st_out)?, read_vcf(&idx_out)?, "pipeline={label}");
+        }
         Ok(())
     }
 }
