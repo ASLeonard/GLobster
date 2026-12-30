@@ -2475,11 +2475,13 @@ impl RingPrefetcher {
                             };
                             if done {
                                 slot.eof = true;
+                                let waiting = slot.waiting_consumer;
+                                let watched = slot.batch_watched;
                                 shared.slot_done[idx].store(true, Ordering::Release);
-                                if slot.waiting_consumer {
+                                if waiting {
                                     shared.consumer_cvs[idx & (CONSUMER_CV_STRIPES - 1)].notify_all();
                                 }
-                                if sched.batch_waiters > 0 && slot.batch_watched {
+                                if sched.batch_waiters > 0 && watched {
                                     shared.batch_wait_cv.notify_all();
                                 }
                             } else {
