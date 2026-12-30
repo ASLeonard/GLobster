@@ -8957,7 +8957,7 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=9999\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,60,600
 chr3\t10000\t.\tG\tA,<*>\t62.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0:0.5,0:620,0,580,650,610,990
 chr3\t10001\t.\tT\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
 ",
-            pad_chr2(1, 2000, 11)
+            pad_chr2(1, 8000, 11)
         );
         let s3_vcf = format!(
             "\
@@ -8967,10 +8967,10 @@ chr3\t10001\t.\tT\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,4
 ##contig=<ID=chr3,length=32768>
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS3
 chr1\t1\t.\tN\t<*>\t0\t.\tEND=65536\tGT:DP:GQ:MIN_DP:PL\t0/0:34:50:30:0,65,650
-{}chr2\t2001\t.\tN\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
+{}chr2\t8001\t.\tN\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
 chr3\t1\t.\tN\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:35:50:30:0,70,700
 ",
-            pad_chr2(1, 2000, 97)
+            pad_chr2(1, 8000, 97)
         );
         write_indexed_gvcf_from_str(&s1, &s1_vcf)?;
         write_indexed_gvcf_from_str(
