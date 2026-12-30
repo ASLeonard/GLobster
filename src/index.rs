@@ -825,27 +825,31 @@ impl MacroRegion {
         Some(clipped)
     }
 
-    /// Returns `(first_win, sub_start, sub_end)` spanning the first through last target-overlapping
-    /// micro-windows in this macro-region (or the full macro-region when `target_intervals` is `None`).
-    pub(crate) fn active_window_envelope(&self) -> Option<(u32, u32, u32)> {
+    /// Returns contiguous window-aligned `(run_start_win, sub_start, sub_end)` sub-ranges within
+    /// this macro-region whose micro-windows overlap `target_intervals` (or the single full
+    /// `(start_win, self.start, self.end)` range when `target_intervals` is `None`).
+    pub(crate) fn active_window_sub_ranges(&self) -> Vec<(u32, u32, u32)> {
         let (start_win, end_win) = self.window_id_range();
         let Some(ref targets) = self.target_intervals else {
-            return Some((start_win, self.start, self.end));
+            return vec![(start_win, self.start, self.end)];
         };
-        let first_win = (start_win..=end_win).find(|&w| {
-            let (ws, we) = self.window_bounds(w);
-            overlaps_sorted_intervals(targets, ws, we)
-        })?;
-        let last_win = (first_win..=end_win)
-            .rev()
-            .find(|&w| {
-                let (ws, we) = self.window_bounds(w);
-                overlaps_sorted_intervals(targets, ws, we)
-            })
-            .unwrap_or(first_win);
-        let (sub_start, _) = self.window_bounds(first_win);
-        let (_, sub_end) = self.window_bounds(last_win);
-        Some((first_win, sub_start, sub_end))
+        let mut runs = Vec::new();
+        let mut cur_run: Option<(u32, u32, u32)> = None;
+        for win_id in start_win..=end_win {
+            let (ws, we) = self.window_bounds(win_id);
+            if overlaps_sorted_intervals(targets, ws, we) {
+                match &mut cur_run {
+                    Some((_, _, run_end)) => *run_end = we,
+                    None => cur_run = Some((win_id, ws, we)),
+                }
+            } else if let Some(done) = cur_run.take() {
+                runs.push(done);
+            }
+        }
+        if let Some(done) = cur_run {
+            runs.push(done);
+        }
+        runs
     }
 }
 
@@ -1182,6 +1186,43 @@ fn pread_once(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
             Err(e) => return Err(e),
         }
     }
+}
+
+#[cfg(unix)]
+fn pread_fill(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<usize> {
+    let mut total = 0usize;
+    while !buf.is_empty() {
+        match file.read_at(buf, offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                offset += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) if total > 0 => return Ok(total),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(not(unix))]
+fn read_fill(reader: &mut impl Read, mut buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0usize;
+    while !buf.is_empty() {
+        match reader.read(buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) if total > 0 => return Ok(total),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
 }
 
 #[inline]
@@ -1899,8 +1940,8 @@ enum PendingRecord {
 const CONSUMER_CV_STRIPES: usize = 64;
 const MIN_EWMA_BATCH_BYTES: usize = 16 * 1024;
 
-/// Per-sample contiguous BGZF stream envelope `[start_vpos, end_vpos)` and conservative
-/// compressed end offset `end_offset` for single-range `RingPrefetcher` target streaming.
+/// Per-sample BGZF stream span `[start_vpos, end_vpos)` and conservative compressed end offset
+/// `end_offset` for forward-only `RingPrefetcher` target streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SampleStreamBounds {
     pub start_vpos: VirtualPosition,
@@ -1908,83 +1949,79 @@ pub struct SampleStreamBounds {
     pub end_offset: u64,
 }
 
-/// If `targets` forms a single contiguous window-aligned stream across `active_contigs`
-/// (a single contiguous interval on one contig, or consecutive contigs without unselected
-/// active-contig or window gaps), computes each sample's `[start_vpos, end_vpos)` envelope
-/// in parallel. Returns `Ok(None)` when `targets` is disjoint so callers fall back to `Indexed`.
-pub fn plan_contiguous_stream_bounds(
+/// Plans sorted, disjoint, forward-only BGZF spans per sample across `macro_regions` (which are
+/// already ordered by cohort VCF contig and coordinate order), coalescing spans separated by at
+/// most `coalesce_gap_bytes` so nearby targets share sequential reads while distant gaps jump.
+pub fn plan_sample_stream_spans(
     samples: &[SampleDataset],
-    active_contigs: &[ContigInfo],
-    window_size: u32,
-    targets: &TargetRegions,
-) -> Result<Option<Vec<Option<SampleStreamBounds>>>> {
-    let mut matched: Vec<(usize, &str, u32, TargetInterval)> = Vec::new();
-    for (idx, contig) in active_contigs.iter().enumerate() {
-        let total_len = contig.length.unwrap_or(250_000_000).max(1);
-        let clipped = targets.clipped_intervals(&contig.name, 1, total_len);
-        if clipped.is_empty() {
-            continue;
-        }
-        let expanded = expand_target_intervals_to_windows(&clipped, 1, total_len, window_size);
-        if expanded.is_empty() {
-            continue;
-        }
-        if expanded.len() > 1 {
-            return Ok(None);
-        }
-        matched.push((idx, contig.name.as_str(), total_len, expanded[0]));
+    macro_regions: &[MacroRegion],
+    coalesce_gap_bytes: u64,
+) -> Result<Vec<Vec<SampleStreamBounds>>> {
+    if samples.is_empty() {
+        return Ok(Vec::new());
     }
-    if matched.is_empty() {
-        return Ok(Some(vec![None; samples.len()]));
-    }
-    if matched.len() > 1 {
-        for (k, &(idx, _, total_len, iv)) in matched.iter().enumerate() {
-            if k > 0 && idx != matched[k - 1].0 + 1 {
-                return Ok(None);
-            }
-            if k == 0 && iv.end < total_len {
-                return Ok(None);
-            }
-            if k > 0 && k + 1 < matched.len() && (iv.start > 1 || iv.end < total_len) {
-                return Ok(None);
-            }
-            if k + 1 == matched.len() && iv.start > 1 {
-                return Ok(None);
+    let mut query_plan: Vec<(&str, u32, u32)> = Vec::new();
+    for region in macro_regions {
+        for (_, sub_start, sub_end) in region.active_window_sub_ranges() {
+            if let Some(last) = query_plan.last_mut()
+                && last.0 == region.contig_name.as_str()
+                && sub_start <= last.2.saturating_add(TABIX_MIN_BIN_WIDTH)
+            {
+                last.2 = last.2.max(sub_end);
+            } else {
+                query_plan.push((region.contig_name.as_str(), sub_start, sub_end));
             }
         }
+    }
+    if query_plan.is_empty() {
+        return Ok(vec![Vec::new(); samples.len()]);
     }
 
-    let bounds = samples
+    samples
         .par_iter()
-        .map(|sample| -> Result<Option<SampleStreamBounds>> {
-            let mut min_start: Option<VirtualPosition> = None;
-            let mut max_end: Option<VirtualPosition> = None;
-            for &(_, contig_name, _, iv) in &matched {
-                for chunk in sample.index.query_chunks(contig_name, iv.start, iv.end)? {
+        .map(|sample| -> Result<Vec<SampleStreamBounds>> {
+            let mut spans: Vec<SampleStreamBounds> = Vec::new();
+            for &(contig_name, q_start, q_end) in &query_plan {
+                for chunk in sample.index.query_chunks(contig_name, q_start, q_end)? {
                     if chunk.start() >= chunk.end() {
                         continue;
                     }
-                    min_start = Some(min_start.map_or(chunk.start(), |c| c.min(chunk.start())));
-                    max_end = Some(max_end.map_or(chunk.end(), |c| c.max(chunk.end())));
+                    let (end_cpos, end_upos): (u64, u16) = chunk.end().into();
+                    let end_offset = if end_upos == 0 {
+                        end_cpos
+                    } else {
+                        end_cpos.saturating_add(FAST_BGZF_MAX_ISIZE as u64)
+                    };
+                    spans.push(SampleStreamBounds {
+                        start_vpos: chunk.start(),
+                        end_vpos: chunk.end(),
+                        end_offset,
+                    });
                 }
             }
-            let (Some(start_vpos), Some(end_vpos)) = (min_start, max_end) else {
-                return Ok(None);
-            };
-            let (end_cpos, end_upos): (u64, u16) = end_vpos.into();
-            let end_offset = if end_upos == 0 {
-                end_cpos
-            } else {
-                end_cpos.saturating_add(FAST_BGZF_MAX_ISIZE as u64)
-            };
-            Ok(Some(SampleStreamBounds {
-                start_vpos,
-                end_vpos,
-                end_offset,
-            }))
+            if spans.len() > 1 {
+                spans.sort_unstable_by_key(|s| {
+                    let (sc, _): (u64, u16) = s.start_vpos.into();
+                    (sc, s.start_vpos)
+                });
+                let mut write_idx = 0usize;
+                for read_idx in 1..spans.len() {
+                    let next = spans[read_idx];
+                    let (next_sc, _): (u64, u16) = next.start_vpos.into();
+                    let cur = &mut spans[write_idx];
+                    if next_sc <= cur.end_offset.saturating_add(coalesce_gap_bytes) {
+                        cur.end_vpos = cur.end_vpos.max(next.end_vpos);
+                        cur.end_offset = cur.end_offset.max(next.end_offset);
+                    } else {
+                        write_idx += 1;
+                        spans[write_idx] = next;
+                    }
+                }
+                spans.truncate(write_idx + 1);
+            }
+            Ok(spans)
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Some(bounds))
+        .collect()
 }
 
 struct ReadyBlock {
@@ -1995,12 +2032,14 @@ struct ReadyBlock {
 
 struct RingSlot {
     file: Option<Arc<File>>,
+    spans: Option<Arc<[SampleStreamBounds]>>,
+    cur_span_idx: usize,
+    cur_span_end: u64,
     ready: VecDeque<ReadyBlock>,
     ready_bytes: usize,
     cur_rem_bytes: usize,
     ewma_batch_bytes: usize,
     next_offset: u64,
-    end_offset: u64,
     last_dropped_offset: u64,
     heap_gen: u32,
     inflight: bool,
@@ -2125,7 +2164,7 @@ impl RingScheduler {
 
 struct RingPrefetcherShared {
     state: Mutex<RingScheduler>,
-    sample_bounds: Option<Vec<Option<SampleStreamBounds>>>,
+    sample_spans: Option<Vec<Arc<[SampleStreamBounds]>>>,
     slot_ready_bytes: Vec<AtomicUsize>,
     slot_done: Vec<AtomicBool>,
     reader_cv: Condvar,
@@ -2164,7 +2203,7 @@ impl RingPrefetcher {
         initial_readers: usize,
         max_readers: usize,
     ) -> Result<Self> {
-        Self::new_with_bounds(
+        Self::new_with_spans(
             samples,
             block_size,
             max_blocks_per_slot,
@@ -2174,21 +2213,23 @@ impl RingPrefetcher {
         )
     }
 
-    pub fn new_with_bounds(
+    pub fn new_with_spans(
         samples: &[SampleDataset],
         block_size: usize,
         max_blocks_per_slot: usize,
         initial_readers: usize,
         max_readers: usize,
-        sample_bounds: Option<&[Option<SampleStreamBounds>]>,
+        sample_spans: Option<&[Vec<SampleStreamBounds>]>,
     ) -> Result<Self> {
-        if let Some(bs) = sample_bounds {
+        if let Some(sp) = sample_spans {
             assert_eq!(
-                bs.len(),
+                sp.len(),
                 samples.len(),
-                "sample_bounds length must match samples"
+                "sample_spans length must match samples"
             );
         }
+        let shared_spans: Option<Vec<Arc<[SampleStreamBounds]>>> =
+            sample_spans.map(|all| all.iter().map(|v| Arc::from(v.as_slice())).collect());
         let block_size = block_size.max(4096);
         let max_blocks_per_slot = max_blocks_per_slot.max(1);
         let init_ewma_bytes = (block_size / 4).max(MIN_EWMA_BATCH_BYTES);
@@ -2198,27 +2239,33 @@ impl RingPrefetcher {
         let mut slots = Vec::with_capacity(samples.len());
         let mut slot_done = Vec::with_capacity(samples.len());
         for (i, s) in samples.iter().enumerate() {
-            let (start_offset, end_offset, initially_done) = match sample_bounds {
-                None => (0u64, u64::MAX, s.file.is_none()),
-                Some(bs) => match bs[i] {
-                    Some(b) if s.file.is_some() => {
-                        let (sc, _): (u64, u16) = b.start_vpos.into();
-                        (sc, b.end_offset, sc >= b.end_offset)
+            let (spans_arc, start_offset, cur_span_end, initially_done) =
+                match shared_spans.as_ref() {
+                    None => (None, 0u64, u64::MAX, s.file.is_none()),
+                    Some(all) => {
+                        let sp = Arc::clone(&all[i]);
+                        if s.file.is_none() || sp.is_empty() {
+                            (Some(sp), 0u64, 0u64, true)
+                        } else {
+                            let (sc, _): (u64, u16) = sp[0].start_vpos.into();
+                            let end_off = sp[0].end_offset;
+                            (Some(sp), sc, end_off, sc >= end_off)
+                        }
                     }
-                    _ => (0u64, 0u64, true),
-                },
-            };
+                };
             if !initially_done {
                 active_files += 1;
             }
             slots.push(RingSlot {
                 file: s.file.clone(),
+                spans: spans_arc,
+                cur_span_idx: 0,
+                cur_span_end,
                 ready: VecDeque::with_capacity(max_blocks_per_slot),
                 ready_bytes: 0,
                 cur_rem_bytes: 0,
                 ewma_batch_bytes: init_ewma_bytes,
                 next_offset: start_offset,
-                end_offset,
                 last_dropped_offset: start_offset,
                 heap_gen: 0,
                 inflight: false,
@@ -2276,7 +2323,7 @@ impl RingPrefetcher {
 
         let shared = Arc::new(RingPrefetcherShared {
             state: Mutex::new(scheduler),
-            sample_bounds: sample_bounds.map(<[Option<SampleStreamBounds>]>::to_vec),
+            sample_spans: shared_spans,
             slot_ready_bytes,
             slot_done,
             reader_cv: Condvar::new(),
@@ -2391,18 +2438,52 @@ impl RingPrefetcher {
                         let read_epoch = sched.limit_epoch;
                         let read_len = {
                             let slot = &sched.slots[idx];
-                            slot.end_offset
+                            let mut len = slot
+                                .cur_span_end
                                 .saturating_sub(slot.next_offset)
-                                .min(block_size as u64) as usize
+                                .min(block_size as u64) as usize;
+                            if let Some(ref spans) = slot.spans
+                                && let Some(b) = spans.get(slot.cur_span_idx)
+                            {
+                                let (end_cpos, end_upos): (u64, u16) = b.end_vpos.into();
+                                let next_end = slot.next_offset.saturating_add(len as u64);
+                                if end_upos > 0
+                                    && slot.next_offset < end_cpos
+                                    && next_end > end_cpos
+                                    && next_end < end_cpos.saturating_add(FAST_BGZF_HEADER_SIZE as u64)
+                                {
+                                    len = (end_cpos - slot.next_offset) as usize;
+                                }
+                            }
+                            len
                         };
                         if read_len == 0 {
-                            sched.slots[idx].eof = true;
-                            shared.slot_done[idx].store(true, Ordering::Release);
-                            if sched.slots[idx].waiting_consumer {
-                                shared.consumer_cvs[idx & (CONSUMER_CV_STRIPES - 1)].notify_all();
-                            }
-                            if sched.batch_waiters > 0 && sched.slots[idx].batch_watched {
-                                shared.batch_wait_cv.notify_all();
+                            let slot = &mut sched.slots[idx];
+                            let done = if let Some(spans) = slot.spans.as_deref() {
+                                slot.cur_span_idx += 1;
+                                if let Some(next_b) = spans.get(slot.cur_span_idx) {
+                                    let (sc, _): (u64, u16) = next_b.start_vpos.into();
+                                    slot.next_offset = sc;
+                                    slot.cur_span_end = next_b.end_offset;
+                                    slot.last_dropped_offset = sc;
+                                    false
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            };
+                            if done {
+                                slot.eof = true;
+                                shared.slot_done[idx].store(true, Ordering::Release);
+                                if slot.waiting_consumer {
+                                    shared.consumer_cvs[idx & (CONSUMER_CV_STRIPES - 1)].notify_all();
+                                }
+                                if sched.batch_waiters > 0 && slot.batch_watched {
+                                    shared.batch_wait_cv.notify_all();
+                                }
+                            } else {
+                                sched.enqueue_eligible(idx);
                             }
                             continue;
                         }
@@ -2436,12 +2517,12 @@ impl RingPrefetcher {
 
             let t_io = Instant::now();
             #[cfg(unix)]
-            let read_res = pread_once(&file, &mut buf[..read_len], offset);
+            let read_res = pread_fill(&file, &mut buf[..read_len], offset);
             #[cfg(not(unix))]
             let read_res = {
                 let mut f = &*file;
                 f.seek(SeekFrom::Start(offset))
-                    .and_then(|_| f.read(&mut buf[..read_len]))
+                    .and_then(|_| read_fill(&mut f, &mut buf[..read_len]))
             };
             let pread_ns = t_io.elapsed().as_nanos() as u64;
             if let Ok(n) = &read_res {
@@ -2472,24 +2553,62 @@ impl RingPrefetcher {
                     shared.slot_done[slot_idx].store(true, Ordering::Release);
                     sched.recycle_buf(buf);
                 }
-                Ok(n) => {
-                    if read_epoch == sched.limit_epoch {
-                        sched.epoch_pread_calls += 1;
-                        sched.epoch_pread_bytes += n as u64;
-                        sched.epoch_pread_ns += pread_ns;
+                Ok(mut n) => {
+                    let slot = &mut sched.slots[slot_idx];
+                    if let Some(spans) = slot.spans.as_deref()
+                        && let Some(b) = spans.get(slot.cur_span_idx)
+                    {
+                        let (end_cpos, end_upos): (u64, u16) = b.end_vpos.into();
+                        if end_upos > 0 && offset <= end_cpos {
+                            let read_end = offset + (n as u64);
+                            if read_end >= end_cpos + (FAST_BGZF_HEADER_SIZE as u64) {
+                                let hdr_off = (end_cpos - offset) as usize;
+                                if is_valid_bgzf_header(
+                                    &buf[hdr_off..hdr_off + FAST_BGZF_HEADER_SIZE],
+                                ) {
+                                    let bsize =
+                                        u16::from_le_bytes([buf[hdr_off + 16], buf[hdr_off + 17]]);
+                                    let exact_end = end_cpos + u64::from(bsize) + 1;
+                                    slot.cur_span_end = exact_end;
+                                    if read_end > exact_end {
+                                        n = (exact_end - offset) as usize;
+                                    }
+                                }
+                            } else if offset < end_cpos && read_end > end_cpos {
+                                n = (end_cpos - offset) as usize;
+                            }
+                        }
                     }
-                    sched.slots[slot_idx].next_offset += n as u64;
-                    if sched.slots[slot_idx].next_offset >= sched.slots[slot_idx].end_offset {
-                        sched.slots[slot_idx].eof = true;
-                        shared.slot_done[slot_idx].store(true, Ordering::Release);
-                    }
-                    sched.slots[slot_idx].ready_bytes += n;
-                    sched.slots[slot_idx].ready.push_back(ReadyBlock {
+                    slot.next_offset += n as u64;
+                    slot.ready_bytes += n;
+                    slot.ready.push_back(ReadyBlock {
                         buf,
                         len: n,
                         pread_ns,
                     });
                     shared.slot_ready_bytes[slot_idx].fetch_add(n, Ordering::Release);
+                    if slot.next_offset >= slot.cur_span_end {
+                        if let Some(spans) = slot.spans.as_deref() {
+                            slot.cur_span_idx += 1;
+                            if let Some(next_b) = spans.get(slot.cur_span_idx) {
+                                let (sc, _): (u64, u16) = next_b.start_vpos.into();
+                                slot.next_offset = sc;
+                                slot.cur_span_end = next_b.end_offset;
+                                slot.last_dropped_offset = sc;
+                            } else {
+                                slot.eof = true;
+                                shared.slot_done[slot_idx].store(true, Ordering::Release);
+                            }
+                        } else {
+                            slot.eof = true;
+                            shared.slot_done[slot_idx].store(true, Ordering::Release);
+                        }
+                    }
+                    if read_epoch == sched.limit_epoch {
+                        sched.epoch_pread_calls += 1;
+                        sched.epoch_pread_bytes += n as u64;
+                        sched.epoch_pread_ns += pread_ns;
+                    }
                 }
                 Err(e) => {
                     sched.slots[slot_idx].error = Some(e);
@@ -2639,15 +2758,18 @@ impl RingPrefetcher {
     }
 
     #[inline]
-    pub(crate) fn sample_bounds(&self, sample_idx: usize) -> Option<Option<SampleStreamBounds>> {
-        self.shared.sample_bounds.as_ref().map(|v| v[sample_idx])
+    pub(crate) fn sample_spans(&self, sample_idx: usize) -> Option<Arc<[SampleStreamBounds]>> {
+        self.shared
+            .sample_spans
+            .as_ref()
+            .map(|v| Arc::clone(&v[sample_idx]))
     }
 
     fn open_sample(&self, sample_idx: usize) -> RingSampleReader {
-        let initial_seeks = match self.sample_bounds(sample_idx) {
-            Some(Some(b)) => {
-                let (sc, _): (u64, u16) = b.start_vpos.into();
-                u64::from(sc > 0)
+        let initial_seeks = match self.sample_spans(sample_idx) {
+            Some(sp) if !sp.is_empty() => {
+                let (sc0, _): (u64, u16) = sp[0].start_vpos.into();
+                u64::from(sc0 > 0) + (sp.len().saturating_sub(1) as u64)
             }
             _ => 0,
         };
@@ -2975,8 +3097,7 @@ pub(crate) struct FastBgzfReader<R> {
     uncompressed_len: usize,
     block_cpos: u64,
     next_cpos: u64,
-    skip_initial_upos: u16,
-    end_vpos: Option<VirtualPosition>,
+    spans: Option<(Arc<[SampleStreamBounds]>, usize)>,
 }
 
 impl<R: BufferedByteSource> FastBgzfReader<R> {
@@ -2989,17 +3110,12 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
             uncompressed_len: 0,
             block_cpos: 0,
             next_cpos: 0,
-            skip_initial_upos: 0,
-            end_vpos: None,
+            spans: None,
         }
     }
 
-    pub(crate) fn with_bounds(
-        inner: R,
-        start_vpos: VirtualPosition,
-        end_vpos: VirtualPosition,
-    ) -> Self {
-        let (start_cpos, start_upos): (u64, u16) = start_vpos.into();
+    pub(crate) fn with_spans(inner: R, spans: Arc<[SampleStreamBounds]>) -> Self {
+        let (start_cpos, _): (u64, u16) = spans[0].start_vpos.into();
         Self {
             inner,
             frame_buf: Vec::with_capacity(65_536),
@@ -3008,8 +3124,7 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
             uncompressed_len: 0,
             block_cpos: start_cpos,
             next_cpos: start_cpos,
-            skip_initial_upos: start_upos,
-            end_vpos: Some(end_vpos),
+            spans: Some((spans, 0)),
         }
     }
 
@@ -3036,9 +3151,21 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
 
     fn read_next_nonempty_block(&mut self) -> io::Result<usize> {
         loop {
-            if let Some(end_vp) = self.end_vpos {
-                let (end_cpos, end_upos): (u64, u16) = end_vp.into();
-                if self.next_cpos > end_cpos || (self.next_cpos == end_cpos && end_upos == 0) {
+            if let Some((ref spans, ref mut idx)) = self.spans {
+                while *idx < spans.len() {
+                    let (end_cpos, end_upos): (u64, u16) = spans[*idx].end_vpos.into();
+                    if self.next_cpos > end_cpos || (self.next_cpos == end_cpos && end_upos == 0) {
+                        *idx += 1;
+                        if let Some(next_b) = spans.get(*idx) {
+                            let (sc, _): (u64, u16) = next_b.start_vpos.into();
+                            self.block_cpos = sc;
+                            self.next_cpos = sc;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if *idx >= spans.len() {
                     self.block_cpos = self.next_cpos;
                     self.uncompressed_pos = 0;
                     self.uncompressed_len = 0;
@@ -3115,14 +3242,19 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
 
             self.block_cpos = self.next_cpos;
             self.next_cpos += block_size as u64;
-            let mut end_len = isize;
-            if let Some(end_vp) = self.end_vpos {
-                let (end_cpos, end_upos): (u64, u16) = end_vp.into();
+            let (mut start_pos, mut end_len) = (0usize, isize);
+            if let Some((ref spans, idx)) = self.spans {
+                let b = spans[idx];
+                let (start_cpos, start_upos): (u64, u16) = b.start_vpos.into();
+                let (end_cpos, end_upos): (u64, u16) = b.end_vpos.into();
+                if self.block_cpos == start_cpos {
+                    start_pos = usize::from(start_upos);
+                }
                 if self.block_cpos == end_cpos && end_upos > 0 {
                     end_len = end_len.min(usize::from(end_upos));
                 }
             }
-            let start_pos = usize::from(std::mem::take(&mut self.skip_initial_upos)).min(end_len);
+            start_pos = start_pos.min(end_len);
             self.uncompressed_pos = start_pos;
             self.uncompressed_len = end_len;
             if start_pos < end_len {
@@ -3163,8 +3295,7 @@ impl<R: BufferedByteSource> FastBgzfReader<R> {
         self.next_cpos = cpos;
         self.uncompressed_pos = 0;
         self.uncompressed_len = 0;
-        self.skip_initial_upos = 0;
-        self.end_vpos = None;
+        self.spans = None;
 
         if let Err(e) = self.read_next_nonempty_block() {
             self.block_cpos = cpos;
@@ -3611,15 +3742,13 @@ impl<'a> SampleStreamState<'a> {
                 return Ok((packer.into_non_empty_windows(), IoCounters::default()));
             }
             StreamReader::Unopened => {
-                let reader = match self.ring.sample_bounds(self.sample_idx) {
-                    Some(Some(b)) => FastBgzfReader::with_bounds(
-                        self.ring.open_sample(self.sample_idx),
-                        b.start_vpos,
-                        b.end_vpos,
-                    ),
-                    Some(None) => {
+                let reader = match self.ring.sample_spans(self.sample_idx) {
+                    Some(sp) if sp.is_empty() => {
                         self.reader = StreamReader::Eof;
                         return Ok((packer.into_non_empty_windows(), IoCounters::default()));
+                    }
+                    Some(sp) => {
+                        FastBgzfReader::with_spans(self.ring.open_sample(self.sample_idx), sp)
                     }
                     None => FastBgzfReader::new(self.ring.open_sample(self.sample_idx)),
                 };
@@ -4157,7 +4286,9 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
             cur_rem_bytes: 0,
             ewma_batch_bytes: 64 * 1024,
             next_offset: 0,
-            end_offset: u64::MAX,
+            spans: None,
+            cur_span_idx: 0,
+            cur_span_end: u64::MAX,
             last_dropped_offset: 0,
             heap_gen: 0,
             inflight: false,
@@ -4229,7 +4360,9 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
             cur_rem_bytes: 512 * 1024,
             ewma_batch_bytes: 64 * 1024,
             next_offset: 0,
-            end_offset: u64::MAX,
+            spans: None,
+            cur_span_idx: 0,
+            cur_span_end: u64::MAX,
             last_dropped_offset: 0,
             heap_gen: 0,
             inflight: false,
@@ -4255,7 +4388,9 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
             cur_rem_bytes: 0,
             ewma_batch_bytes: 1024 * 1024,
             next_offset: 1024 * 1024,
-            end_offset: u64::MAX,
+            spans: None,
+            cur_span_idx: 0,
+            cur_span_end: u64::MAX,
             last_dropped_offset: 0,
             heap_gen: 0,
             inflight: false,

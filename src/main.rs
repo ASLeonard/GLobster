@@ -225,7 +225,7 @@ struct Cli {
     #[arg(short = 'v', long = "verbose")]
     verbose: bool,
 
-    /// Input reading strategy: `auto` (ring stream for whole-genome and contiguous --regions if monotonic, else indexed), `stream`, or `indexed`.
+    /// Input reading strategy: `auto` (ring stream in VCF order for whole-genome and --regions if monotonic, else warn + indexed), `stream`, or `indexed`.
     #[arg(long = "io-mode", value_enum, default_value_t = CliIoMode::Auto)]
     io_mode: CliIoMode,
 
