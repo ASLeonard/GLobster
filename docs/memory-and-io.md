@@ -9,7 +9,7 @@ GLobster is designed to saturate modern multi-core CPUs and parallel cluster fil
 1. **Startup Index Planning (`--file-list` / `.tbi` / `.csi`):**
    - Loads every sample's Tabix/CSI index once up front, coalesces contiguous virtual-offset spans, skips contigs with zero indexed chunks across the cohort, and partitions active contigs into **Macro-Regions** (`33,554,432 bp` default) subdivided into self-contained **Micro-Windows** (`131,072 bp` default).
 2. **Stage 1 — Parallel Ingest, BGZF Decode & Single-Pass Parsing:**
-   - Decodes input BGZF blocks via `sirocco`, parses DeepVariant reference blocks and variants in a single-pass hot/cold SWAR parser, clamps boundary-crossing `<*>` reference blocks and spanning deletions into compact 28-byte `#[repr(C)]` `RefBlock` / `VariantRecord` `PackedWindowBuffer`s, and prefetches the next batch concurrently.
+   - Decodes input BGZF blocks via `sirocco`, parses DeepVariant reference blocks and variants in a single-pass hot/cold SWAR parser, clamps boundary-crossing `<*>` reference blocks and spanning deletions into compact 28-byte `#[repr(C)]` `RefBlock` and 64-byte single-cache-line `VariantRecord` `PackedWindowBuffer`s, and prefetches the next batch concurrently.
 3. **Stage 2 — Genotype Projection & Columnar Encoding:**
    - Unifies alleles per window, projects `<*>` `PL` vectors into the cohort allele space, runs a two-pointer forward sweep into SIMD-friendly **Struct-of-Arrays (`SampleColumns`)** storage, and compresses site slices directly into BGZF blocks with `sirocco` (`--compression-level 4` default, `0..=9`).
 4. **Stage 3 — Decoupled Async Writer & On-the-Fly Indexer:**
