@@ -9348,8 +9348,8 @@ chr1\t67108870\t.\tG\t<*>\t0\t.\tEND=67108880\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:
         })?;
         assert_eq!(read_vcf(&s_st_out)?, read_vcf(&s_idx_out)?);
         assert_eq!(
-            s_st_stats.total_seeks, 2,
-            "expected 1 seek per sample (no phantom post-target seeks), got {}",
+            s_st_stats.total_seeks, 0,
+            "expected 0 seeks (single span starting at byte 0 per sample, no phantom post-target seeks), got {}",
             s_st_stats.total_seeks
         );
         assert!(
@@ -9360,6 +9360,19 @@ chr1\t67108870\t.\tG\t<*>\t0\t.\tEND=67108880\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:
 
         // 2. Two-slice query under 4 MiB read buffer: > 256 KiB compressed gap stays disjoint.
         let t_two = parse_t("chr1:1-10000,chr1:67108860-67108870")?;
+        let m_regions = plan_macro_regions_with_targets(
+            &meta.active_contigs(),
+            131_072,
+            16_384,
+            Some(&t_two),
+        );
+        let m_spans = plan_sample_stream_spans(&meta.samples, &m_regions, 256 * 1024)?;
+        assert_eq!(
+            m_spans[0].len(),
+            2,
+            "expected 2 disjoint spans under 256 KiB coalesce cap, got {:?}",
+            m_spans[0]
+        );
         let m_idx_out = dir.path().join("two_idx.vcf.gz");
         let m_st_out = dir.path().join("two_st.vcf.gz");
         run_merge_pipeline(&MergeConfig {
@@ -9385,9 +9398,9 @@ chr1\t67108870\t.\tG\t<*>\t0\t.\tEND=67108880\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:
         let m_st_text = std::str::from_utf8(&m_st_bytes)?;
         assert!(m_st_text.contains("chr1\t5000\t"));
         assert!(m_st_text.contains("chr1\t67108860\t"));
-        assert!(
-            m_st_stats.total_seeks >= 4,
-            "expected >= 4 seeks (2 disjoint spans per sample under 256 KiB coalesce cap), got {}",
+        assert_eq!(
+            m_st_stats.total_seeks, 2,
+            "expected 2 seeks (1 inter-span jump per sample starting at byte 0 under 256 KiB coalesce cap), got {}",
             m_st_stats.total_seeks
         );
         Ok(())
