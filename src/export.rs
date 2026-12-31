@@ -2,8 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -11,11 +9,13 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail};
 use noodles::bgzf;
 use rayon::prelude::*;
-use smallvec::SmallVec;
 
-use crate::index::{ContigInfo, SampleCallerProvenance, TargetRegions, plan_macro_regions_with_targets};
+use crate::index::{
+    ContigInfo, SampleCallerProvenance, TargetRegions, plan_macro_regions_with_targets, pread_exact,
+};
 use crate::schema::{
-    AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock, VariantRecord,
+    AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer, RefBlock,
+    VariantRecord,
 };
 use crate::store::StoreReader;
 use crate::writer::{
@@ -230,7 +230,7 @@ impl IndexedFasta {
         let mut raw = vec![0u8; raw_len];
         match &self.backend {
             FastaBackend::Plain(file) => {
-                read_plain_exact(file, byte_start, &mut raw).with_context(|| {
+                pread_exact(file, byte_start, &mut raw).with_context(|| {
                     format!("failed reading FASTA region {contig}:{s1}-{e1}")
                 })?;
             }
@@ -265,31 +265,6 @@ impl IndexedFasta {
         }
         Ok(raw)
     }
-}
-
-#[cfg(unix)]
-fn read_plain_exact(file: &File, offset: u64, mut buf: &mut [u8]) -> Result<()> {
-    let mut cur = offset;
-    while !buf.is_empty() {
-        match file.read_at(buf, cur) {
-            Ok(0) => bail!("unexpected EOF reading FASTA at offset {cur}"),
-            Ok(n) => {
-                cur += n as u64;
-                buf = &mut buf[n..];
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn read_plain_exact(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
-    let mut cloned = file.try_clone()?;
-    cloned.seek(SeekFrom::Start(offset))?;
-    cloned.read_exact(buf)?;
-    Ok(())
 }
 
 /// Reference-block FORMAT layout preserved from the sample's original DeepVariant gVCF header.
@@ -551,9 +526,9 @@ pub fn format_variant_record_line(
     out.push(b'\t');
     out.extend_from_slice(itoa_buf.format(v.pos).as_bytes());
     out.extend_from_slice(b"\t.\t");
-    out.extend_from_slice(&v.ref_allele);
+    out.extend_from_slice(v.ref_bytes());
     out.push(b'\t');
-    for alt in &v.alt_alleles {
+    for alt in v.iter_alts() {
         out.extend_from_slice(alt);
         out.push(b',');
     }
@@ -563,7 +538,7 @@ pub fn format_variant_record_line(
     out.extend_from_slice(v.filter.as_bytes());
     out.extend_from_slice(b"\t.\t");
 
-    match (v.min_dp.is_some(), v.ps.is_some()) {
+    match (v.min_dp().is_some(), v.ps().is_some()) {
         (false, false) => out.extend_from_slice(b"GT:GQ:DP:AD:VAF:PL\t"),
         (false, true) => out.extend_from_slice(b"GT:GQ:DP:AD:VAF:PS:PL\t"),
         (true, false) => out.extend_from_slice(b"GT:GQ:DP:MIN_DP:AD:VAF:PL\t"),
@@ -573,7 +548,7 @@ pub fn format_variant_record_line(
     // GT
     write_gt_allele(v.gt[0], itoa_buf, out);
     if !v.is_haploid() {
-        out.push(if v.phased { b'|' } else { b'/' });
+        out.push(if v.phased() { b'|' } else { b'/' });
         write_gt_allele(v.gt[1], itoa_buf, out);
     }
 
@@ -586,17 +561,17 @@ pub fn format_variant_record_line(
     out.extend_from_slice(itoa_buf.format(v.dp).as_bytes());
 
     // Optional MIN_DP
-    if let Some(mdp) = v.min_dp {
+    if let Some(mdp) = v.min_dp() {
         out.push(b':');
         out.extend_from_slice(itoa_buf.format(mdp).as_bytes());
     }
 
     // AD
     out.push(b':');
-    if v.ad.is_empty() {
+    if v.ad().is_empty() {
         out.push(b'.');
     } else {
-        for (i, &ad) in v.ad.iter().enumerate() {
+        for (i, &ad) in v.ad().iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
@@ -606,10 +581,10 @@ pub fn format_variant_record_line(
 
     // VAF
     out.push(b':');
-    if v.vaf.is_empty() {
+    if v.vaf().is_empty() {
         out.push(b'.');
     } else {
-        for (i, &vaf) in v.vaf.iter().enumerate() {
+        for (i, &vaf) in v.vaf().iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
@@ -618,17 +593,17 @@ pub fn format_variant_record_line(
     }
 
     // Optional PS (placed before PL to match DeepVariant canonical FORMAT)
-    if let Some(ps) = v.ps {
+    if let Some(ps) = v.ps() {
         out.push(b':');
         out.extend_from_slice(itoa_buf.format(ps).as_bytes());
     }
 
     // PL
     out.push(b':');
-    if v.pl.is_empty() {
+    if v.pl().is_empty() {
         out.push(b'.');
     } else {
-        for (i, &pl) in v.pl.iter().enumerate() {
+        for (i, &pl) in v.pl().iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
@@ -638,7 +613,7 @@ pub fn format_variant_record_line(
     out.push(b'\n');
 }
 
-type SpanningVariantKey = (u32, AlleleBytes, SmallVec<[AlleleBytes; 1]>);
+type SpanningVariantKey = (u32, AlleleBytes, CompactSlice<AlleleBytes, 1>);
 
 #[derive(Debug, Default)]
 struct SampleContigState {
@@ -649,9 +624,12 @@ struct SampleContigState {
 impl SampleContigState {
     #[inline]
     fn contains_spanning(&self, v: &VariantRecord) -> bool {
-        self.active_spanning
-            .iter()
-            .any(|(p, r, a)| *p == v.pos && *r == v.ref_allele && *a == v.alt_alleles)
+        self.active_spanning.iter().any(|(p, r, a)| {
+            *p == v.pos
+                && r.as_slice() == v.ref_bytes()
+                && a.len() == v.alt_count()
+                && a.iter().map(AlleleBytes::as_slice).eq(v.iter_alts())
+        })
     }
 
     #[inline]
@@ -659,8 +637,9 @@ impl SampleContigState {
         self.active_spanning
             .retain(|(p, r, _)| p.saturating_add((r.len() as u32).saturating_sub(1)) >= tile_start);
         if !self.contains_spanning(v) {
+            let alts = CompactSlice::from_iter(v.iter_alts().map(AlleleBytes::from_bytes));
             self.active_spanning
-                .push((v.pos, v.ref_allele.clone(), v.alt_alleles.clone()));
+                .push((v.pos, AlleleBytes::from_bytes(v.ref_bytes()), alts));
         }
     }
 }
@@ -1621,22 +1600,7 @@ mod tests {
         let mut ryu_buf = ryu::Buffer::new();
         let mut out = Vec::new();
 
-        let rec = VariantRecord {
-            pos: 1000,
-            qual: 55.25,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 48,
-            dp: 30,
-            min_dp: Some(25),
-            ad: SmallVec::from_slice(&[15, 15, 0]),
-            vaf: SmallVec::from_slice(&[0.5, 0.0]),
-            pl: SmallVec::from_slice(&[500, 0, 480, 550, 520, 990]),
-            ps: Some(900),
-        };
+        let rec = VariantRecord::from_parts(1000, 55.25, FilterStatus::Pass, AlleleBytes::from_slice(b"A"), crate::compact_slice![AlleleBytes::from_slice(b"G")], CompactSlice::from_slice(&[15, 15, 0]), CompactSlice::from_slice(&[0.5, 0.0]), CompactSlice::from_slice(&[500, 0, 480, 550, 520, 990]), [GenotypeAllele::allele(0), GenotypeAllele::allele(1)], true, 48, 30, Some(25), Some(900));
         format_variant_record_line("chr1", &rec, &mut itoa_buf, &mut ryu_buf, &mut out);
         assert_eq!(
             String::from_utf8(out).unwrap(),
@@ -1656,22 +1620,22 @@ mod tests {
         let fasta = IndexedFasta::open(&fa_path)?;
 
         let rb_t0 = RefBlock::new_full(1, 5, 30, 25, 60, 600, 50, 0, FilterStatus::Pass, None);
-        let del_span = VariantRecord {
-            pos: 6,
-            qual: 60.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"CGTACTTT"), // 6..=13 spans tile 0->1
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"C")],
-            gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 50,
-            dp: 30,
-            min_dp: None,
-            ad: SmallVec::from_slice(&[15, 15, 0]),
-            vaf: SmallVec::from_slice(&[0.5, 0.0]),
-            pl: SmallVec::from_slice(&[500, 0, 480, 550, 520, 990]),
-            ps: None,
-        };
+        let del_span = VariantRecord::from_parts(
+            6,
+            60.0,
+            FilterStatus::Pass,
+            AlleleBytes::from_slice(b"CGTACTTT"), // 6..=13 spans tile 0->1
+            crate::compact_slice![AlleleBytes::from_slice(b"C")],
+            CompactSlice::from_slice(&[15, 15, 0]),
+            CompactSlice::from_slice(&[0.5, 0.0]),
+            CompactSlice::from_slice(&[500, 0, 480, 550, 520, 990]),
+            [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
+            false,
+            50,
+            30,
+            None,
+            None,
+        );
         let rb_t0_tail = RefBlock::new_full(9, 10, 30, 25, 60, 600, 50, 0, FilterStatus::Pass, None);
         let rb_t1_head = RefBlock::new_full(11, 20, 30, 25, 60, 600, 50, 0, FilterStatus::Pass, None);
 
@@ -1786,22 +1750,7 @@ mod tests {
     #[test]
     fn test_compute_tile_ref_fetch_span() {
         let mut empty_buf = PackedWindowBuffer::new();
-        empty_buf.variants.push(VariantRecord {
-            pos: 500,
-            qual: 30.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 30,
-            dp: 20,
-            min_dp: None,
-            ad: SmallVec::from_slice(&[10, 10, 0]),
-            vaf: SmallVec::from_slice(&[0.5, 0.0]),
-            pl: SmallVec::from_slice(&[300, 0, 290, 350, 340, 900]),
-            ps: None,
-        });
+        empty_buf.variants.push(VariantRecord::from_parts(500, 30.0, FilterStatus::Pass, AlleleBytes::from_slice(b"A"), crate::compact_slice![AlleleBytes::from_slice(b"G")], CompactSlice::from_slice(&[10, 10, 0]), CompactSlice::from_slice(&[0.5, 0.0]), CompactSlice::from_slice(&[300, 0, 290, 350, 340, 900]), [GenotypeAllele::allele(0), GenotypeAllele::allele(1)], false, 30, 20, None, None));
         let tiles_var_only = vec![(0, vec![empty_buf])];
         assert_eq!(compute_tile_ref_fetch_span(&tiles_var_only, 1, 1000), None);
 

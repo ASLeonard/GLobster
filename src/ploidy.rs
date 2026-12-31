@@ -430,10 +430,10 @@ impl ContigPloidyContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compact_slice;
     use crate::schema::{
         AlleleBytes, FilterStatus, GenotypeAllele, REF_FLAG_HAPLOID, RefBlock, VariantRecord,
     };
-    use smallvec::smallvec;
     use std::fs;
     use tempfile::tempdir;
 
@@ -521,27 +521,8 @@ HG005,unknown
         cfg.set_sample_sex("MALE_1", SampleSex::Male);
         cfg.set_sample_sex("FEMALE_1", SampleSex::Female);
 
-        let het_diploid_var = VariantRecord {
-            pos: 5_000_000,
-            qual: 50.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 40,
-            dp: 20,
-            min_dp: None,
-            ad: smallvec![10, 10, 0],
-            vaf: smallvec![0.5, 0.0],
-            pl: smallvec![400, 0, 400, 450, 450, 900],
-            ps: None,
-        };
-        let hom_diploid_var = VariantRecord {
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
-            pl: smallvec![52, 99, 0, 990, 990, 990],
-            ..het_diploid_var.clone()
-        };
+        let het_diploid_var = VariantRecord::from_parts(5_000_000, 50.0, FilterStatus::Pass, AlleleBytes::from_slice(b"A"), compact_slice![AlleleBytes::from_slice(b"G")], compact_slice![10, 10, 0], compact_slice![0.5, 0.0], compact_slice![400, 0, 400, 450, 450, 900], [GenotypeAllele::REF, GenotypeAllele::allele(1)], false, 40, 20, None, None);
+        let hom_diploid_var = VariantRecord::from_parts(5_000_000, 50.0, FilterStatus::Pass, AlleleBytes::from_slice(b"A"), compact_slice![AlleleBytes::from_slice(b"G")], compact_slice![10, 10, 0], compact_slice![0.5, 0.0], compact_slice![52, 99, 0, 990, 990, 990], [GenotypeAllele::allele(1), GenotypeAllele::allele(1)], false, 40, 20, None, None);
         let missing_diploid_var = VariantRecord {
             gt: [GenotypeAllele::MISSING, GenotypeAllele::MISSING],
             ..het_diploid_var.clone()
@@ -550,20 +531,8 @@ HG005,unknown
             gt: [GenotypeAllele::REF, GenotypeAllele::MISSING],
             ..het_diploid_var.clone()
         };
-        let multiallelic_het_var = VariantRecord {
-            alt_alleles: smallvec![
-                AlleleBytes::from_slice(b"G"),
-                AlleleBytes::from_slice(b"T")
-            ],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
-            pl: smallvec![400, 350, 400, 350, 0, 400, 990, 990, 990, 990],
-            ..het_diploid_var.clone()
-        };
-        let haploid_var = VariantRecord {
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
-            pl: smallvec![400, 0, 900],
-            ..het_diploid_var.clone()
-        };
+        let multiallelic_het_var = VariantRecord::from_parts(5_000_000, 50.0, FilterStatus::Pass, AlleleBytes::from_slice(b"A"), compact_slice![AlleleBytes::from_slice(b"G"), AlleleBytes::from_slice(b"T")], compact_slice![10, 10, 0], compact_slice![0.5, 0.0], compact_slice![400, 350, 400, 350, 0, 400, 990, 990, 990, 990], [GenotypeAllele::allele(1), GenotypeAllele::allele(2)], false, 40, 20, None, None);
+        let haploid_var = VariantRecord::from_parts(5_000_000, 50.0, FilterStatus::Pass, AlleleBytes::from_slice(b"A"), compact_slice![AlleleBytes::from_slice(b"G")], compact_slice![10, 10, 0], compact_slice![0.5, 0.0], compact_slice![400, 0, 900], [GenotypeAllele::allele(1), GenotypeAllele::NONE], false, 40, 20, None, None);
 
         // Heterozygous (0/1, 1/2) and half-missing (0/.) diploid variants on male non-PAR chrX fail
         let mut male_nonpar_buf = PackedWindowBuffer::new();
@@ -637,9 +606,7 @@ HG005,unknown
         assert!(cfg.is_par("chrX", 2_781_479, 2_781_485));
 
         let mut par_straddle_het = PackedWindowBuffer::new();
-        let mut straddle_var = het_diploid_var;
-        straddle_var.pos = 9_999;
-        straddle_var.ref_allele = AlleleBytes::from_slice(b"ACGTA");
+        let straddle_var = VariantRecord::from_parts(9_999, 50.0, FilterStatus::Pass, AlleleBytes::from_slice(b"ACGTA"), compact_slice![AlleleBytes::from_slice(b"G")], compact_slice![10, 10, 0], compact_slice![0.5, 0.0], compact_slice![400, 0, 400, 450, 450, 900], [GenotypeAllele::REF, GenotypeAllele::allele(1)], false, 40, 20, None, None);
         par_straddle_het.variants.push(straddle_var);
         assert!(cfg.validate_sample_window("chrX", "MALE_1", &par_straddle_het).is_err());
 

@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -11,7 +10,6 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
-use smallvec::SmallVec;
 
 use crate::index::{
     ContigInfo, MacroRegion, SampleCallerProvenance, TargetInterval,
@@ -19,8 +17,9 @@ use crate::index::{
 };
 use crate::parser::RegionWindowPacker;
 use crate::schema::{
-    AlleleBytes, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAS_PS, RefBlock,
-    VariantRecord,
+    AlleleBytes, AltIter, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer,
+    REF_FLAG_HAS_PS, RefBlock, SpilledVariantPayload, VariantRecord, VariantStorage,
+    INLINE_BASES_CAP, INLINE_NO_ALT,
 };
 
 pub const GLST_FORMAT_NAME: &str = "ornatus";
@@ -388,23 +387,10 @@ fn decompress_payload(data: &[u8], raw_len: usize, codec: StoreCodec) -> Result<
     Ok(out)
 }
 
+#[inline]
 fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        let n = file
-            .read_at(&mut buf[pos..], offset + pos as u64)
-            .with_context(|| format!("pread failed at offset {}", offset + pos as u64))?;
-        if n == 0 {
-            bail!(
-                "unexpected EOF during pread at offset {} (read {}/{})",
-                offset + pos as u64,
-                pos,
-                buf.len()
-            );
-        }
-        pos += n;
-    }
-    Ok(())
+    crate::index::pread_exact(file, offset, buf)
+        .with_context(|| format!("pread failed at offset {offset} ({} bytes)", buf.len()))
 }
 
 // ---------------------------------------------------------------------------
@@ -661,14 +647,14 @@ fn decode_batch_header(bytes: &[u8], has_raw_headers: bool) -> Result<BatchHeade
 struct DictKeyRef<'a> {
     pos: u32,
     ref_allele: &'a [u8],
-    alt_alleles: &'a [AlleleBytes],
+    alt_alleles: AltIter<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct DictKey {
     pos: u32,
     ref_allele: AlleleBytes,
-    alt_alleles: SmallVec<[AlleleBytes; 1]>,
+    alt_alleles: CompactSlice<AlleleBytes, 1>,
 }
 
 struct EncodedTileBlob {
@@ -787,8 +773,8 @@ fn encode_tile_blob(
             for v in &buf.variants {
                 dict_keys.push(DictKeyRef {
                     pos: v.pos,
-                    ref_allele: v.ref_allele.as_slice(),
-                    alt_alleles: v.alt_alleles.as_slice(),
+                    ref_allele: v.ref_bytes(),
+                    alt_alleles: v.iter_alts(),
                 });
             }
         }
@@ -822,21 +808,21 @@ fn encode_tile_blob(
             for v in &buf.variants {
                 let lookup = DictKeyRef {
                     pos: v.pos,
-                    ref_allele: v.ref_allele.as_slice(),
-                    alt_alleles: v.alt_alleles.as_slice(),
+                    ref_allele: v.ref_bytes(),
+                    alt_alleles: v.iter_alts(),
                 };
                 let dict_id = *key_to_id.get(&lookup).unwrap();
                 push_uleb128(&mut var_raw, u64::from(dict_id));
                 var_raw.extend_from_slice(&v.qual.to_bits().to_le_bytes());
 
                 let mut meta = (v.filter as u8) & 0x07;
-                if v.phased {
+                if v.phased() {
                     meta |= 1 << 3;
                 }
-                if v.min_dp.is_some() {
+                if v.min_dp().is_some() {
                     meta |= 1 << 4;
                 }
-                if v.ps.is_some() {
+                if v.ps().is_some() {
                     meta |= 1 << 5;
                 }
                 if v.gt[1] == GenotypeAllele::NONE {
@@ -850,22 +836,22 @@ fn encode_tile_blob(
                 }
                 var_raw.push(v.gq);
                 push_uleb128(&mut var_raw, u64::from(v.dp));
-                if let Some(mdp) = v.min_dp {
+                if let Some(mdp) = v.min_dp() {
                     push_uleb128(&mut var_raw, u64::from(mdp));
                 }
-                if let Some(ps) = v.ps {
+                if let Some(ps) = v.ps() {
                     var_raw.extend_from_slice(&ps.to_le_bytes());
                 }
-                push_uleb128(&mut var_raw, v.ad.len() as u64);
-                for &ad in &v.ad {
+                push_uleb128(&mut var_raw, v.ad().len() as u64);
+                for &ad in v.ad() {
                     push_uleb128(&mut var_raw, u64::from(ad));
                 }
-                push_uleb128(&mut var_raw, v.vaf.len() as u64);
-                for &vaf in &v.vaf {
+                push_uleb128(&mut var_raw, v.vaf().len() as u64);
+                for &vaf in v.vaf() {
                     var_raw.extend_from_slice(&vaf.to_bits().to_le_bytes());
                 }
-                push_uleb128(&mut var_raw, v.pl.len() as u64);
-                for &pl in &v.pl {
+                push_uleb128(&mut var_raw, v.pl().len() as u64);
+                for &pl in v.pl() {
                     push_uleb128(&mut var_raw, u64::from(pl));
                 }
             }
@@ -1224,13 +1210,12 @@ fn decode_tile_blob(
             let ref_len = read_uleb128(&var_raw, &mut vp)? as usize;
             let ref_allele = AlleleBytes::from_slice(read_bytes(&var_raw, &mut vp, ref_len)?);
             let num_alts = read_uleb128(&var_raw, &mut vp)? as usize;
-            let mut alt_alleles = SmallVec::with_capacity(num_alts);
-            for _ in 0..num_alts {
+            let alt_alleles = CompactSlice::try_from_fn(num_alts, |_| {
                 let alt_len = read_uleb128(&var_raw, &mut vp)? as usize;
-                alt_alleles.push(AlleleBytes::from_slice(read_bytes(
+                Ok::<AlleleBytes, anyhow::Error>(AlleleBytes::from_slice(read_bytes(
                     &var_raw, &mut vp, alt_len,
-                )?));
-            }
+                )?))
+            })?;
             dict.push(DictKey {
                 pos,
                 ref_allele,
@@ -1293,39 +1278,95 @@ fn decode_tile_blob(
                     };
 
                     let ad_len = read_uleb128(&var_raw, &mut vp)? as usize;
-                    let mut ad = SmallVec::with_capacity(ad_len);
-                    for _ in 0..ad_len {
-                        ad.push(read_uleb128(&var_raw, &mut vp)? as u16);
-                    }
+                    let mut ad_inline = [0u16; 3];
+                    let ad_heap = if ad_len <= 3 {
+                        for slot in &mut ad_inline[..ad_len] {
+                            *slot = read_uleb128(&var_raw, &mut vp)? as u16;
+                        }
+                        None
+                    } else {
+                        Some(CompactSlice::<u16, 10>::try_from_fn(ad_len, |_| {
+                            Ok::<u16, anyhow::Error>(read_uleb128(&var_raw, &mut vp)? as u16)
+                        })?)
+                    };
                     let vaf_len = read_uleb128(&var_raw, &mut vp)? as usize;
-                    let mut vaf = SmallVec::with_capacity(vaf_len);
-                    for _ in 0..vaf_len {
-                        vaf.push(f32::from_bits(read_u32_le(&var_raw, &mut vp)?));
-                    }
+                    let mut vaf_inline = [0.0f32; 2];
+                    let vaf_heap = if vaf_len <= 2 {
+                        for slot in &mut vaf_inline[..vaf_len] {
+                            *slot = f32::from_bits(read_u32_le(&var_raw, &mut vp)?);
+                        }
+                        None
+                    } else {
+                        Some(CompactSlice::<f32, 5>::try_from_fn(vaf_len, |_| {
+                            Ok::<f32, anyhow::Error>(f32::from_bits(read_u32_le(&var_raw, &mut vp)?))
+                        })?)
+                    };
                     let pl_len = read_uleb128(&var_raw, &mut vp)? as usize;
-                    let mut pl = SmallVec::with_capacity(pl_len);
-                    for _ in 0..pl_len {
-                        pl.push(read_uleb128(&var_raw, &mut vp)? as u16);
-                    }
+                    let mut pl_inline = [0u16; 6];
+                    let pl_heap = if pl_len <= 6 {
+                        for slot in &mut pl_inline[..pl_len] {
+                            *slot = read_uleb128(&var_raw, &mut vp)? as u16;
+                        }
+                        None
+                    } else {
+                        Some(CompactSlice::<u16, 15>::try_from_fn(pl_len, |_| {
+                            Ok::<u16, anyhow::Error>(read_uleb128(&var_raw, &mut vp)? as u16)
+                        })?)
+                    };
                     let dk = dict
                         .get(dict_id)
                         .ok_or_else(|| anyhow!("invalid variant dict_id {dict_id}"))?;
-                    out[s_idx].variants.push(VariantRecord {
-                        pos: dk.pos,
+                    let alt0_len = dk.alt_alleles.first().map_or(0, AlleleBytes::len);
+                    let storage = if dk.alt_alleles.len() <= 1
+                        && dk.ref_allele.len() + alt0_len <= INLINE_BASES_CAP
+                        && ad_heap.is_none()
+                        && vaf_heap.is_none()
+                        && pl_heap.is_none()
+                    {
+                        let mut bases = [0u8; INLINE_BASES_CAP];
+                        let rb = dk.ref_allele.as_slice();
+                        bases[..rb.len()].copy_from_slice(rb);
+                        let alt_len = if let Some(a0) = dk.alt_alleles.first() {
+                            bases[rb.len()..rb.len() + a0.len()].copy_from_slice(a0.as_slice());
+                            a0.len() as u8
+                        } else {
+                            INLINE_NO_ALT
+                        };
+                        VariantStorage::Inline {
+                            vaf: vaf_inline,
+                            pl: pl_inline,
+                            ad: ad_inline,
+                            bases,
+                            ref_len: rb.len() as u8,
+                            alt_len,
+                            packed_lens: ((ad_len as u8) & 0x03)
+                                | (((vaf_len as u8) & 0x03) << 2)
+                                | (((pl_len as u8) & 0x07) << 4),
+                        }
+                    } else {
+                        VariantStorage::Spill(Box::new(SpilledVariantPayload {
+                            ref_allele: dk.ref_allele.clone(),
+                            alt_alleles: CompactSlice::from_slice(dk.alt_alleles.as_slice()),
+                            ad: ad_heap
+                                .unwrap_or_else(|| CompactSlice::from_slice(&ad_inline[..ad_len])),
+                            vaf: vaf_heap
+                                .unwrap_or_else(|| CompactSlice::from_slice(&vaf_inline[..vaf_len])),
+                            pl: pl_heap
+                                .unwrap_or_else(|| CompactSlice::from_slice(&pl_inline[..pl_len])),
+                        }))
+                    };
+                    out[s_idx].variants.push(VariantRecord::from_storage(
+                        dk.pos,
                         qual,
-                        filter: FilterStatus::from_u8(meta & 0x07),
-                        ref_allele: dk.ref_allele.clone(),
-                        alt_alleles: dk.alt_alleles.clone(),
-                        gt: [gt0, gt1],
-                        phased: (meta & (1 << 3)) != 0,
+                        FilterStatus::from_u8(meta & 0x07),
+                        storage,
+                        [gt0, gt1],
+                        (meta & (1 << 3)) != 0,
                         gq,
                         dp,
                         min_dp,
-                        ad,
-                        vaf,
-                        pl,
                         ps,
-                    });
+                    ));
                 } else {
                     if vp + 4 > var_raw.len() {
                         bail!("corrupt var_raw skipping qual");
@@ -1516,26 +1557,6 @@ fn decode_master_directory(blob: &[u8]) -> Result<MasterDirectory> {
 // StoreWriter, StoreTileEncoder & AsyncStoreWriter
 // ---------------------------------------------------------------------------
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn evict_clean_page_range(file: &File, offset: u64, len: u64) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            let _ = libc::posix_fadvise(
-                file.as_raw_fd(),
-                offset as libc::off_t,
-                len as libc::off_t,
-                libc::POSIX_FADV_DONTNEED,
-            );
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (file, offset, len);
-    }
-}
-
 /// Coalesces sorted `(offset, len)` byte spans and aligns each merged span strictly inward to
 /// 4 KiB page boundaries so `POSIX_FADV_DONTNEED` never drops shared boundary pages.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1577,7 +1598,7 @@ fn evict_read_tile_ranges(file: &File, spans: &[(u64, u32)]) {
     #[cfg(target_os = "linux")]
     {
         for (off, len) in coalesce_evict_ranges(spans) {
-            evict_clean_page_range(file, off, len);
+            crate::index::fadvise_dontneed_range(file, off, len);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -2054,10 +2075,10 @@ impl StoreWriter {
                 return;
             };
             if let Some((offset, len)) = plan.evict_range {
-                evict_clean_page_range(self.writer.get_ref(), offset, len);
+                crate::index::fadvise_dontneed_range(self.writer.get_ref(), offset, len);
             }
             if let Some((offset, len)) = plan.sweep_range {
-                evict_clean_page_range(self.writer.get_ref(), offset, len);
+                crate::index::fadvise_dontneed_range(self.writer.get_ref(), offset, len);
             }
             if plan
                 .next_sweep_offset
@@ -2065,7 +2086,7 @@ impl StoreWriter {
                 >= STORE_DEEP_SWEEP_INTERVAL
                 && plan.next_sweep_offset > self.wave_start_offset
             {
-                evict_clean_page_range(
+                crate::index::fadvise_dontneed_range(
                     self.writer.get_ref(),
                     self.wave_start_offset,
                     plan.next_sweep_offset - self.wave_start_offset,
@@ -2262,7 +2283,7 @@ impl StoreWriter {
                 )
             })?;
         }
-        evict_clean_page_range(self.writer.get_ref(), self.wave_start_offset, 0);
+        crate::index::fadvise_dontneed_to_eof(self.writer.get_ref(), self.wave_start_offset);
         self.file_offset += TRAILER_SIZE as u64;
         self.bytes_written += TRAILER_SIZE as u64;
 
@@ -2502,12 +2523,10 @@ impl StoreReader {
         pread_exact(&file, 0, &mut preamble)?;
         if &preamble[0..16] != GLST_MAGIC {
             if &preamble[0..5] == b"GLST:" {
-                let end = preamble[5..16]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map(|p| 5 + p)
-                    .unwrap_or(16);
-                let found = String::from_utf8_lossy(&preamble[5..end]);
+                let raw_name = preamble[5..16]
+                    .split_once(|&b| b == 0)
+                    .map_or(&preamble[5..16], |(prefix, _)| prefix);
+                let found = String::from_utf8_lossy(raw_name);
                 bail!(
                     "incompatible .glst format '{}' in {} (expected '{}')",
                     found,
@@ -3369,6 +3388,7 @@ fn pack_tile_stream_deduped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compact_slice;
     use crate::schema::{REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED};
 
     fn make_sample_input(name: &str, dv_ver: &str, raw_headers: bool) -> StoreSampleInput {
@@ -3432,39 +3452,9 @@ mod tests {
             REF_FLAG_MISSING_GT | REF_FLAG_HAPLOID,
         ));
 
-        buf.variants.push(VariantRecord {
-            pos: 501,
-            qual: 42.5,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"G")],
-            gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
-            phased: true,
-            gq: 42,
-            dp: 30,
-            min_dp: None,
-            ad: SmallVec::from_slice(&[14, 16, 0]),
-            vaf: SmallVec::from_slice(&[0.533]),
-            pl: SmallVec::from_slice(&[45, 0, 50, 99, 99, 99]),
-            ps: Some(500 + seed),
-        });
+        buf.variants.push(VariantRecord::from_parts(501, 42.5, FilterStatus::Pass, AlleleBytes::from_slice(b"A"), compact_slice![AlleleBytes::from_slice(b"G")], CompactSlice::from_slice(&[14, 16, 0]), CompactSlice::from_slice(&[0.533]), CompactSlice::from_slice(&[45, 0, 50, 99, 99, 99]), [GenotypeAllele::allele(0), GenotypeAllele::allele(1)], true, 42, 30, None, Some(500 + seed)));
         // Haploid spanning-style deletion with missing alt & min_dp
-        buf.variants.push(VariantRecord {
-            pos: 1005,
-            qual: 15.25,
-            filter: FilterStatus::RefCall,
-            ref_allele: AlleleBytes::from_slice(b"ATG"),
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::allele(1), GenotypeAllele::NONE],
-            phased: false,
-            gq: 15,
-            dp: 12,
-            min_dp: Some(10),
-            ad: SmallVec::from_slice(&[0, 12]),
-            vaf: SmallVec::from_slice(&[1.0]),
-            pl: SmallVec::from_slice(&[120, 0, 99]),
-            ps: None,
-        });
+        buf.variants.push(VariantRecord::from_parts(1005, 15.25, FilterStatus::RefCall, AlleleBytes::from_slice(b"ATG"), compact_slice![AlleleBytes::from_slice(b"A")], CompactSlice::from_slice(&[0, 12]), CompactSlice::from_slice(&[1.0]), CompactSlice::from_slice(&[120, 0, 99]), [GenotypeAllele::allele(1), GenotypeAllele::NONE], false, 15, 12, Some(10), None));
         buf
     }
 
@@ -3527,22 +3517,7 @@ mod tests {
             }
             row1[2].variants.insert(
                 0,
-                VariantRecord {
-                    pos: 99_998,
-                    qual: 30.0,
-                    filter: FilterStatus::Pass,
-                    ref_allele: AlleleBytes::from_slice(b"ACGTAC"),
-                    alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"A")],
-                    gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
-                    phased: false,
-                    gq: 30,
-                    dp: 20,
-                    min_dp: None,
-                    ad: SmallVec::from_slice(&[10, 10]),
-                    vaf: SmallVec::from_slice(&[0.5]),
-                    pl: SmallVec::from_slice(&[30, 0, 30]),
-                    ps: None,
-                },
+                VariantRecord::from_parts(99_998, 30.0, FilterStatus::Pass, AlleleBytes::from_slice(b"ACGTAC"), compact_slice![AlleleBytes::from_slice(b"A")], CompactSlice::from_slice(&[10, 10]), CompactSlice::from_slice(&[0.5]), CompactSlice::from_slice(&[30, 0, 30]), [GenotypeAllele::allele(0), GenotypeAllele::allele(1)], false, 30, 20, None, None),
             );
 
             writer
@@ -4004,22 +3979,7 @@ mod tests {
         let samples = vec![make_sample_input("HG002", "1.10.0", false)];
 
         // Large RefCall deletion starting at 98_000 in tile 0 and spanning through tile 1 into 202_000 (tile 2).
-        let spanning_var = VariantRecord {
-            pos: 98_000,
-            qual: 0.0,
-            filter: FilterStatus::RefCall,
-            ref_allele: AlleleBytes::from_slice(&vec![b'A'; 105_000]), // end_pos = 202_999
-            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"A")],
-            gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(0)],
-            phased: false,
-            gq: 30,
-            dp: 25,
-            min_dp: Some(25),
-            ad: smallvec::smallvec![25, 0],
-            vaf: smallvec::smallvec![0.0],
-            pl: smallvec::smallvec![0, 30, 300, 30, 300, 300],
-            ps: None,
-        };
+        let spanning_var = VariantRecord::from_parts(98_000, 0.0, FilterStatus::RefCall, AlleleBytes::from_slice(&vec![b'A'; 105_000]), compact_slice![AlleleBytes::from_slice(b"A")], compact_slice![25, 0], compact_slice![0.0], compact_slice![0, 30, 300, 30, 300, 300], [GenotypeAllele::allele(0), GenotypeAllele::allele(0)], false, 30, 25, Some(25), None);
 
         let mut packer = RegionWindowPacker::new(1, 300_000, 100_000);
         packer.push_variant(spanning_var.clone());
@@ -4134,22 +4094,7 @@ mod tests {
         )
         .unwrap();
 
-        let make_var = |pos: u32| VariantRecord {
-            pos,
-            qual: 45.0,
-            filter: FilterStatus::Pass,
-            ref_allele: AlleleBytes::from_slice(b"A"),
-            alt_alleles: SmallVec::from_iter([AlleleBytes::from_slice(b"G")]),
-            gt: [GenotypeAllele::allele(0), GenotypeAllele::allele(1)],
-            phased: false,
-            gq: 40,
-            dp: 25,
-            min_dp: Some(20),
-            ad: SmallVec::from_slice(&[12, 13, 0]),
-            vaf: SmallVec::from_slice(&[0.52, 0.0]),
-            pl: SmallVec::from_slice(&[300, 0, 290, 350, 340, 900]),
-            ps: Some(pos),
-        };
+        let make_var = |pos: u32| VariantRecord::from_parts(pos, 45.0, FilterStatus::Pass, AlleleBytes::from_slice(b"A"), compact_slice![AlleleBytes::from_slice(b"G")], CompactSlice::from_slice(&[12, 13, 0]), CompactSlice::from_slice(&[0.52, 0.0]), CompactSlice::from_slice(&[300, 0, 290, 350, 340, 900]), [GenotypeAllele::allele(0), GenotypeAllele::allele(1)], false, 40, 25, Some(20), Some(pos));
 
         let mut b0 = PackedWindowBuffer::new();
         b0.ref_blocks
