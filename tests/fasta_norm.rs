@@ -613,3 +613,246 @@ fn test_fasta_norm_partial_region_right_boundary_and_divergent_ad() -> Result<()
     }
     Ok(())
 }
+
+fn make_multi_contig_gvcf(sample: &str, contigs: &[(&str, usize)], lines: &[String]) -> String {
+    let contig_hdr: String = contigs
+        .iter()
+        .map(|(name, len)| format!("##contig=<ID={name},length={len}>\n"))
+        .collect();
+    format!(
+        "##fileformat=VCFv4.2\n\
+         {contig_hdr}\
+         ##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop position\">\n\
+         ##FILTER=<ID=PASS,Description=\"All filters passed\">\n\
+         ##FILTER=<ID=RefCall,Description=\"RefCall\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n\
+         ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n\
+         ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"MIN_DP\">\n\
+         ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">\n\
+         ##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"VAF\">\n\
+         ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"PL\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}\n{}",
+        lines.concat()
+    )
+}
+
+#[test]
+fn test_fasta_norm_multi_contig_held_slot_flush_and_discontinuity() -> Result<()> {
+    let dir = tempdir()?;
+    let seq1 = build_ref(128, &[(20, b"ATTTTT")]);
+    let seq2 = build_ref(128, &[(80, b"ATTTTT")]);
+    let fa_path = dir.path().join("ref.fa");
+    write_fasta_and_fai(&fa_path, &[("chr1", &seq1), ("chr2", &seq2)])?;
+
+    let s1_path = dir.path().join("S1.g.vcf.gz");
+    write_indexed_gvcf_from_str(
+        &s1_path,
+        &make_multi_contig_gvcf(
+            "S1",
+            &[("chr1", 128), ("chr2", 128)],
+            &[
+                "chr1\t1\t.\tC\t<*>\t0\t.\tEND=20\tGT:GQ:MIN_DP:PL\t0/0:40:30:0,60,600\n".into(),
+                "chr1\t21\t.\tTTTTT\tT,<*>\t30\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:30:15,15,0:0.5,0:40,0,50,200,210,900\n".into(),
+                "chr1\t26\t.\tT\t<*>\t0\t.\tEND=128\tGT:GQ:MIN_DP:PL\t0/0:40:30:0,60,600\n".into(),
+                "chr2\t1\t.\tC\t<*>\t0\t.\tEND=80\tGT:GQ:MIN_DP:PL\t0/0:40:30:0,60,600\n".into(),
+                "chr2\t81\t.\tTTTTT\tT,<*>\t30\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:30:15,15,0:0.5,0:40,0,50,200,210,900\n".into(),
+                "chr2\t86\t.\tT\t<*>\t0\t.\tEND=128\tGT:GQ:MIN_DP:PL\t0/0:40:30:0,60,600\n".into(),
+            ],
+        ),
+    )?;
+
+    // Single batch covering both chr1 and chr2 so chr2:65-128 is popped with batch_contig_idx == 1.
+    let out_direct = dir.path().join("direct.vcf.gz");
+    let store_dir = dir.path().join("cohort.glst");
+    run_globster(&[
+        "--fasta", fa_path.to_str().unwrap(),
+        "--window-size", "64",
+        "--macro-region-size", "1024",
+        "--write-store", store_dir.to_str().unwrap(),
+        s1_path.to_str().unwrap(),
+        "-o", out_direct.to_str().unwrap(),
+    ]);
+    let direct_txt = read_bgzf_to_string(&out_direct)?;
+    let direct_lines = data_lines(&direct_txt);
+    assert_eq!(direct_lines.len(), 2, "got:\n{direct_txt}");
+    let d0: Vec<&str> = direct_lines[0].split('\t').collect();
+    let d1: Vec<&str> = direct_lines[1].split('\t').collect();
+    assert_eq!((d0[0], d0[1], d0[3], d0[4]), ("chr1", "20", "ATTTT", "A"));
+    assert_eq!((d1[0], d1[1], d1[3], d1[4]), ("chr2", "80", "ATTTT", "A"));
+
+    // Store-backed merge takes the same HeldWindowSlot path.
+    let out_store = dir.path().join("store.vcf.gz");
+    run_globster(&[
+        "--store", store_dir.to_str().unwrap(),
+        "--fasta", fa_path.to_str().unwrap(),
+        "--window-size", "64",
+        "--macro-region-size", "1024",
+        "-o", out_store.to_str().unwrap(),
+    ]);
+    assert_eq!(data_lines(&read_bgzf_to_string(&out_store)?), direct_lines);
+
+    // Non-contiguous `-r chr1:1-64,chr2:1-64` forces HeldWindowSlot flush across contigs.
+    let out_disc = dir.path().join("disc.vcf.gz");
+    run_globster(&[
+        "--fasta", fa_path.to_str().unwrap(),
+        "--window-size", "64",
+        "--macro-region-size", "1024",
+        "-r", "chr1:1-64,chr2:1-64",
+        s1_path.to_str().unwrap(),
+        "-o", out_disc.to_str().unwrap(),
+    ]);
+    let disc_txt = read_bgzf_to_string(&out_disc)?;
+    let disc_lines = data_lines(&disc_txt);
+    assert_eq!(disc_lines.len(), 1);
+    let dd: Vec<&str> = disc_lines[0].split('\t').collect();
+    assert_eq!((dd[0], dd[1], dd[3], dd[4]), ("chr1", "20", "ATTTT", "A"));
+    Ok(())
+}
+
+#[test]
+fn test_fasta_norm_cross_batch_right_prefix_trim_and_multi_batch_jump() -> Result<()> {
+    let dir = tempdir()?;
+    let ref_len = 256;
+    let seq = build_ref(ref_len, &[(64, b"AT")]);
+    let fa_path = dir.path().join("ref.fa");
+    write_fasta_and_fai(&fa_path, &[("chr1", &seq)])?;
+
+    // S1 trims from chr1:64 (Batch 1: 1..=64) to chr1:65 (Batch 2: 65..=128).
+    let s1 = write_sample(
+        dir.path(),
+        "S1",
+        ref_len,
+        &[
+            ref_line(1, "C", 63),
+            het_line(64, "AT", "AC"),
+            ref_line(66, "C", ref_len),
+        ],
+    )?;
+    // S2 trims across 100 shared prefix bases from chr1:50 (Batch 1) past Batch 2 (65..=128) into
+    // chr1:150 (Batch 3: 129..=192).
+    let ref_50_150 = std::str::from_utf8(&seq[49..150])?;
+    let alt150_base = if seq[149] == b'A' { "G" } else { "A" };
+    let alt_50_150 = format!("{}{alt150_base}", std::str::from_utf8(&seq[49..149])?);
+    let s2 = write_sample(
+        dir.path(),
+        "S2",
+        ref_len,
+        &[
+            ref_line(1, "C", 49),
+            het_line(50, ref_50_150, &alt_50_150),
+            ref_line(151, "C", ref_len),
+        ],
+    )?;
+    let s3 = write_sample(dir.path(), "S3", ref_len, &[ref_line(1, "C", ref_len)])?;
+
+    let out_single = dir.path().join("single.vcf.gz");
+    let out_xbatch = dir.path().join("xbatch.vcf.gz");
+    let store_dir = dir.path().join("cohort.glst");
+    run_globster(&[
+        "--fasta", fa_path.to_str().unwrap(),
+        "--window-size", "256",
+        "--macro-region-size", "256",
+        s1.to_str().unwrap(), s2.to_str().unwrap(), s3.to_str().unwrap(),
+        "-o", out_single.to_str().unwrap(),
+    ]);
+    run_globster(&[
+        "--fasta", fa_path.to_str().unwrap(),
+        "--window-size", "64",
+        "--macro-region-size", "64",
+        "--write-store", store_dir.to_str().unwrap(),
+        s1.to_str().unwrap(), s2.to_str().unwrap(), s3.to_str().unwrap(),
+        "-o", out_xbatch.to_str().unwrap(),
+    ]);
+    let out_store = dir.path().join("store.vcf.gz");
+    run_globster(&[
+        "--store", store_dir.to_str().unwrap(),
+        "--fasta", fa_path.to_str().unwrap(),
+        "--window-size", "64",
+        "--macro-region-size", "64",
+        "-o", out_store.to_str().unwrap(),
+    ]);
+
+    let single_txt = read_bgzf_to_string(&out_single)?;
+    let single_lines = data_lines(&single_txt);
+    assert_eq!(single_lines.len(), 2, "got:\n{single_txt}");
+    let c65: Vec<&str> = single_lines[0].split('\t').collect();
+    assert_eq!((c65[1], c65[3], c65[4]), ("65", "T", "C"));
+    assert_eq!(c65[9].split(':').next().unwrap(), "0/1");
+    assert_eq!(c65[10].split(':').next().unwrap(), "0/0");
+    assert_eq!(c65[11].split(':').next().unwrap(), "0/0");
+    let c150: Vec<&str> = single_lines[1].split('\t').collect();
+    assert_eq!(c150[1], "150");
+    assert_eq!(c150[4], alt150_base);
+    assert_eq!(c150[9].split(':').next().unwrap(), "0/0");
+    assert_eq!(c150[10].split(':').next().unwrap(), "0/1");
+    assert_eq!(c150[11].split(':').next().unwrap(), "0/0");
+
+    assert_eq!(data_lines(&read_bgzf_to_string(&out_xbatch)?), single_lines);
+    assert_eq!(data_lines(&read_bgzf_to_string(&out_store)?), single_lines);
+    Ok(())
+}
+
+#[test]
+fn test_fasta_norm_cli_haploid_and_unphased_hom_collisions() -> Result<()> {
+    let dir = tempdir()?;
+    let seq = build_ref(128, &[(20, b"ATTTTT")]);
+    let fa_path = dir.path().join("ref.fa");
+    write_fasta_and_fai(&fa_path, &[("chr1", &seq), ("chrM", &seq)])?;
+
+    let s_hap = dir.path().join("S_hap.g.vcf.gz");
+    write_indexed_gvcf_from_str(
+        &s_hap,
+        &make_multi_contig_gvcf(
+            "S_hap",
+            &[("chr1", 128), ("chrM", 128)],
+            &[
+                "chr1\t1\t.\tC\t<*>\t0\t.\tEND=19\tGT:GQ:MIN_DP:PL\t0/0:40:30:0,60,600\n".into(),
+                "chr1\t20\t.\tA\tG,<*>\t40\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:40:30:0,30,0:1.0,0:200,50,0,300,250,900\n".into(),
+                "chr1\t21\t.\tTTTTT\tT,<*>\t40\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:40:30:0,30,0:1.0,0:200,50,0,300,250,900\n".into(),
+                "chr1\t26\t.\tT\t<*>\t0\t.\tEND=128\tGT:GQ:MIN_DP:PL\t0/0:40:30:0,60,600\n".into(),
+                "chrM\t1\t.\tC\t<*>\t0\t.\tEND=19\tGT:GQ:MIN_DP:PL\t0:40:30:0,60\n".into(),
+                "chrM\t20\t.\tA\tG,<*>\t40\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1:40:30:0,30,0:1.0,0:200,0,900\n".into(),
+                "chrM\t21\t.\tTTTTT\tT,<*>\t40\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1:40:30:0,30,0:1.0,0:200,0,900\n".into(),
+                "chrM\t26\t.\tT\t<*>\t0\t.\tEND=128\tGT:GQ:MIN_DP:PL\t0:40:30:0,60\n".into(),
+            ],
+        ),
+    )?;
+    let s_sex = dir.path().join("S_sex.g.vcf.gz");
+    write_indexed_gvcf_from_str(
+        &s_sex,
+        &make_multi_contig_gvcf(
+            "S_sex",
+            &[("chr1", 128), ("chrM", 128)],
+            &[
+                "chr1\t1\t.\tC\t<*>\t0\t.\tEND=128\tGT:GQ:MIN_DP:PL\t0/0:40:30:0,60,600\n".into(),
+                "chrM\t1\t.\tC\t<*>\t0\t.\tEND=19\tGT:GQ:MIN_DP:PL\t0/0:40:30:0,60,600\n".into(),
+                "chrM\t20\t.\tA\tG,<*>\t40\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:40:30:0,30,0:1.0,0:200,50,0,300,250,900\n".into(),
+                "chrM\t21\t.\tTTTTT\tT,<*>\t40\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:40:30:0,30,0:1.0,0:200,50,0,300,250,900\n".into(),
+                "chrM\t26\t.\tT\t<*>\t0\t.\tEND=128\tGT:GQ:MIN_DP:PL\t0/0:40:30:0,60,600\n".into(),
+            ],
+        ),
+    )?;
+
+    let out_vcf = dir.path().join("collisions.vcf.gz");
+    run_globster(&[
+        "--fasta", fa_path.to_str().unwrap(),
+        "--haploid-contigs", "chrM",
+        s_hap.to_str().unwrap(), s_sex.to_str().unwrap(),
+        "-o", out_vcf.to_str().unwrap(),
+    ]);
+    let txt = read_bgzf_to_string(&out_vcf)?;
+    let lines = data_lines(&txt);
+    assert_eq!(lines.len(), 2, "got:\n{txt}");
+
+    let chr1: Vec<&str> = lines[0].split('\t').collect();
+    assert_eq!((chr1[0], chr1[1], chr1[3], chr1[4]), ("chr1", "20", "ATTTT", "G"));
+    assert_eq!(chr1[9].split(':').next().unwrap(), "1/1");
+    assert_eq!(chr1[10].split(':').next().unwrap(), "0/0");
+
+    let chrm: Vec<&str> = lines[1].split('\t').collect();
+    assert_eq!((chrm[0], chrm[1], chrm[3], chrm[4]), ("chrM", "20", "ATTTT", "G"));
+    assert_eq!(chrm[9].split(':').next().unwrap(), "1");
+    assert_eq!(chrm[10].split(':').next().unwrap(), "1");
+    Ok(())
+}

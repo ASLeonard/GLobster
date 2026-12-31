@@ -65,6 +65,10 @@ pub struct ContigFastaView<'a> {
     pub contig_len: u32,
     pub fasta_fallback: Option<&'a IndexedFasta>,
     pub fallback_chunk_bp: u32,
+    #[cfg(test)]
+    pub(crate) fallback_fetches: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) fallback_fetched_bp: std::sync::atomic::AtomicU64,
 }
 
 impl<'a> ContigFastaView<'a> {
@@ -80,6 +84,10 @@ impl<'a> ContigFastaView<'a> {
             contig_len,
             fasta_fallback: None,
             fallback_chunk_bp: MIN_FASTA_FALLBACK_CHUNK_BP,
+            #[cfg(test)]
+            fallback_fetches: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fallback_fetched_bp: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -88,6 +96,7 @@ impl<'a> ContigFastaView<'a> {
         &self,
         pos_1based: u32,
         min_pos_floor: u32,
+        forward_span: u32,
         fallback_buf: &mut Option<(u32, Vec<u8>)>,
     ) -> Result<u8> {
         if pos_1based >= self.seq_start_1based {
@@ -124,13 +133,23 @@ impl<'a> ContigFastaView<'a> {
             pos_1based
         };
         let fetch_end = if pos_1based < self.seq_start_1based {
-            self.seq_start_1based.saturating_sub(1).max(pos_1based)
+            pos_1based
+                .saturating_add(forward_span)
+                .min(self.seq_start_1based.saturating_sub(1))
+                .max(pos_1based)
         } else {
             pos_1based
-                .saturating_add(fallback_chunk_bp)
+                .saturating_add(fallback_chunk_bp.max(forward_span))
                 .min(self.contig_len)
+                .max(pos_1based)
         };
         let fetched = fa.fetch_region_upper(self.contig_name, fetch_start, fetch_end)?;
+        #[cfg(test)]
+        {
+            self.fallback_fetches.fetch_add(1, Ordering::Relaxed);
+            self.fallback_fetched_bp
+                .fetch_add(fetched.len() as u64, Ordering::Relaxed);
+        }
         let off = (pos_1based - fetch_start) as usize;
         let base = fetched[off];
         *fallback_buf = Some((fetch_start, fetched));
@@ -153,6 +172,7 @@ fn is_symbolic_or_breakend(allele: &[u8]) -> bool {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn allele_byte_at(
     view: &ContigFastaView<'_>,
     cur_pos: u32,
@@ -160,10 +180,16 @@ fn allele_byte_at(
     allele: &[u8],
     offset: usize,
     min_pos_floor: u32,
+    forward_span: u32,
     fallback_buf: &mut Option<(u32, Vec<u8>)>,
 ) -> Result<u8> {
     if offset < prepended {
-        view.base_at(cur_pos + offset as u32, min_pos_floor, fallback_buf)
+        view.base_at(
+            cur_pos + offset as u32,
+            min_pos_floor,
+            forward_span,
+            fallback_buf,
+        )
     } else {
         Ok(allele[offset - prepended].to_ascii_uppercase())
     }
@@ -231,6 +257,9 @@ fn left_align_and_trim_alleles_inner<A: AsRef<[u8]>>(
     }
 
     let floor = min_pos_floor.max(1);
+    let max_allele_len = alt_alleles
+        .iter()
+        .fold(ref_allele.len(), |m, a| m.max(a.as_ref().len())) as u32;
     let mut fallback_buf: Option<(u32, Vec<u8>)> = None;
 
     // Validate REF bases against FASTA.
@@ -238,7 +267,7 @@ fn left_align_and_trim_alleles_inner<A: AsRef<[u8]>>(
     let mut concrete_mismatch = false;
     for (i, &raw_r) in ref_allele.iter().enumerate() {
         let r = raw_r.to_ascii_uppercase();
-        let f = fasta_view.base_at(pos + i as u32, floor, &mut fallback_buf)?;
+        let f = fasta_view.base_at(pos + i as u32, floor, max_allele_len, &mut fallback_buf)?;
         if r != f {
             has_mismatch = true;
             if is_concrete_acgt(r) && is_concrete_acgt(f) {
@@ -250,9 +279,12 @@ fn left_align_and_trim_alleles_inner<A: AsRef<[u8]>>(
         let rec_ref = String::from_utf8_lossy(ref_allele).to_ascii_uppercase();
         let mut fa_ref = String::with_capacity(ref_allele.len());
         for i in 0..ref_allele.len() {
-            fa_ref.push(
-                fasta_view.base_at(pos + i as u32, floor, &mut fallback_buf)? as char,
-            );
+            fa_ref.push(fasta_view.base_at(
+                pos + i as u32,
+                floor,
+                max_allele_len,
+                &mut fallback_buf,
+            )? as char);
         }
         bail!(
             "REF allele mismatch against FASTA at {}:{}: record has '{}', FASTA has '{}'",
@@ -284,6 +316,7 @@ fn left_align_and_trim_alleles_inner<A: AsRef<[u8]>>(
             ref_allele,
             ref_len - 1,
             floor,
+            max_allele_len,
             &mut fallback_buf,
         )?;
         let mut all_match = true;
@@ -297,6 +330,7 @@ fn left_align_and_trim_alleles_inner<A: AsRef<[u8]>>(
                 alt_b,
                 alt_len - 1,
                 floor,
+                max_allele_len,
                 &mut fallback_buf,
             )?;
             if last_alt != last_ref {
@@ -335,6 +369,7 @@ fn left_align_and_trim_alleles_inner<A: AsRef<[u8]>>(
             ref_allele,
             left_trim,
             floor,
+            max_allele_len,
             &mut fallback_buf,
         )?;
         let mut all_match = true;
@@ -346,6 +381,7 @@ fn left_align_and_trim_alleles_inner<A: AsRef<[u8]>>(
                 alt.as_ref(),
                 left_trim,
                 floor,
+                max_allele_len,
                 &mut fallback_buf,
             )?;
             if first_alt != first_ref {
@@ -368,7 +404,16 @@ fn left_align_and_trim_alleles_inner<A: AsRef<[u8]>>(
         let total_len = prepended + allele.len() - right_trimmed;
         let out_len = total_len - left_trim;
         AlleleBytes::try_from_fn(out_len, |idx| {
-            allele_byte_at(fasta_view, cur_pos, prepended, allele, left_trim + idx, floor, fb)
+            allele_byte_at(
+                fasta_view,
+                cur_pos,
+                prepended,
+                allele,
+                left_trim + idx,
+                floor,
+                max_allele_len,
+                fb,
+            )
         })
     };
 
@@ -933,45 +978,73 @@ fn merge_two_called_same_pos(
     let b_called = collect_called_mapped(b, &b_map);
 
     let same_ps = a.phased() && b.phased() && a.ps().is_some() && a.ps() == b.ps();
-    let is_haploid = a.is_haploid() && b.is_haploid();
+    let both_rec_haploid = a.is_haploid() && b.is_haploid();
+    let treat_as_haploid = both_rec_haploid || eff_ploidy == EffectivePloidy::Haploid;
+    let emit_haploid_gt = both_rec_haploid
+        || (eff_ploidy == EffectivePloidy::Haploid && (a.is_haploid() || b.is_haploid()));
+    let is_diploid_hom = |v: &VariantRecord| {
+        !v.is_haploid() && !v.gt[0].is_missing() && v.gt[0] == v.gt[1]
+    };
+    let a_is_hom = is_diploid_hom(a);
+    let b_is_hom = is_diploid_hom(b);
     let mut cis_composed: StackVec<(u16, u16, u16), 2> = StackVec::new();
     let orig_merged_len = merged_alts.len();
-    let phased_resolution = if !is_haploid && same_ps {
+    let resolve_hap = |merged_alts: &mut Vec<AlleleBytes>, ha: Option<u16>, hb: Option<u16>| {
+        match (ha, hb) {
+            (Some(x), Some(y)) if x != y => {
+                let alt_x = merged_alts[x as usize - 1].clone();
+                let alt_y = merged_alts[y as usize - 1].clone();
+                let composed = compose_disjoint_cis_alleles(&common_ref, &alt_x, &alt_y)?;
+                let c = intern_padded_alt(merged_alts, composed, &common_ref);
+                if c == u16::MAX {
+                    None
+                } else {
+                    Some((c, Some((c, x, y))))
+                }
+            }
+            (Some(x), _) | (_, Some(x)) => Some((x, None)),
+            (None, None) => Some((0, None)),
+        }
+    };
+    let diploid_hap_resolution = if !treat_as_haploid
+        && !a.is_haploid()
+        && !b.is_haploid()
+        && (same_ps || a_is_hom || b_is_hom)
+    {
         let hap_at = |v: &VariantRecord, map: &[u16], slot: usize| {
             v.gt[slot]
                 .index()
                 .filter(|&i| i >= 1 && i < map.len() && map[i] >= 1 && map[i] != u16::MAX)
                 .map(|i| map[i])
         };
-        let mut resolve_hap = |ha: Option<u16>, hb: Option<u16>| {
-            match (ha, hb) {
-                (Some(x), Some(y)) if x != y => {
-                    let alt_x = merged_alts[x as usize - 1].clone();
-                    let alt_y = merged_alts[y as usize - 1].clone();
-                    let composed = compose_disjoint_cis_alleles(&common_ref, &alt_x, &alt_y)?;
-                    let c = intern_padded_alt(&mut merged_alts, composed, &common_ref);
-                    if c == u16::MAX {
-                        None
-                    } else {
-                        Some((c, Some((c, x, y))))
-                    }
-                }
-                (Some(x), _) | (_, Some(x)) => Some((x, None)),
-                (None, None) => Some((0, None)),
-            }
-        };
-        match (
-            resolve_hap(hap_at(a, &a_map, 0), hap_at(b, &b_map, 0)),
-            resolve_hap(hap_at(a, &a_map, 1), hap_at(b, &b_map, 1)),
-        ) {
+        let r0 = resolve_hap(&mut merged_alts, hap_at(a, &a_map, 0), hap_at(b, &b_map, 0));
+        let r1 = resolve_hap(&mut merged_alts, hap_at(a, &a_map, 1), hap_at(b, &b_map, 1));
+        match (r0, r1) {
             (Some((h0, c0)), Some((h1, c1))) => {
                 if let Some(c) = c0 {
                     cis_composed.push(c);
                 }
-                if let Some(c) = c1 {
+                if let Some(c) = c1
+                    && !cis_composed.iter().any(|&(prev_c, _, _)| prev_c == c.0)
+                {
                     cis_composed.push(c);
                 }
-                Some(([GenotypeAllele::allele(h0), GenotypeAllele::allele(h1)], true, a.ps()))
+                if same_ps {
+                    Some((
+                        [GenotypeAllele::allele(h0), GenotypeAllele::allele(h1)],
+                        true,
+                        a.ps(),
+                    ))
+                } else {
+                    Some((
+                        [
+                            GenotypeAllele::allele(h0.min(h1)),
+                            GenotypeAllele::allele(h0.max(h1)),
+                        ],
+                        false,
+                        None,
+                    ))
+                }
             }
             _ => {
                 merged_alts.truncate(orig_merged_len);
@@ -982,14 +1055,38 @@ fn merge_two_called_same_pos(
         None
     };
 
-    let (gt, phased, ps) = if is_haploid {
-        let first = a_called
-            .first()
-            .or_else(|| b_called.first())
-            .copied()
-            .unwrap_or(0);
-        ([GenotypeAllele::allele(first), GenotypeAllele::NONE], false, None)
-    } else if let Some(res) = phased_resolution {
+    let (gt, phased, ps) = if treat_as_haploid {
+        let ha = a_called.first().copied();
+        let hb = b_called.first().copied();
+        let h = match (ha, hb) {
+            (Some(x), Some(y)) if x != y => match resolve_hap(&mut merged_alts, Some(x), Some(y)) {
+                Some((c, comp)) => {
+                    if let Some(comp_entry) = comp {
+                        cis_composed.push(comp_entry);
+                    }
+                    c
+                }
+                None => {
+                    merged_alts.truncate(orig_merged_len);
+                    let b_wins = b
+                        .gq
+                        .cmp(&a.gq)
+                        .then_with(|| b.qual.total_cmp(&a.qual))
+                        .then_with(|| b.ref_len().cmp(&a.ref_len()))
+                        .is_gt();
+                    if b_wins { y } else { x }
+                }
+            },
+            (Some(x), _) | (_, Some(x)) => x,
+            (None, None) => 0,
+        };
+        let g = if emit_haploid_gt {
+            [GenotypeAllele::allele(h), GenotypeAllele::NONE]
+        } else {
+            [GenotypeAllele::allele(h), GenotypeAllele::allele(h)]
+        };
+        (g, false, None)
+    } else if let Some(res) = diploid_hap_resolution {
         res
     } else {
         let mut combined: StackVec<u16, 4> = StackVec::new();
@@ -1067,7 +1164,7 @@ fn merge_two_called_same_pos(
     let gq_penalty = u16::from(gq).max(1);
     let non_ref_penalty = gq_penalty.saturating_mul(10);
     let mut pl: StackVec<u16, 28> = StackVec::new();
-    if is_haploid {
+    if emit_haploid_gt {
         let called = gt[0].index().unwrap_or(0);
         pl.resize(haploid_pl_count(total_new), gq_penalty);
         pl[m_new + 1] = non_ref_penalty;
@@ -1163,9 +1260,15 @@ fn reconcile_same_pos_variants(
                     bridge_blocks.push(clamped);
                 }
                 let span_end = acc.end_pos().max(cand.end_pos());
-                let eff_ploidy = ploidy_ctx.map_or(EffectivePloidy::Diploid, |ctx| {
-                    ctx.effective_ploidy_for_sample(sample_idx, pos, span_end, acc.is_haploid() && cand.is_haploid())
-                });
+                let both_haploid = acc.is_haploid() && cand.is_haploid();
+                let eff_ploidy = ploidy_ctx.map_or(
+                    if both_haploid {
+                        EffectivePloidy::Haploid
+                    } else {
+                        EffectivePloidy::Diploid
+                    },
+                    |ctx| ctx.effective_ploidy_for_sample(sample_idx, pos, span_end, both_haploid),
+                );
                 let acc_called = record_has_called_alt(&acc, eff_ploidy);
                 let cand_called = record_has_called_alt(cand, eff_ploidy);
                 acc = match (acc_called, cand_called) {
@@ -1385,20 +1488,25 @@ struct CrossWindowMigration {
 /// - cross-window leftward migration and spanning-copy re-insertion across all slots in a run,
 /// - intra-sample same-`pos` collision reconciliation and gap-free `RefBlock` repair.
 ///
-/// Returns the number of variant records whose left-alignment hit the cross-batch
-/// `min_pos_floor` (`floor > 1`).
+/// Returns `(clamped_records, outbound_right_migrations)`, where `clamped_records` is the number
+/// of variant records whose left-alignment hit the cross-batch `min_pos_floor` (`floor > 1`) and
+/// `outbound_right_migrations` holds any records trimmed past the end of the final contig run for
+/// delivery into the next contiguous batch.
 pub fn normalize_window_table_in_place(
     specs: &[NormWindowSpec<'_>],
     slot_has_variants: &mut [bool],
     table: &mut [Vec<PackedWindowBuffer>],
     fasta: &IndexedFasta,
-) -> Result<usize> {
+    inbound_from_prev_batch: Vec<(usize, VariantRecord)>,
+) -> Result<(usize, Vec<(usize, VariantRecord)>)> {
     let num_slots = specs.len();
     if num_slots == 0 {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
 
     let mut total_clamped = 0usize;
+    let mut pending_prev_batch = inbound_from_prev_batch;
+    let mut outbound_to_next_batch: Vec<(usize, VariantRecord)> = Vec::new();
     let mut run_start = 0usize;
     while run_start < num_slots {
         let cid = specs[run_start].contig_id;
@@ -1413,6 +1521,12 @@ pub fn normalize_window_table_in_place(
 
         let run_specs = &specs[run_start..run_end];
         let run_len = run_specs.len();
+        let run_inbound_prev = if run_start == 0 {
+            std::mem::take(&mut pending_prev_batch)
+        } else {
+            Vec::new()
+        };
+        let has_inbound_prev = !run_inbound_prev.is_empty();
         let unnorm_active_span = (0..run_len)
             .filter(|&rel| !run_specs[rel].already_normalized && slot_has_variants[run_start + rel])
             .fold(None, |acc: Option<(usize, usize)>, rel| match acc {
@@ -1424,7 +1538,7 @@ pub fn normalize_window_table_in_place(
                 && slot_has_variants[run_start + rel]
                 && run_specs[rel + 1..].iter().any(|dst| !dst.already_normalized)
         });
-        if unnorm_active_span.is_some() || has_held_with_downstream {
+        if unnorm_active_span.is_some() || has_held_with_downstream || has_inbound_prev {
             let min_pos_floor = if specs[run_start].is_emitted_contig_continuation {
                 specs[run_start].win_start
             } else {
@@ -1470,6 +1584,10 @@ pub fn normalize_window_table_in_place(
                     contig_len: *contig_len,
                     fasta_fallback: Some(fasta),
                     fallback_chunk_bp,
+                    #[cfg(test)]
+                    fallback_fetches: std::sync::atomic::AtomicUsize::new(0),
+                    #[cfg(test)]
+                    fallback_fetched_bp: std::sync::atomic::AtomicU64::new(0),
                 });
 
             // Stage 1: normalize each (slot, sample) cell in parallel.
@@ -1513,15 +1631,19 @@ pub fn normalize_window_table_in_place(
                         let force_rewrite =
                             !is_run_start && buf.variants.iter().any(|v| v.pos < win_start);
                         let norm_one = |raw_v: &VariantRecord| -> Result<NormOutcome> {
-                            let eff_ploidy =
-                                spec.ploidy_ctx.map_or(EffectivePloidy::Diploid, |ctx| {
-                                    ctx.effective_ploidy_for_sample(
-                                        sample_idx,
-                                        raw_v.pos,
-                                        raw_v.end_pos(),
-                                        raw_v.is_haploid(),
-                                    )
-                                });
+                            let default_ploidy = if raw_v.is_haploid() {
+                                EffectivePloidy::Haploid
+                            } else {
+                                EffectivePloidy::Diploid
+                            };
+                            let eff_ploidy = spec.ploidy_ctx.map_or(default_ploidy, |ctx| {
+                                ctx.effective_ploidy_for_sample(
+                                    sample_idx,
+                                    raw_v.pos,
+                                    raw_v.end_pos(),
+                                    raw_v.is_haploid(),
+                                )
+                            });
                             let floor = if raw_v.pos < win_start { 1 } else { min_pos_floor };
                             let mut hit_floor = false;
                             let res = normalize_variant_record_inner(
@@ -1607,8 +1729,9 @@ pub fn normalize_window_table_in_place(
                                     });
                                 }
                                 kept.push(rec);
-                            } else if has_next_slot {
-                                // Left-trimming can advance `new_pos` past `win_end`.
+                            } else {
+                                // Left-trimming can advance `new_pos` past `win_end`, including past
+                                // the end of the current batch.
                                 migrations.push(CrossWindowMigration {
                                     sample_idx,
                                     record: rec,
@@ -1676,12 +1799,38 @@ pub fn normalize_window_table_in_place(
                 .collect::<Result<Vec<_>>>()?;
 
             // Stage 2: route cross-window migrations and spanning copies to target slots.
+            let last_run_win_end = run_specs[run_len - 1].win_end;
+            let is_final_batch_run = run_end == num_slots;
             let mut inbound: Vec<Vec<(usize, VariantRecord)>> = vec![Vec::new(); run_len];
+            for (sample_idx, rec) in run_inbound_prev {
+                let rec_start = rec.pos;
+                let rec_end = rec.end_pos();
+                if rec_start > last_run_win_end {
+                    if is_final_batch_run {
+                        outbound_to_next_batch.push((sample_idx, rec));
+                    }
+                    continue;
+                }
+                for (dst_rel, dst_spec) in run_specs.iter().enumerate() {
+                    if (!dst_spec.already_normalized || rec_start >= dst_spec.win_start)
+                        && rec_start <= dst_spec.win_end
+                        && rec_end >= dst_spec.win_start
+                    {
+                        inbound[dst_rel].push((sample_idx, rec.clone()));
+                    }
+                }
+            }
             for (src_rel, mut migs) in stage1_migrations.into_iter().enumerate() {
                 let src_already_norm = run_specs[src_rel].already_normalized;
                 for mig in migs.drain(..) {
                     let rec_start = mig.record.pos;
                     let rec_end = mig.record.end_pos();
+                    if rec_start > last_run_win_end {
+                        if is_final_batch_run {
+                            outbound_to_next_batch.push((mig.sample_idx, mig.record));
+                        }
+                        continue;
+                    }
                     for (dst_rel, dst_spec) in run_specs.iter().enumerate() {
                         if dst_rel == src_rel {
                             continue;
@@ -1696,36 +1845,98 @@ pub fn normalize_window_table_in_place(
                 }
             }
 
-            for (dst_rel, mut arrivals) in inbound.into_iter().enumerate() {
+            for dst_rel in 0..run_len {
+                let mut arrivals = std::mem::take(&mut inbound[dst_rel]);
                 if arrivals.is_empty() {
                     continue;
                 }
                 let spec = &run_specs[dst_rel];
-                let sample_bufs = &mut table[run_start + dst_rel];
+                let dst_win_start = spec.win_start;
+                let dst_win_end = spec.win_end;
+                let dst_ploidy_ctx = spec.ploidy_ctx;
                 arrivals.sort_by_key(|(s_idx, _)| *s_idx);
                 let mut iter = arrivals.into_iter().peekable();
                 while let Some((s_idx, first_rec)) = iter.next() {
-                    let buf = &mut sample_bufs[s_idx];
-                    buf.variants.push(first_rec);
-                    while iter.peek().is_some_and(|(next_s, _)| *next_s == s_idx) {
-                        buf.variants.push(iter.next().unwrap().1);
+                    let mut collided_owned_pos: StackVec<u32, 4> = StackVec::new();
+                    {
+                        let buf = &mut table[run_start + dst_rel][s_idx];
+                        buf.variants.push(first_rec);
+                        while iter.peek().is_some_and(|(next_s, _)| *next_s == s_idx) {
+                            buf.variants.push(iter.next().unwrap().1);
+                        }
+                        if buf.variants.len() > 1 {
+                            let mut seen_pos: StackVec<u32, 8> = StackVec::new();
+                            for v in &buf.variants {
+                                if v.pos >= dst_win_start && v.pos <= dst_win_end {
+                                    if seen_pos.contains(&v.pos) {
+                                        if !collided_owned_pos.contains(&v.pos) {
+                                            collided_owned_pos.push(v.pos);
+                                        }
+                                    } else {
+                                        seen_pos.push(v.pos);
+                                    }
+                                }
+                            }
+                        }
+                        let mut bridge_blocks = Vec::new();
+                        reconcile_same_pos_variants(
+                            &mut buf.variants,
+                            &mut bridge_blocks,
+                            dst_ploidy_ctx,
+                            s_idx,
+                            dst_win_start,
+                            dst_win_end,
+                        );
+                        repair_window_ref_blocks(
+                            &mut buf.ref_blocks,
+                            &bridge_blocks,
+                            &buf.variants,
+                            dst_win_start,
+                            dst_win_end,
+                        );
                     }
-                    let mut bridge_blocks = Vec::new();
-                    reconcile_same_pos_variants(
-                        &mut buf.variants,
-                        &mut bridge_blocks,
-                        spec.ploidy_ctx,
-                        s_idx,
-                        spec.win_start,
-                        spec.win_end,
-                    );
-                    repair_window_ref_blocks(
-                        &mut buf.ref_blocks,
-                        &bridge_blocks,
-                        &buf.variants,
-                        spec.win_start,
-                        spec.win_end,
-                    );
+                    if !collided_owned_pos.is_empty() && dst_rel + 1 < run_len {
+                        for &cpos in collided_owned_pos.iter() {
+                            let reconciled_opt = table[run_start + dst_rel][s_idx]
+                                .variants
+                                .iter()
+                                .find(|v| v.pos == cpos)
+                                .cloned();
+                            for (next_rel, next_spec) in
+                                run_specs.iter().enumerate().skip(dst_rel + 1)
+                            {
+                                inbound[next_rel].retain(|(s, r)| !(*s == s_idx && r.pos == cpos));
+                                let next_buf = &mut table[run_start + next_rel][s_idx];
+                                let mut stale_bridges = Vec::new();
+                                next_buf.variants.retain(|v| {
+                                    if v.pos == cpos {
+                                        if let Some(rb) = variant_to_ref_block(v)
+                                            .clamp(next_spec.win_start, next_spec.win_end)
+                                        {
+                                            stale_bridges.push(rb);
+                                        }
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                                if !stale_bridges.is_empty() {
+                                    repair_window_ref_blocks(
+                                        &mut next_buf.ref_blocks,
+                                        &stale_bridges,
+                                        &next_buf.variants,
+                                        next_spec.win_start,
+                                        next_spec.win_end,
+                                    );
+                                }
+                                if let Some(ref rv) = reconciled_opt
+                                    && rv.end_pos() >= next_spec.win_start
+                                {
+                                    inbound[next_rel].push((s_idx, rv.clone()));
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1741,7 +1952,7 @@ pub fn normalize_window_table_in_place(
         run_start = run_end;
     }
 
-    Ok(total_clamped)
+    Ok((total_clamped, outbound_to_next_batch))
 }
 
 #[cfg(test)]
@@ -1970,7 +2181,7 @@ mod tests {
             already_normalized: false,
         }];
         let mut table = vec![vec![s0, s1]];
-        normalize_window_table_in_place(&specs, &mut [true], &mut table, &fasta)?;
+        normalize_window_table_in_place(&specs, &mut [true], &mut table, &fasta, Vec::new())?;
 
         let recs = genotype_window_with_config(&table[0], 1, 80, None, None, &FilterConfig::default(), &DefaultDeepVariantAggregator);
         let snp_rec = recs.iter().find(|r| r.site.pos == 29).expect("expected SNP at 29");
@@ -2210,7 +2421,7 @@ mod tests {
             },
         ];
         let mut table = vec![vec![s0_w0, s1_w0], vec![s0_w1, s1_w1]];
-        normalize_window_table_in_place(&specs, &mut [true, true], &mut table, &fasta)?;
+        normalize_window_table_in_place(&specs, &mut [true, true], &mut table, &fasta, Vec::new())?;
 
         // Collision at pos 20 stays unsplit.
         let s0_pos20 = table[0][0]
@@ -2285,7 +2496,7 @@ mod tests {
             },
         ];
         let mut table = vec![vec![s0_w0, s1_w0], vec![s0_w1, s1_w1]];
-        normalize_window_table_in_place(&specs, &mut [false, true], &mut table, &fasta)?;
+        normalize_window_table_in_place(&specs, &mut [false, true], &mut table, &fasta, Vec::new())?;
 
         assert_eq!(table[0][0].variants.len(), 1);
         assert_eq!((table[0][0].variants[0].pos, table[0][0].variants[0].end_pos()), (58, 92));
@@ -2355,7 +2566,7 @@ mod tests {
                 is_pvcf_synthesized: false,
             }],
         ];
-        let clamped = normalize_window_table_in_place(&cont_specs, &mut [false, true], &mut cont_table, &fasta)?;
+        let (clamped, _) = normalize_window_table_in_place(&cont_specs, &mut [false, true], &mut cont_table, &fasta, Vec::new())?;
         assert_eq!(clamped, 1);
         assert_eq!(cont_table[0][0].variants.len(), 1);
         assert_eq!(cont_table[0][0].variants[0].pos, 50_001);
@@ -2401,14 +2612,355 @@ mod tests {
                 is_pvcf_synthesized: false,
             }],
         ];
-        let open_clamped =
-            normalize_window_table_in_place(&open_specs, &mut [false, true], &mut open_table, &open_fasta)?;
+        let (open_clamped, _) =
+            normalize_window_table_in_place(&open_specs, &mut [false, true], &mut open_table, &open_fasta, Vec::new())?;
         assert_eq!(open_clamped, 0);
         assert_eq!(open_table[0][0].variants.len(), 1);
         assert_eq!(open_table[0][0].variants[0].pos, 10);
         assert_eq!(open_table[0][0].variants[0].ref_bytes(), b"ATTTT");
         assert_eq!(open_table[0][0].variants[0].alt_bytes(0), b"A");
         assert!(open_table[1][0].variants.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_leftward_fasta_fallback_is_linear_and_large_ref_does_not_thrash() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut seq = vec![b'T'; 60_000];
+        seq[0] = b'A'; // pos 1 = A anchor
+        let fasta = write_test_fasta(dir.path(), &seq)?;
+
+        // 1. 1 bp deletion at pos 55_010 shifting ~55 kb left through a tail-only view (55_001..=60_000).
+        let view = ContigFastaView {
+            contig_name: "chr1",
+            seq: &seq[55_000..],
+            seq_start_1based: 55_001,
+            contig_len: 60_000,
+            fasta_fallback: Some(&fasta),
+            fallback_chunk_bp: MIN_FASTA_FALLBACK_CHUNK_BP,
+            fallback_fetches: std::sync::atomic::AtomicUsize::new(0),
+            fallback_fetched_bp: std::sync::atomic::AtomicU64::new(0),
+        };
+        assert_aligned(&view, 55_010, "TT", "T", 1, Some((1, "AT", "A")))?;
+        let fetched_bp = view.fallback_fetched_bp.load(Ordering::Relaxed);
+        assert!(
+            fetched_bp <= 100_000,
+            "expected linear leftward fallback reads <= 100_000 bp, got {fetched_bp}"
+        );
+
+        // 2. Large deletion (|REF| = 6_001 > fallback_chunk_bp = 4_096) shifting 12_000 bp left.
+        let mut seq2 = vec![b'T'; 65_000];
+        seq2[42_999] = b'A'; // pos 43_000 = A anchor (12_001 bp left of 55_001)
+        let fasta2 = write_test_fasta(dir.path(), &seq2)?;
+        let view2 = ContigFastaView {
+            contig_name: "chr1",
+            seq: &seq2[55_000..],
+            seq_start_1based: 55_001,
+            contig_len: 65_000,
+            fasta_fallback: Some(&fasta2),
+            fallback_chunk_bp: MIN_FASTA_FALLBACK_CHUNK_BP,
+            fallback_fetches: std::sync::atomic::AtomicUsize::new(0),
+            fallback_fetched_bp: std::sync::atomic::AtomicU64::new(0),
+        };
+        let big_ref = "T".repeat(6_001);
+        let expected_ref = format!("A{}", "T".repeat(6_000));
+        assert_aligned(&view2, 55_001, &big_ref, "T", 1, Some((43_000, &expected_ref, "A")))?;
+        let fetches = view2.fallback_fetches.load(Ordering::Relaxed);
+        assert!(
+            fetches <= 5,
+            "expected zero thrashing (<= 5 fetches) for |REF| > fallback_chunk_bp, got {fetches}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_haploid_and_unphased_hom_same_pos_collisions() -> Result<()> {
+        // 1. Disjoint haploid calls compose on the sole chromosome with valid haploid PL (len=3).
+        let hap_snp = make_var(
+            20,
+            "A",
+            &["G"],
+            [GenotypeAllele::allele(1), GenotypeAllele::NONE],
+            false,
+            &[40, 0, 400],
+        );
+        let hap_del = make_var(
+            20,
+            "ATTTT",
+            &["A"],
+            [GenotypeAllele::allele(1), GenotypeAllele::NONE],
+            false,
+            &[40, 0, 400],
+        );
+        let mut hap_vars = vec![hap_snp, hap_del];
+        reconcile_same_pos_variants(&mut hap_vars, &mut Vec::new(), None, 0, 1, 80);
+        assert_eq!(hap_vars.len(), 1);
+        let h = &hap_vars[0];
+        assert_eq!(
+            (h.ref_bytes(), h.alt_count(), h.alt_bytes(0), h.gt, h.pl().len()),
+            (
+                b"ATTTT".as_slice(),
+                1,
+                b"G".as_slice(),
+                [GenotypeAllele::allele(1), GenotypeAllele::NONE],
+                3
+            )
+        );
+
+        // 2. Overlapping incompatible haploid calls pick deterministically by (gq, qual, ref_len).
+        let mut low = make_var(
+            20,
+            "A",
+            &["G"],
+            [GenotypeAllele::allele(1), GenotypeAllele::NONE],
+            false,
+            &[20, 0, 200],
+        );
+        low.gq = 20;
+        low.qual = 20.0;
+        let mut high = make_var(
+            20,
+            "A",
+            &["C"],
+            [GenotypeAllele::allele(1), GenotypeAllele::NONE],
+            false,
+            &[50, 0, 500],
+        );
+        high.gq = 50;
+        high.qual = 50.0;
+        let mut fwd = vec![low.clone(), high.clone()];
+        let mut rev = vec![high, low];
+        reconcile_same_pos_variants(&mut fwd, &mut Vec::new(), None, 0, 1, 80);
+        reconcile_same_pos_variants(&mut rev, &mut Vec::new(), None, 0, 1, 80);
+        let fwd_called = fwd[0].alt_bytes(fwd[0].gt[0].index().unwrap() - 1);
+        let rev_called = rev[0].alt_bytes(rev[0].gt[0].index().unwrap() - 1);
+        assert_eq!(fwd_called, b"C");
+        assert_eq!(rev_called, b"C");
+        assert_eq!(fwd[0].gt[1], GenotypeAllele::NONE);
+        assert_eq!(rev[0].gt[1], GenotypeAllele::NONE);
+
+        // 3. Sex-aware homozygous diploid 1/1 calls under EffectivePloidy::Haploid never emit 1/2.
+        let mut pcfg = crate::ploidy::PloidyConfig::new();
+        pcfg.add_haploid_contigs_str("chrM");
+        let pctx = ContigPloidyContext::new("chrM", &[String::from("S1")], &pcfg);
+        let sex_snp = make_var(
+            20,
+            "A",
+            &["G"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            false,
+            STD_PL,
+        );
+        let sex_del = make_var(
+            20,
+            "ATTTT",
+            &["A"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            false,
+            STD_PL,
+        );
+        let mut sex_disjoint = vec![sex_snp.clone(), sex_del];
+        reconcile_same_pos_variants(&mut sex_disjoint, &mut Vec::new(), Some(&pctx), 0, 1, 80);
+        assert_eq!(
+            (
+                sex_disjoint[0].ref_bytes(),
+                sex_disjoint[0].alt_count(),
+                sex_disjoint[0].alt_bytes(0),
+                sex_disjoint[0].gt
+            ),
+            (
+                b"ATTTT".as_slice(),
+                1,
+                b"G".as_slice(),
+                [GenotypeAllele::allele(1), GenotypeAllele::allele(1)]
+            )
+        );
+        let mut sex_ov_low = sex_snp;
+        sex_ov_low.gq = 25;
+        let mut sex_ov_high = make_var(
+            20,
+            "A",
+            &["C"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            false,
+            STD_PL,
+        );
+        sex_ov_high.gq = 55;
+        let mut sex_ov = vec![sex_ov_low, sex_ov_high];
+        reconcile_same_pos_variants(&mut sex_ov, &mut Vec::new(), Some(&pctx), 0, 1, 80);
+        assert_eq!(sex_ov[0].gt[0], sex_ov[0].gt[1]);
+        assert_eq!(sex_ov[0].alt_bytes(sex_ov[0].gt[0].index().unwrap() - 1), b"C");
+
+        // 4. Unphased homozygous diploid 1/1 + 1/1 -> composed 1/1; 1/1 + 0/1 -> [GTTTT, G] 1/2.
+        let hom_snp = make_var(
+            20,
+            "A",
+            &["G"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            false,
+            STD_PL,
+        );
+        let hom_del = make_var(
+            20,
+            "ATTTT",
+            &["A"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            false,
+            STD_PL,
+        );
+        let mut hom_hom = vec![hom_snp.clone(), hom_del];
+        reconcile_same_pos_variants(&mut hom_hom, &mut Vec::new(), None, 0, 1, 80);
+        assert_eq!(
+            (
+                hom_hom[0].ref_bytes(),
+                hom_hom[0].alt_count(),
+                hom_hom[0].alt_bytes(0),
+                hom_hom[0].gt,
+                hom_hom[0].phased(),
+                hom_hom[0].ps()
+            ),
+            (
+                b"ATTTT".as_slice(),
+                1,
+                b"G".as_slice(),
+                [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+                false,
+                None
+            )
+        );
+
+        let het_del = make_var(20, "ATTTT", &["A"], HET, false, STD_PL);
+        let mut hom_het = vec![hom_snp, het_del];
+        reconcile_same_pos_variants(&mut hom_het, &mut Vec::new(), None, 0, 1, 80);
+        let hh = &hom_het[0];
+        assert_eq!((hh.ref_bytes(), hh.phased(), hh.ps()), (b"ATTTT".as_slice(), false, None));
+        assert_eq!(hh.gt, [GenotypeAllele::allele(1), GenotypeAllele::allele(2)]);
+        assert!(hh.iter_alts().any(|a| a == b"GTTTT"));
+        assert!(hh.iter_alts().any(|a| a == b"G"));
+        assert!(!hh.iter_alts().any(|a| a == b"A"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_cross_batch_right_migration_and_cross_window_spanning_collision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let seq = build_contig_seq(128, &[(60, b"ATTTTTTTTTTT"), (64, b"AT")]);
+        let fasta = write_test_fasta(dir.path(), &seq)?;
+
+        // 1. Cross-batch rightward prefix trim: Batch 1 (1..=64) trims 64: AT>AC -> 65: T>C.
+        let b1_specs = [NormWindowSpec {
+            contig_id: 0,
+            contig_name: "chr1",
+            win_start: 1,
+            win_end: 64,
+            ploidy_ctx: None,
+            is_emitted_contig_continuation: false,
+            already_normalized: false,
+        }];
+        let mut b1_table = vec![vec![PackedWindowBuffer {
+            ref_blocks: vec![make_ref_block(1, 63)],
+            variants: vec![make_var(64, "AT", &["AC"], HET, false, STD_PL)],
+            is_pvcf_synthesized: false,
+        }]];
+        let mut b1_has = [true];
+        let (clamped1, outbound1) =
+            normalize_window_table_in_place(&b1_specs, &mut b1_has, &mut b1_table, &fasta, Vec::new())?;
+        assert_eq!(clamped1, 0);
+        assert!(!b1_has[0]);
+        assert!(b1_table[0][0].variants.is_empty());
+        assert!(b1_table[0][0].ref_blocks.iter().any(|rb| rb.start <= 64 && rb.end >= 64));
+        assert_eq!(outbound1.len(), 1);
+        assert_eq!(
+            (outbound1[0].0, outbound1[0].1.pos, outbound1[0].1.ref_bytes(), outbound1[0].1.alt_bytes(0)),
+            (0, 65, b"T".as_slice(), b"C".as_slice())
+        );
+
+        let b2_specs = [NormWindowSpec {
+            contig_id: 0,
+            contig_name: "chr1",
+            win_start: 65,
+            win_end: 128,
+            ploidy_ctx: None,
+            is_emitted_contig_continuation: true,
+            already_normalized: false,
+        }];
+        let mut b2_table = vec![vec![PackedWindowBuffer {
+            ref_blocks: vec![make_ref_block(65, 128)],
+            variants: Vec::new(),
+            is_pvcf_synthesized: false,
+        }]];
+        let mut b2_has = [false];
+        let (clamped2, outbound2) =
+            normalize_window_table_in_place(&b2_specs, &mut b2_has, &mut b2_table, &fasta, outbound1)?;
+        assert_eq!(clamped2, 0);
+        assert!(outbound2.is_empty());
+        assert!(b2_has[0]);
+        assert_eq!(b2_table[0][0].variants.len(), 1);
+        assert_eq!(b2_table[0][0].variants[0].pos, 65);
+        assert!(b2_table[0][0].ref_blocks.iter().all(|rb| !(rb.start <= 65 && rb.end >= 65)));
+
+        // 2. Cross-window spanning collision propagation: 65: TTTTTTT>T (65..=71) shifts left to
+        //    60: ATTTTTT>A (60..=66) and collides with 60: A>G (1/1) in 1..=64; both windows must
+        //    carry the reconciled spanning record 60: ATTTTTT>G (60..=66).
+        let seq_col = build_contig_seq(128, &[(60, b"ATTTTTTTTTTTT")]);
+        let fasta_col = write_test_fasta(dir.path(), &seq_col)?;
+        let col_specs = [
+            NormWindowSpec {
+                contig_id: 0,
+                contig_name: "chr1",
+                win_start: 1,
+                win_end: 64,
+                ploidy_ctx: None,
+                is_emitted_contig_continuation: false,
+                already_normalized: false,
+            },
+            NormWindowSpec {
+                contig_id: 0,
+                contig_name: "chr1",
+                win_start: 65,
+                win_end: 128,
+                ploidy_ctx: None,
+                is_emitted_contig_continuation: false,
+                already_normalized: false,
+            },
+        ];
+        let mut col_table = vec![
+            vec![PackedWindowBuffer {
+                ref_blocks: vec![make_ref_block(1, 59), make_ref_block(61, 64)],
+                variants: vec![make_var(
+                    60,
+                    "A",
+                    &["G"],
+                    [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+                    false,
+                    STD_PL,
+                )],
+                is_pvcf_synthesized: false,
+            }],
+            vec![PackedWindowBuffer {
+                ref_blocks: vec![make_ref_block(72, 128)],
+                variants: vec![make_var(65, "TTTTTTT", &["T"], HET, false, STD_PL)],
+                is_pvcf_synthesized: false,
+            }],
+        ];
+        let mut col_has = [true, true];
+        normalize_window_table_in_place(&col_specs, &mut col_has, &mut col_table, &fasta_col, Vec::new())?;
+        for (slot_idx, slot_label) in [(0, "1..=64"), (1, "65..=128")] {
+            assert_eq!(col_table[slot_idx][0].variants.len(), 1, "slot {slot_label}");
+            let v = &col_table[slot_idx][0].variants[0];
+            assert_eq!(
+                (v.pos, v.ref_bytes(), v.end_pos(), v.gt),
+                (
+                    60,
+                    b"ATTTTTT".as_slice(),
+                    66,
+                    [GenotypeAllele::allele(1), GenotypeAllele::allele(2)]
+                ),
+                "slot {slot_label} must carry reconciled spanning record"
+            );
+            assert!(v.iter_alts().any(|a| a == b"GTTTTTT"));
+            assert!(v.iter_alts().any(|a| a == b"G"));
+        }
         Ok(())
     }
 }

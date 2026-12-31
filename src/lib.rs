@@ -2715,6 +2715,7 @@ struct HeldWindowSlot {
     has_variants: bool,
     sample_buffers: Vec<PackedWindowBuffer>,
     is_emitted_contig_continuation: bool,
+    pending_right_migrations: Vec<(usize, crate::schema::VariantRecord)>,
 }
 
 fn prepend_held_window_slot(
@@ -2723,7 +2724,7 @@ fn prepend_held_window_slot(
     ploidy_contexts: &mut Vec<ContigPloidyContext>,
     slot_has_variants: &mut Vec<bool>,
     table: &mut Vec<Vec<PackedWindowBuffer>>,
-) -> bool {
+) -> (bool, Vec<(usize, crate::schema::VariantRecord)>) {
     let mut held_slot = held.slot;
     let first_is_cont = held.is_emitted_contig_continuation;
     if slots.first().is_some_and(|s| s.contig_id == held_slot.contig_id) {
@@ -2738,7 +2739,7 @@ fn prepend_held_window_slot(
     slots.insert(0, held_slot);
     slot_has_variants.insert(0, held.has_variants);
     table.insert(0, held.sample_buffers);
-    first_is_cont
+    (first_is_cont, held.pending_right_migrations)
 }
 
 fn pop_held_window_slot(
@@ -2747,8 +2748,9 @@ fn pop_held_window_slot(
     slot_has_variants: &mut Vec<bool>,
     table: &mut Vec<Vec<PackedWindowBuffer>>,
     first_is_cont: bool,
+    pending_right_migrations: Vec<(usize, crate::schema::VariantRecord)>,
 ) -> Option<HeldWindowSlot> {
-    let tail_slot = slots.pop()?;
+    let mut tail_slot = slots.pop()?;
     let tail_has_vars = slot_has_variants.pop()?;
     let tail_bufs = table.pop()?;
     let tail_is_cont = if let Some(prev) = slots.last() {
@@ -2758,12 +2760,14 @@ fn pop_held_window_slot(
         first_is_cont
     };
     let tail_ploidy = ploidy_contexts[tail_slot.batch_contig_idx].clone();
+    tail_slot.batch_contig_idx = 0;
     Some(HeldWindowSlot {
         slot: tail_slot,
         ploidy_ctx: tail_ploidy,
         has_variants: tail_has_vars,
         sample_buffers: tail_bufs,
         is_emitted_contig_continuation: tail_is_cont,
+        pending_right_migrations,
     })
 }
 
@@ -2797,7 +2801,8 @@ fn normalize_batch_table(
     fasta: &crate::export::IndexedFasta,
     first_is_cont: bool,
     has_prepended_held: bool,
-) -> Result<usize> {
+    inbound_from_prev_batch: Vec<(usize, crate::schema::VariantRecord)>,
+) -> Result<(usize, Vec<(usize, crate::schema::VariantRecord)>)> {
     let specs: Vec<NormWindowSpec<'_>> = slots
         .iter()
         .enumerate()
@@ -2811,7 +2816,13 @@ fn normalize_batch_table(
             already_normalized: i == 0 && has_prepended_held,
         })
         .collect();
-    normalize_window_table_in_place(&specs, slot_has_variants, table, fasta)
+    normalize_window_table_in_place(
+        &specs,
+        slot_has_variants,
+        table,
+        fasta,
+        inbound_from_prev_batch,
+    )
 }
 
 fn emit_fasta_config_notes(
@@ -3530,13 +3541,14 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
 
                     let mut first_is_cont = false;
                     let mut has_prepended_held = false;
+                    let mut inbound_right = Vec::new();
                     if let Some(held) = carry_slot.take() {
                         let contiguous = slots.first().is_some_and(|first| {
                             held.slot.contig_id == first.contig_id
                                 && u64::from(held.slot.win_end) + 1 == u64::from(first.win_start)
                         });
                         if contiguous {
-                            first_is_cont = prepend_held_window_slot(
+                            (first_is_cont, inbound_right) = prepend_held_window_slot(
                                 held,
                                 &mut slots,
                                 &mut ploidy_contexts,
@@ -3563,7 +3575,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         }
                     }
 
-                    acc.fasta_clamped_records += normalize_batch_table(
+                    let (clamped, outbound_right) = normalize_batch_table(
                         &slots,
                         &ploidy_contexts,
                         &mut slot_has_variants,
@@ -3571,13 +3583,16 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         fa,
                         first_is_cont,
                         has_prepended_held,
+                        inbound_right,
                     )?;
+                    acc.fasta_clamped_records += clamped;
                     carry_slot = pop_held_window_slot(
                         &mut slots,
                         &ploidy_contexts,
                         &mut slot_has_variants,
                         &mut table,
                         first_is_cont,
+                        outbound_right,
                     );
                     if slots.is_empty() {
                         return Ok(true);
@@ -4791,6 +4806,7 @@ fn run_store_merge_pipeline(
 
                         let mut first_is_cont = false;
                         let mut has_prepended_held = false;
+                        let mut inbound_right = Vec::new();
                         if let Some(held) = carry_slot.take() {
                             let contiguous = slots.first().is_some_and(|first| {
                                 held.slot.contig_id == first.contig_id
@@ -4798,7 +4814,7 @@ fn run_store_merge_pipeline(
                                         == u64::from(first.win_start)
                             });
                             if contiguous {
-                                first_is_cont = prepend_held_window_slot(
+                                (first_is_cont, inbound_right) = prepend_held_window_slot(
                                     held,
                                     &mut slots,
                                     &mut ploidy_contexts,
@@ -4825,7 +4841,7 @@ fn run_store_merge_pipeline(
                             }
                         }
 
-                        fasta_clamped_records += normalize_batch_table(
+                        let (clamped, outbound_right) = normalize_batch_table(
                             &slots,
                             &ploidy_contexts,
                             &mut slot_has_variants,
@@ -4833,13 +4849,16 @@ fn run_store_merge_pipeline(
                             fa,
                             first_is_cont,
                             has_prepended_held,
+                            inbound_right,
                         )?;
+                        fasta_clamped_records += clamped;
                         carry_slot = pop_held_window_slot(
                             &mut slots,
                             &ploidy_contexts,
                             &mut slot_has_variants,
                             &mut table,
                             first_is_cont,
+                            outbound_right,
                         );
                         if slots.is_empty() {
                             return Ok(true);
