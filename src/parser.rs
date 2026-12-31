@@ -1362,7 +1362,7 @@ fn parse_variant_record(
 }
 
 /// Slices a single sample's parsed DeepVariant records across a Macro-Region `[region_start, region_end]`
-/// into fixed-size Micro-Windows (e.g., 100 kb), clamping any boundary-crossing `RefBlock`s
+/// into fixed-size Micro-Windows (e.g., 131,072 bp), clamping any boundary-crossing `RefBlock`s
 /// or deletions so every Micro-Window is 100% self-contained.
 pub struct RegionWindowPacker {
     pub region_start: u32,
@@ -1374,6 +1374,7 @@ pub struct RegionWindowPacker {
     cur_win_end: u32,
     ref_block_cap_hint: usize,
     variant_cap_hint: usize,
+    window_shift: u8,
 }
 
 /// Compares all non-coordinate `RefBlock` attributes via fixed-width integer loads
@@ -1419,6 +1420,11 @@ impl RegionWindowPacker {
         let num_windows = span.div_ceil(window_size) as usize;
         let cur_win_start = region_start;
         let cur_win_end = region_start.saturating_add(window_size - 1).min(region_end);
+        let window_shift = if window_size.is_power_of_two() {
+            window_size.trailing_zeros() as u8
+        } else {
+            u8::MAX
+        };
         Self {
             region_start,
             region_end,
@@ -1429,6 +1435,16 @@ impl RegionWindowPacker {
             cur_win_end,
             ref_block_cap_hint,
             variant_cap_hint,
+            window_shift,
+        }
+    }
+
+    #[inline(always)]
+    fn div_window(&self, offset: u32) -> u32 {
+        if self.window_shift != u8::MAX {
+            offset >> self.window_shift
+        } else {
+            offset / self.window_size
         }
     }
 
@@ -1466,8 +1482,8 @@ impl RegionWindowPacker {
         let clamped_start = block.start.max(self.region_start);
         let clamped_end = block.end.min(self.region_end);
 
-        let first_win = ((clamped_start - self.region_start) / self.window_size) as usize;
-        let last_win = ((clamped_end - self.region_start) / self.window_size) as usize;
+        let first_win = self.div_window(clamped_start - self.region_start) as usize;
+        let last_win = self.div_window(clamped_end - self.region_start) as usize;
 
         for w_idx in first_win..=last_win {
             let (w_start, w_end) = self.window_bounds(w_idx);
@@ -1488,8 +1504,23 @@ impl RegionWindowPacker {
     }
 
     /// Inserts a `VariantRecord` into every Micro-Window overlapped by `[record.pos, record.end_pos()]`.
+    #[inline(always)]
     pub fn push_variant(&mut self, record: VariantRecord) {
         let end_pos = record.end_pos();
+        if record.pos >= self.cur_win_start && end_pos <= self.cur_win_end {
+            let variants = &mut self.windows[self.cur_win_idx].variants;
+            if variants.is_empty() && self.variant_cap_hint > 0 {
+                variants.reserve(self.variant_cap_hint);
+            }
+            variants.push(record);
+            return;
+        }
+        self.push_variant_slow(record, end_pos);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_variant_slow(&mut self, record: VariantRecord, end_pos: u32) {
         if end_pos < self.region_start || record.pos > self.region_end {
             return;
         }
@@ -1497,8 +1528,8 @@ impl RegionWindowPacker {
         let clamped_start = record.pos.max(self.region_start);
         let clamped_end = end_pos.min(self.region_end);
 
-        let first_win = ((clamped_start - self.region_start) / self.window_size) as usize;
-        let last_win = ((clamped_end - self.region_start) / self.window_size) as usize;
+        let first_win = self.div_window(clamped_start - self.region_start) as usize;
+        let last_win = self.div_window(clamped_end - self.region_start) as usize;
 
         for w_idx in first_win..last_win {
             let variants = &mut self.windows[w_idx].variants;
@@ -1512,12 +1543,18 @@ impl RegionWindowPacker {
             last_variants.reserve(self.variant_cap_hint);
         }
         last_variants.push(record);
+        if first_win < self.windows.len() {
+            self.cur_win_idx = first_win;
+            let (ws, we) = self.window_bounds(first_win);
+            self.cur_win_start = ws;
+            self.cur_win_end = we;
+        }
     }
 
     /// Consumes the packer and returns `(global_window_id, PackedWindowBuffer)` for all
     /// non-empty Micro-Windows in `[region_start, region_end]`.
     pub fn into_non_empty_windows(self) -> Vec<(u32, PackedWindowBuffer)> {
-        let base_window_id = (self.region_start - 1) / self.window_size;
+        let base_window_id = self.div_window(self.region_start - 1);
         self.windows
             .into_iter()
             .enumerate()
@@ -1629,6 +1666,44 @@ mod tests {
         assert_eq!(packer.windows[1].ref_blocks[0].end, 110_000);
 
         assert!(packer.windows[2].ref_blocks.is_empty());
+    }
+
+    #[test]
+    fn test_window_packer_shift_and_variant_fast_path() {
+        assert_eq!(std::mem::size_of::<RegionWindowPacker>(), 72);
+
+        let mk_var = |pos: u32, ref_b: &[u8]| VariantRecord {
+            pos,
+            qual: 30.0,
+            filter: FilterStatus::Pass,
+            ref_allele: AlleleBytes::from_slice(ref_b),
+            alt_alleles: smallvec::smallvec![AlleleBytes::from_slice(b"A")],
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            gq: 30,
+            dp: 20,
+            min_dp: None,
+            ad: smallvec::smallvec![10, 10],
+            vaf: smallvec::smallvec![0.5],
+            pl: smallvec::smallvec![100, 0, 100, 120, 120, 120],
+            ps: None,
+        };
+
+        for window_size in [8u32, 10u32] {
+            let mut packer = RegionWindowPacker::new(17, 48, window_size);
+            packer.push_variant(mk_var(10, b"C")); // before region
+            packer.push_variant(mk_var(17, b"C")); // active-window fast path
+            packer.push_variant(mk_var(17 + window_size - 2, b"CCCC")); // spans w0 -> w1
+            packer.push_variant(mk_var(17 + window_size + 1, b"G")); // w1
+            packer.push_variant(mk_var(50, b"T")); // after region
+            let wins = packer.into_non_empty_windows();
+            let base = 16 / window_size;
+            assert_eq!(wins.len(), 2);
+            assert_eq!(wins[0].0, base);
+            assert_eq!(wins[0].1.variants.len(), 2);
+            assert_eq!(wins[1].0, base + 1);
+            assert_eq!(wins[1].1.variants.len(), 2);
+        }
     }
 
     #[test]

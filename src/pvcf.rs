@@ -33,8 +33,9 @@ use crate::genotyper::{
 };
 use crate::index::{
     ContigInfo, FastBgzfReader, LoadedIndex, MacroRegion, PreadFileReader, SampleCallerProvenance,
-    TargetInterval, TargetRegions, coalesce_chunks, expand_target_intervals_to_windows,
-    overlaps_sorted_intervals, parse_caller_provenance_line, parse_contig_header_line,
+    TargetInterval, TargetRegions, coalesce_chunks, coalesce_intervals_for_tabix,
+    expand_target_intervals_to_windows, overlaps_sorted_intervals, parse_caller_provenance_line,
+    parse_contig_header_line,
 };
 use crate::parser::{
     parse_ad_slice, parse_f32_fast, parse_filter_status, parse_gt, parse_pl_slice,
@@ -569,14 +570,26 @@ impl PvcfMacroRegionData {
             return;
         }
         let num_windows = self.window_records.len();
+        let ws = region.window_size;
+        let is_pow2 = ws.is_power_of_two();
+        let shift = ws.trailing_zeros();
 
-        let first_span_w = if pos < region.start {
-            0
+        let own_w = if pos >= region.start {
+            let off = pos - region.start;
+            Some(if is_pow2 { off >> shift } else { off / ws } as usize)
         } else {
-            let own_w = ((pos - region.start) / region.window_size) as usize;
-            own_w + 1
+            None
         };
-        let last_span_w = ((end_pos.min(region.end) - region.start) / region.window_size) as usize;
+        let first_span_w = match own_w {
+            None => 0,
+            Some(w) => w + 1,
+        };
+        let end_off = end_pos.min(region.end) - region.start;
+        let last_span_w = (if is_pow2 {
+            end_off >> shift
+        } else {
+            end_off / ws
+        }) as usize;
         if first_span_w <= last_span_w {
             for dst in self
                 .spanning_records
@@ -588,11 +601,10 @@ impl PvcfMacroRegionData {
             }
         }
 
-        if pos >= region.start {
-            let own_w = ((pos - region.start) / region.window_size) as usize;
-            if own_w < num_windows {
-                self.window_records[own_w].push(rec);
-            }
+        if let Some(w) = own_w
+            && w < num_windows
+        {
+            self.window_records[w].push(rec);
         }
     }
 }
@@ -607,11 +619,15 @@ fn query_pvcf_region_chunks(
             .index
             .query_chunks(&region.contig_name, region.start, region.end),
         Some(intervals) => {
+            if intervals.is_empty() {
+                return Ok(Vec::new());
+            }
+            let (query_intervals, _) = coalesce_intervals_for_tabix(intervals);
             let mut all_chunks = Vec::new();
-            for iv in intervals {
+            for qiv in query_intervals {
                 let sub = pvcf
                     .index
-                    .query_chunks(&region.contig_name, iv.start, iv.end)?;
+                    .query_chunks(&region.contig_name, qiv.start, qiv.end)?;
                 all_chunks.extend(sub);
             }
             Ok(coalesce_chunks(&mut all_chunks))

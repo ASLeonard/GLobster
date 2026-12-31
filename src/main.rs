@@ -209,11 +209,11 @@ struct Cli {
     #[arg(short = 't', long = "threads", value_name = "N")]
     threads: Option<usize>,
 
-    /// Genomic Macro-Region size in base pairs (default: 30,000,000 bp).
-    #[arg(long = "macro-region-size", default_value_t = 30_000_000)]
+    /// Genomic Macro-Region size in base pairs (default: 33,554,432 bp).
+    #[arg(long = "macro-region-size", default_value_t = 33_554_432)]
     macro_region_size: u32,
 
-    /// Genomic Micro-Window size in base pairs (default: 100,000 bp; scales down only if --memory-budget is set).
+    /// Genomic Micro-Window size in base pairs (default: 131,072 bp; scales down only if --memory-budget is set; pins to --store native tile size when omitted unless a tighter --memory-budget forces a smaller window on read-only --store).
     #[arg(long = "window-size", value_name = "BP")]
     window_size: Option<u32>,
 
@@ -637,7 +637,8 @@ fn main() -> Result<()> {
 }
 
 /// Resolves the processing/store window size, pinning to the existing store's `tile_size()`
-/// whenever `--window-size` is omitted and appending to an existing `.glst` store.
+/// whenever `--window-size` is omitted and either appending via `--write-store` or reading
+/// `--store` without a tighter `--memory-budget`.
 fn resolve_window_size(
     cli_window_size: Option<u32>,
     pvcf: Option<&Path>,
@@ -649,21 +650,28 @@ fn resolve_window_size(
     if let Some(w) = cli_window_size {
         return Ok(w);
     }
-    let append_store = if write_store.is_some() {
-        store.or_else(|| pvcf.and(write_store).filter(|p| p.is_file()))
-    } else {
-        None
-    };
-    if let Some(store_path) = append_store {
+    if let Some(store_path) = store {
+        let sr = StoreReader::open(store_path)?;
+        let tile_size = sr.tile_size();
+        if write_store.is_some() || memory_budget_bytes.is_none() {
+            return Ok(tile_size);
+        }
+        let sizing_samples = if let Some(pvcf_path) = pvcf {
+            globster::pvcf::BasePvcfDataset::sample_count(pvcf_path)?
+                .saturating_add(num_input_gvcfs)
+        } else {
+            sr.num_samples().saturating_add(num_input_gvcfs)
+        };
+        let budget_win =
+            globster::auto_window_size_with_budget(sizing_samples, memory_budget_bytes);
+        return Ok(tile_size.min(budget_win));
+    }
+    if let Some(store_path) = pvcf.and(write_store).filter(|p| p.is_file()) {
         return Ok(StoreReader::open(store_path)?.tile_size());
     }
     let sizing_samples = if memory_budget_bytes.is_some() {
         if let Some(pvcf_path) = pvcf {
             globster::pvcf::BasePvcfDataset::sample_count(pvcf_path)?
-                .saturating_add(num_input_gvcfs)
-        } else if let Some(store_dir) = store {
-            StoreReader::open(store_dir)?
-                .num_samples()
                 .saturating_add(num_input_gvcfs)
         } else {
             num_input_gvcfs
@@ -1131,10 +1139,21 @@ mod tests {
         w.finish().unwrap();
 
         let tight_budget = Some(16 * 1024 * 1024 * 1024);
-        // Without write_store, 1 + 900 samples under a 16 GiB budget shrinks to 50_000.
+        let roomier_budget = Some(64 * 1024 * 1024 * 1024);
+        // Without write_store, 1 + 900 samples under a 16 GiB budget shrinks to 65_536.
         assert_eq!(
             resolve_window_size(None, None, Some(&store_path), None, 900, tight_budget).unwrap(),
-            50_000
+            65_536
+        );
+        // Read-only --store with no memory budget pins to the existing store's 100_000 tile_size.
+        assert_eq!(
+            resolve_window_size(None, None, Some(&store_path), None, 900, None).unwrap(),
+            100_000
+        );
+        // Read-only --store under a 64 GiB budget (budget_win = 131_072 >= 100_000) also pins to 100_000.
+        assert_eq!(
+            resolve_window_size(None, None, Some(&store_path), None, 900, roomier_budget).unwrap(),
+            100_000
         );
         // Appending with --store + --write-store pins to the existing store's 100_000 tile_size.
         assert_eq!(

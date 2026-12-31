@@ -52,7 +52,7 @@ pub struct ExportGvcfConfig {
     pub index_format: OutputIndexFormat,
     /// BGZF compression level (`0..=9`).
     pub compression_level: u8,
-    /// Macro-region span in base pairs (defaults to `30_000_000`).
+    /// Macro-region span in base pairs (defaults to `33_554_432`).
     pub macro_region_size: u32,
     /// Optional total process memory budget in bytes.
     pub memory_budget_bytes: Option<u64>,
@@ -1004,7 +1004,7 @@ fn plan_export_tuning(
         .max(1);
     let max_tiles_from_macro = (macro_region_size.max(safe_tile_size) / safe_tile_size).max(1);
     let default_max_tiles = if max_open_writers <= 4 {
-        max_tiles_from_macro.min(80)
+        max_tiles_from_macro.min((8_388_608 / safe_tile_size).max(1))
     } else {
         max_tiles_from_macro
     };
@@ -1743,44 +1743,44 @@ mod tests {
     #[test]
     fn test_plan_export_tuning_respects_budget_and_fd_limit() {
         const GIB: u64 = 1024 * 1024 * 1024;
-        let tile = 100_000u32;
-        let macro_sz = 30_000_000u32;
+        let tile = 131_072u32;
+        let macro_sz = 33_554_432u32;
 
-        // HPC uncapped: 256-sample batch, high FD limit -> 256 writers, 1.6 Mb regions (16 tiles)
+        // HPC uncapped: 256-sample batch, high FD limit -> 256 writers, 2 MiB bp regions (16 tiles)
         let hpc = plan_export_tuning(256, tile, macro_sz, None, Some(4096));
         assert_eq!(hpc.max_open_writers, 256);
-        assert_eq!(hpc.export_region_size, 1_600_000);
+        assert_eq!(hpc.export_region_size, 2_097_152);
         assert_eq!(hpc.flush_tile_stride, DEFAULT_FLUSH_TILE_STRIDE);
 
         // macOS default ulimit -n = 256 -> fd_cap = 192 writers
         let mac = plan_export_tuning(256, tile, macro_sz, None, Some(256));
         assert_eq!(mac.max_open_writers, 192);
-        assert_eq!(mac.export_region_size, 2_100_000);
+        assert_eq!(mac.export_region_size, 2_752_512);
 
-        // 38 GiB budget (e.g. 800 samples in 256-sample batches) -> 256 writers, 3.2 Mb regions
+        // 38 GiB budget (e.g. 800 samples in 256-sample batches) -> 256 writers, 4 MiB bp regions
         let b38 = plan_export_tuning(256, tile, macro_sz, Some(38 * GIB), Some(4096));
         assert_eq!(b38.max_open_writers, 256);
-        assert_eq!(b38.export_region_size, 3_200_000);
+        assert_eq!(b38.export_region_size, 4_194_304);
 
         // 16 GiB budget -> 227 writers
         let b16 = plan_export_tuning(256, tile, macro_sz, Some(16 * GIB), Some(4096));
         assert_eq!(b16.max_open_writers, 227);
-        assert_eq!(b16.export_region_size, 3_600_000);
+        assert_eq!(b16.export_region_size, 4_718_592);
 
         // 4 GiB tight budget -> 56 writers
         let b4 = plan_export_tuning(256, tile, macro_sz, Some(4 * GIB), Some(4096));
         assert_eq!(b4.max_open_writers, 56);
-        assert_eq!(b4.export_region_size, 7_300_000);
+        assert_eq!(b4.export_region_size, 9_568_256);
 
         // 1 GiB very tight budget -> 14 writers
         let b1 = plan_export_tuning(256, tile, macro_sz, Some(GIB), Some(4096));
         assert_eq!(b1.max_open_writers, 14);
-        assert_eq!(b1.export_region_size, 7_300_000);
+        assert_eq!(b1.export_region_size, 9_568_256);
 
-        // Single-sample export -> 1 writer, capped at 8 Mb (80 tiles)
+        // Single-sample export -> 1 writer, capped at 8 MiB bp (64 tiles)
         let single = plan_export_tuning(1, tile, macro_sz, None, Some(4096));
         assert_eq!(single.max_open_writers, 1);
-        assert_eq!(single.export_region_size, 8_000_000);
+        assert_eq!(single.export_region_size, 8_388_608);
     }
 
     #[test]
