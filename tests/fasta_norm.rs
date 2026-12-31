@@ -576,6 +576,29 @@ fn test_fasta_norm_partial_region_right_boundary_and_divergent_ad() -> Result<()
     assert_eq!(combined, data_lines(&both_txt));
     assert_eq!(combined.len(), 2);
 
+    // 3b. Disjoint partial-contig -r under --fasta matches identically between --io-mode stream and indexed.
+    let out_disjoint_stream = dir.path().join("disjoint_stream.vcf.gz");
+    let out_disjoint_indexed = dir.path().join("disjoint_indexed.vcf.gz");
+    for (out, io_mode) in [
+        (&out_disjoint_stream, "stream"),
+        (&out_disjoint_indexed, "indexed"),
+    ] {
+        run_globster(&[
+            "--fasta", fa_path.to_str().unwrap(),
+            "--window-size", "64",
+            "--macro-region-size", "256",
+            "--io-mode", io_mode,
+            "-r", "chr1:1-64,chr1:193-256",
+            s1.to_str().unwrap(), s2.to_str().unwrap(),
+            "-o", out.to_str().unwrap(),
+        ]);
+    }
+    let disjoint_stream_txt = read_bgzf_to_string(&out_disjoint_stream)?;
+    let disjoint_indexed_txt = read_bgzf_to_string(&out_disjoint_indexed)?;
+    let disjoint_stream_lines = data_lines(&disjoint_stream_txt);
+    assert_eq!(disjoint_stream_lines, data_lines(&disjoint_indexed_txt));
+    assert_eq!(disjoint_stream_lines, xwin_lines);
+
     // 4. End-to-end CLI --info AB on divergent 1|2 split emits AD=15,15 and AB=0.5 at both sites.
     let s3 = write_sample(
         dir.path(),
