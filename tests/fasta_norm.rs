@@ -473,3 +473,143 @@ fn test_cli_broken_combinations_and_store_wave_parity() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn test_fasta_norm_partial_region_right_boundary_and_divergent_ad() -> Result<()> {
+    let dir = tempdir()?;
+    let ref_len = 256;
+    let mut poly_t = vec![b'A'];
+    poly_t.extend(std::iter::repeat_n(b'T', 20)); // 58=A, 59..=78=T
+    let seq = build_ref(ref_len, &[(58, &poly_t), (120, b"ATTTTT")]);
+    let fa_path = dir.path().join("ref.fa");
+    write_fasta_and_fai(&fa_path, &[("chr1", &seq)])?;
+
+    let ref95 = (seq[94] as char).to_string();
+    let alt95 = if seq[94] == b'A' { "C" } else { "A" };
+    // S1 has 4-bp deletion 58..=62 (strictly inside 1..=64) and SNP at 95 (strictly inside 65..=128).
+    let s1 = write_sample(
+        dir.path(),
+        "S1",
+        ref_len,
+        &[
+            ref_line(1, "C", 57),
+            het_line(58, "ATTTT", "A"),
+            ref_line(63, "T", 94),
+            het_line(95, &ref95, alt95),
+            ref_line(96, "C", ref_len),
+        ],
+    )?;
+    // S2 has the identical 4-bp deletion right-anchored at pos 70 (inside 65..=128), shifting left to 58.
+    let s2 = write_sample(
+        dir.path(),
+        "S2",
+        ref_len,
+        &[
+            ref_line(1, "C", 69),
+            het_line(70, "TTTTT", "T"),
+            ref_line(75, "T", ref_len),
+        ],
+    )?;
+
+    // 1. Cross-window (macro=256) and cross-batch (macro=64 via HeldWindowSlot) partial-contig -r chr1:1-64.
+    let out_xwin = dir.path().join("part_xwin.vcf.gz");
+    let out_xbatch = dir.path().join("part_xbatch.vcf.gz");
+    for (out, macro_sz) in [(&out_xwin, "256"), (&out_xbatch, "64")] {
+        run_globster(&[
+            "--fasta", fa_path.to_str().unwrap(),
+            "--window-size", "64",
+            "--macro-region-size", macro_sz,
+            "-r", "chr1:1-64",
+            s1.to_str().unwrap(), s2.to_str().unwrap(),
+            "-o", out.to_str().unwrap(),
+        ]);
+    }
+    let xwin_txt = read_bgzf_to_string(&out_xwin)?;
+    let xbatch_txt = read_bgzf_to_string(&out_xbatch)?;
+    let xwin_lines = data_lines(&xwin_txt);
+    assert_eq!(xwin_lines, data_lines(&xbatch_txt));
+    assert_eq!(xwin_lines.len(), 1, "expected only site at 58, got:\n{xwin_txt}");
+    let cols: Vec<&str> = xwin_lines[0].split('\t').collect();
+    assert_eq!(cols[1], "58");
+    assert_eq!(cols[9].split(':').next().unwrap(), "0/1");
+    assert_eq!(cols[10].split(':').next().unwrap(), "0/1");
+
+    // 2. Store-backed --fasta with -r chr1:1-64 matches direct merge identically.
+    let store_path = dir.path().join("cohort.glst");
+    let full_bcf = dir.path().join("full.bcf");
+    run_globster(&[
+        "--fasta", fa_path.to_str().unwrap(),
+        "--window-size", "64",
+        "--macro-region-size", "64",
+        "--write-store", store_path.to_str().unwrap(),
+        s1.to_str().unwrap(), s2.to_str().unwrap(),
+        "-o", full_bcf.to_str().unwrap(),
+    ]);
+    let out_store = dir.path().join("part_store.vcf.gz");
+    run_globster(&[
+        "--store", store_path.to_str().unwrap(),
+        "--fasta", fa_path.to_str().unwrap(),
+        "--window-size", "64",
+        "--macro-region-size", "64",
+        "-r", "chr1:1-64",
+        "-o", out_store.to_str().unwrap(),
+    ]);
+    assert_eq!(data_lines(&read_bgzf_to_string(&out_store)?), xwin_lines);
+
+    // 3. Scatter-gather (-r chr1:1-64 + -r chr1:65-128) matches -r chr1:1-128 site-for-site.
+    let out_right = dir.path().join("part_right.vcf.gz");
+    let out_both = dir.path().join("part_both.vcf.gz");
+    for (out, reg) in [(&out_right, "chr1:65-128"), (&out_both, "chr1:1-128")] {
+        run_globster(&[
+            "--fasta", fa_path.to_str().unwrap(),
+            "--window-size", "64",
+            "--macro-region-size", "64",
+            "-r", reg,
+            s1.to_str().unwrap(), s2.to_str().unwrap(),
+            "-o", out.to_str().unwrap(),
+        ]);
+    }
+    let right_txt = read_bgzf_to_string(&out_right)?;
+    let both_txt = read_bgzf_to_string(&out_both)?;
+    let mut combined = xbatch_txt.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect::<Vec<_>>();
+    combined.extend(data_lines(&right_txt));
+    assert_eq!(combined, data_lines(&both_txt));
+    assert_eq!(combined.len(), 2);
+
+    // 4. End-to-end CLI --info AB on divergent 1|2 split emits AD=15,15 and AB=0.5 at both sites.
+    let s3 = write_sample(
+        dir.path(),
+        "S3",
+        ref_len,
+        &[
+            ref_line(1, "C", 120),
+            "chr1\t121\t.\tTTTTT\tT,TTTTC,<*>\t30\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1|2:30:30:0,15,15,0:0.5,0.5,0:100,60,80,50,0,70,200,190,180,900\n".into(),
+            ref_line(126, "C", ref_len),
+        ],
+    )?;
+    let out_ab = dir.path().join("ab.vcf.gz");
+    run_globster(&[
+        "--fasta", fa_path.to_str().unwrap(),
+        "--info", "AB",
+        s3.to_str().unwrap(),
+        "-o", out_ab.to_str().unwrap(),
+    ]);
+    let ab_txt = read_bgzf_to_string(&out_ab)?;
+    let ab_lines = data_lines(&ab_txt);
+    assert_eq!(ab_lines.len(), 2, "expected 2 split sites, got:\n{ab_txt}");
+    for (line, expected_pos) in ab_lines.iter().zip(["120", "125"]) {
+        let c: Vec<&str> = line.split('\t').collect();
+        assert_eq!(c[1], expected_pos);
+        assert!(
+            c[7].split(';').any(|kv| kv == "AB=0.5"),
+            "expected INFO/AB=0.5 in {line}"
+        );
+        let fmt_keys: Vec<&str> = c[8].split(':').collect();
+        let fmt_vals: Vec<&str> = c[9].split(':').collect();
+        let ad_idx = fmt_keys.iter().position(|&k| k == "AD").expect("missing AD");
+        assert_eq!(fmt_vals[ad_idx], "15,15", "expected folded AD=15,15 in {line}");
+        let vaf_idx = fmt_keys.iter().position(|&k| k == "VAF").expect("missing VAF");
+        assert_eq!(fmt_vals[vaf_idx], "0.5", "expected VAF=0.5 in {line}");
+    }
+    Ok(())
+}

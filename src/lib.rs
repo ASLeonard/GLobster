@@ -29,7 +29,7 @@ use crate::index::{
     ContigInfo, IoCounters, RingPrefetcher, RingReaderStats, SampleDataset, SampleStreamState,
     TargetInterval, TargetRegions, load_cohort_metadata_full, overlaps_sorted_intervals,
     plan_macro_regions_with_targets, read_sample_intervals, read_sample_macro_region,
-    read_sample_sub_region_with_options,
+    read_sample_sub_region_with_options, resolve_window_emit_targets,
 };
 use crate::norm::{NormWindowSpec, normalize_window_table_in_place, open_and_validate_fasta};
 use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, PloidyConfig};
@@ -1197,6 +1197,7 @@ fn build_macro_batches(
 
 fn build_batch_slots_and_tasks<'a>(
     batch_regions: &'a [MacroRegion],
+    emit_targets: Option<&TargetRegions>,
     samples: &'a [SampleDataset],
     sample_names: &[String],
     ploidy_config: &PloidyConfig,
@@ -1229,11 +1230,8 @@ fn build_batch_slots_and_tasks<'a>(
 
         for win_id in start_win..=end_win {
             let (win_start, win_end) = region.window_bounds(win_id);
-            let (overlaps_targets, win_targets) = match region.window_target_intervals(win_id) {
-                None => (true, None),
-                Some(clipped) if clipped.is_empty() => (false, None),
-                Some(clipped) => (true, Some(clipped)),
-            };
+            let (overlaps_targets, win_targets) =
+                resolve_window_emit_targets(emit_targets, &region.contig_name, win_start, win_end);
             slots.push(WindowSlot {
                 batch_contig_idx,
                 contig_id: region.contig_id,
@@ -1831,6 +1829,7 @@ fn format_ingest_diagnostics(stats: &BatchIngestStats) -> String {
 
 fn build_batch_slots_and_region_plans<'a>(
     batch_regions: &'a [MacroRegion],
+    emit_targets: Option<&TargetRegions>,
     sample_names: &[String],
     ploidy_config: &PloidyConfig,
 ) -> (
@@ -1861,11 +1860,8 @@ fn build_batch_slots_and_region_plans<'a>(
 
         for win_id in start_win..=end_win {
             let (win_start, win_end) = region.window_bounds(win_id);
-            let (overlaps_targets, win_targets) = match region.window_target_intervals(win_id) {
-                None => (true, None),
-                Some(clipped) if clipped.is_empty() => (false, None),
-                Some(clipped) => (true, Some(clipped)),
-            };
+            let (overlaps_targets, win_targets) =
+                resolve_window_emit_targets(emit_targets, &region.contig_name, win_start, win_end);
             slots.push(WindowSlot {
                 batch_contig_idx,
                 contig_id: region.contig_id,
@@ -2036,6 +2032,7 @@ fn build_ingest_thread_pool(
 fn ingest_batch_in_memory<'a>(
     batch_idx: usize,
     batch_regions: &[MacroRegion],
+    emit_targets: Option<&TargetRegions>,
     samples: &'a [SampleDataset],
     sample_names: &[String],
     contig_ranks: &HashMap<&[u8], usize>,
@@ -2053,8 +2050,12 @@ fn ingest_batch_in_memory<'a>(
     let batch_desc = describe_batch_regions(batch_regions);
 
     if let Some(streams) = sample_streams {
-        let (slots, ploidy_contexts, region_plans) =
-            build_batch_slots_and_region_plans(batch_regions, sample_names, ploidy_config);
+        let (slots, ploidy_contexts, region_plans) = build_batch_slots_and_region_plans(
+            batch_regions,
+            emit_targets,
+            sample_names,
+            ploidy_config,
+        );
         if slots.is_empty() {
             return Ok(None);
         }
@@ -2335,6 +2336,7 @@ fn ingest_batch_in_memory<'a>(
 
     let (slots, ploidy_contexts, tasks) = build_batch_slots_and_tasks(
         batch_regions,
+        emit_targets,
         samples,
         sample_names,
         ploidy_config,
@@ -2765,6 +2767,28 @@ fn pop_held_window_slot(
     })
 }
 
+fn build_fasta_fetch_targets(
+    emit_targets: Option<&TargetRegions>,
+    fasta: Option<&crate::export::IndexedFasta>,
+    active_contigs: &[ContigInfo],
+    window_size: u32,
+) -> Option<TargetRegions> {
+    let (tr, fa) = (emit_targets?, fasta?);
+    let pad_bp = (window_size / 2).max(1);
+    let contig_lengths: HashMap<&str, u32> = active_contigs
+        .iter()
+        .filter_map(|c| {
+            let len = fa
+                .contig_length(&c.name)
+                .and_then(|l| u32::try_from(l).ok())
+                .or(c.length)?;
+            Some((c.name.as_str(), len))
+        })
+        .collect();
+    Some(tr.padded_right(pad_bp, &contig_lengths))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn normalize_batch_table(
     slots: &[WindowSlot],
     ploidy_contexts: &[ContigPloidyContext],
@@ -2772,6 +2796,7 @@ fn normalize_batch_table(
     table: &mut [Vec<PackedWindowBuffer>],
     fasta: &crate::export::IndexedFasta,
     first_is_cont: bool,
+    has_prepended_held: bool,
 ) -> Result<usize> {
     let specs: Vec<NormWindowSpec<'_>> = slots
         .iter()
@@ -2783,6 +2808,7 @@ fn normalize_batch_table(
             win_end: s.win_end,
             ploidy_ctx: Some(&ploidy_contexts[s.batch_contig_idx]),
             is_emitted_contig_continuation: i == 0 && first_is_cont,
+            already_normalized: i == 0 && has_prepended_held,
         })
         .collect();
     normalize_window_table_in_place(&specs, slot_has_variants, table, fasta)
@@ -2796,8 +2822,9 @@ fn emit_fasta_config_notes(
     if let Some(tr) = target_regions
         && tr.validate_whole_contigs(active_contigs).is_err()
     {
+        let min_pad = (window_size / 2).max(1);
         eprintln!(
-            "[globster] Note: --fasta is active with partial-contig --regions/-r/-R; right-anchored indels or tandem repeats originating outside the fetched target window(s) cannot shift left into the target interval (use whole-contig -r <CONTIG> or pad target intervals for exact boundary parity)."
+            "[globster] Note: --fasta is active with partial-contig --regions/-r/-R; 3' target edges are padded by at least {min_pad} bp (snapped to --window-size {window_size} bp) during ingest, though extreme repeats originating beyond the padded fetch window cannot shift left into the target interval."
         );
     }
     if window_size < 1_000 {
@@ -3175,11 +3202,19 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     if fasta.is_some() {
         emit_fasta_config_notes(config.target_regions.as_ref(), &active_contigs, config.window_size);
     }
+    let padded_fetch_targets = build_fasta_fetch_targets(
+        config.target_regions.as_ref(),
+        fasta.as_ref(),
+        &active_contigs,
+        config.window_size,
+    );
     let macro_regions = plan_macro_regions_with_targets(
         &active_contigs,
         config.macro_region_size,
         config.window_size,
-        config.target_regions.as_ref(),
+        padded_fetch_targets
+            .as_ref()
+            .or(config.target_regions.as_ref()),
     );
     let metadata_load_secs = t_meta.elapsed().as_secs_f64();
 
@@ -3494,6 +3529,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                     };
 
                     let mut first_is_cont = false;
+                    let mut has_prepended_held = false;
                     if let Some(held) = carry_slot.take() {
                         let contiguous = slots.first().is_some_and(|first| {
                             held.slot.contig_id == first.contig_id
@@ -3507,6 +3543,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                                 &mut slot_has_variants,
                                 &mut table,
                             );
+                            has_prepended_held = true;
                         } else if !flush_held_window_slot(
                             held,
                             batch_writer,
@@ -3533,6 +3570,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         &mut table,
                         fa,
                         first_is_cont,
+                        has_prepended_held,
                     )?;
                     carry_slot = pop_held_window_slot(
                         &mut slots,
@@ -3677,6 +3715,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
 
         let (tx_ingest, rx_ingest) = std::sync::mpsc::sync_channel::<IngestedBatch>(1);
         let batches_ref = &batches;
+        let emit_targets_ref = config.target_regions.as_ref();
         let samples_ref = &cohort.samples;
         let sample_names_ref = &sample_names;
         let contig_ranks_ref = &contig_ranks;
@@ -3703,6 +3742,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         ingest_batch_in_memory(
                             batch_idx,
                             batch_regions,
+                            emit_targets_ref,
                             samples_ref,
                             sample_names_ref,
                             contig_ranks_ref,
@@ -4053,12 +4093,20 @@ fn run_store_merge_pipeline(
             config.window_size,
         );
     }
+    let padded_fetch_targets = build_fasta_fetch_targets(
+        config.target_regions.as_ref(),
+        fasta.as_ref(),
+        &active_contigs,
+        config.window_size,
+    );
 
     let macro_regions = plan_macro_regions_with_targets(
         &active_contigs,
         config.macro_region_size,
         config.window_size,
-        config.target_regions.as_ref(),
+        padded_fetch_targets
+            .as_ref()
+            .or(config.target_regions.as_ref()),
     );
     let metadata_load_secs = t_meta.elapsed().as_secs_f64();
 
@@ -4405,6 +4453,7 @@ fn run_store_merge_pipeline(
             std::sync::mpsc::sync_channel::<PrefetchedStoreBatch<'_>>(store_prefetch_depth);
         let (tx_ingest, rx_ingest) = std::sync::mpsc::sync_channel::<StoreIngestedBatch>(1);
         let batches_ref = &batches;
+        let emit_targets_ref = config.target_regions.as_ref();
         let store_reader_ref = &store_reader;
         let store_smap_ref = &store_smap;
         let new_samples_ref = &new_samples;
@@ -4425,6 +4474,7 @@ fn run_store_merge_pipeline(
                     let t_pf = Instant::now();
                     let (slots, ploidy_contexts, region_plans) = build_batch_slots_and_region_plans(
                         batch_regions,
+                        emit_targets_ref,
                         all_sample_names_ref,
                         ploidy_ref,
                     );
@@ -4740,6 +4790,7 @@ fn run_store_merge_pipeline(
                         };
 
                         let mut first_is_cont = false;
+                        let mut has_prepended_held = false;
                         if let Some(held) = carry_slot.take() {
                             let contiguous = slots.first().is_some_and(|first| {
                                 held.slot.contig_id == first.contig_id
@@ -4754,6 +4805,7 @@ fn run_store_merge_pipeline(
                                     &mut slot_has_variants,
                                     &mut table,
                                 );
+                                has_prepended_held = true;
                             } else if !flush_held_window_slot(
                                 held,
                                 &mut batch_writer,
@@ -4780,6 +4832,7 @@ fn run_store_merge_pipeline(
                             &mut table,
                             fa,
                             first_is_cont,
+                            has_prepended_held,
                         )?;
                         carry_slot = pop_held_window_slot(
                             &mut slots,
@@ -5594,12 +5647,16 @@ fn run_pvcf_update_pipeline(
             .into_par_iter()
             .map(|w_idx| {
                 let win_id = start_win + (w_idx as u32);
-                let win_targets = match region.window_target_intervals(win_id) {
-                    None => None,
-                    Some(clipped) if clipped.is_empty() => return (Vec::new(), Vec::new()),
-                    Some(clipped) => Some(clipped),
-                };
                 let (win_start, win_end) = region.window_bounds(win_id);
+                let (overlaps_targets, win_targets) = resolve_window_emit_targets(
+                    config.target_regions.as_ref(),
+                    &region.contig_name,
+                    win_start,
+                    win_end,
+                );
+                if !overlaps_targets {
+                    return (Vec::new(), Vec::new());
+                }
                 classify_window_dirty_intervals(
                     &pvcf_data.window_records[w_idx],
                     &pvcf_data.spanning_records[w_idx],
@@ -5713,12 +5770,16 @@ fn run_pvcf_update_pipeline(
         let build_window_records =
             |w_idx: usize, mut sample_buffers: Vec<PackedWindowBuffer>| -> Result<Vec<MergedSiteRecord>> {
                 let win_id = start_win + (w_idx as u32);
-                let win_targets = match region.window_target_intervals(win_id) {
-                    None => None,
-                    Some(clipped) if clipped.is_empty() => return Ok(Vec::new()),
-                    Some(clipped) => Some(clipped),
-                };
                 let (win_start, win_end) = region.window_bounds(win_id);
+                let (overlaps_targets, win_targets) = resolve_window_emit_targets(
+                    config.target_regions.as_ref(),
+                    &region.contig_name,
+                    win_start,
+                    win_end,
+                );
+                if !overlaps_targets {
+                    return Ok(Vec::new());
+                }
             if let (Some(targets), Some(contig_targets)) =
                 (win_targets.as_deref(), contig_targets)
             {
