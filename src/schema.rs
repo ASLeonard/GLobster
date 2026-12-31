@@ -1,4 +1,3 @@
-use bytemuck::{Pod, Zeroable};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt;
@@ -21,10 +20,9 @@ pub const REF_FLAG_SPLIT_CONT: u8 = 1 << 7;
 
 /// Compact 28-byte representation of a DeepVariant `<*>` reference-confidence block.
 ///
-/// Layout is strictly 28 bytes with zero padding (`#[repr(C)]`, `Pod`, `Zeroable`),
-/// allowing zero-copy casting of `&[RefBlock]` slices to/from `&[u8]`.
+/// Layout is strictly 28 bytes with zero implicit padding (`#[repr(C)]`).
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RefBlock {
     /// 1-based inclusive start coordinate on the contig.
     pub start: u32,
@@ -210,16 +208,18 @@ impl RefBlock {
         }
     }
 
-    /// Compares all non-coordinate `RefBlock` attributes via fixed-width integer loads
-    /// while ignoring `start`, `end`, and the trailing 3 `reserved` padding bytes.
+    /// Compares all non-coordinate `RefBlock` attributes while ignoring `start`, `end`,
+    /// and the trailing 3 `reserved` padding bytes.
     #[inline(always)]
-    pub fn same_attrs(&self, other: &Self) -> bool {
-        let ab = bytemuck::bytes_of(self);
-        let bb = bytemuck::bytes_of(other);
-        u64::from_ne_bytes(ab[8..16].try_into().unwrap())
-            == u64::from_ne_bytes(bb[8..16].try_into().unwrap())
-            && u64::from_ne_bytes(ab[16..24].try_into().unwrap())
-                == u64::from_ne_bytes(bb[16..24].try_into().unwrap())
+    pub const fn same_attrs(&self, other: &Self) -> bool {
+        self.ps == other.ps
+            && self.dp == other.dp
+            && self.min_dp == other.min_dp
+            && self.pl_00 == other.pl_00
+            && self.pl_01 == other.pl_01
+            && self.pl_11 == other.pl_11
+            && self.gq == other.gq
+            && self.flags == other.flags
             && self.filter == other.filter
     }
 }
@@ -1902,6 +1902,29 @@ mod tests {
         assert_eq!(clamped_w1.end, 105_000);
 
         assert!(block.clamp(200_001, 300_000).is_none());
+
+        assert!(block.same_attrs(&clamped_w0));
+        assert!(block.same_attrs(&RefBlock {
+            start: 1,
+            end: 2,
+            reserved: [1, 2, 3],
+            ..block
+        }));
+        assert!(!block.same_attrs(&RefBlock { ps: 1, ..block }));
+        assert!(!block.same_attrs(&RefBlock { dp: 33, ..block }));
+        assert!(!block.same_attrs(&RefBlock { min_dp: 33, ..block }));
+        assert!(!block.same_attrs(&RefBlock { pl_00: 1, ..block }));
+        assert!(!block.same_attrs(&RefBlock { pl_01: 61, ..block }));
+        assert!(!block.same_attrs(&RefBlock { pl_11: 901, ..block }));
+        assert!(!block.same_attrs(&RefBlock { gq: 51, ..block }));
+        assert!(!block.same_attrs(&RefBlock {
+            flags: block.flags ^ REF_FLAG_PHASED,
+            ..block
+        }));
+        assert!(!block.same_attrs(&RefBlock {
+            filter: FilterStatus::LowQual as u8,
+            ..block
+        }));
     }
 
     #[test]

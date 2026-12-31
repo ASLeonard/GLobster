@@ -17,13 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-#[cfg(feature = "mimalloc")]
-use mimalloc::MiMalloc;
 use rayon::prelude::*;
-
-#[cfg(feature = "mimalloc")]
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
 
 use crate::genotyper::{
     DefaultDeepVariantAggregator, FilterConfig, MergedSiteRecord, VariantIdMode,
@@ -785,28 +779,11 @@ pub fn auto_stream_io_params_with_budget(
 }
 
 #[inline]
-fn trim_allocator_memory() {
+fn trim_allocator_memory_startup() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         let _ = libc::malloc_trim(0);
     }
-}
-
-#[inline]
-fn trim_allocator_memory_startup() {
-    #[cfg(feature = "mimalloc")]
-    {
-        unsafe extern "C" {
-            fn mi_collect(force: bool);
-        }
-        rayon::broadcast(|_| unsafe {
-            mi_collect(true);
-        });
-        unsafe {
-            mi_collect(true);
-        }
-    }
-    trim_allocator_memory();
 }
 
 /// Parses total physical RAM in bytes from Linux `/proc/meminfo` (`MemTotal:` in KiB).
