@@ -1,7 +1,7 @@
 use crate::schema::{
-    AlleleBytes, CompactSlice, FilterStatus, GenotypeAllele, PackedWindowBuffer, REF_FLAG_HAPLOID,
-    REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, StackVec, VariantRecord,
-    VariantStorage,
+    AlleleBytes, CompactSlice, CompactVec, FilterStatus, GenotypeAllele, PackedWindowBuffer,
+    REF_FLAG_HAPLOID, REF_FLAG_HAS_GQ, REF_FLAG_MISSING_GT, REF_FLAG_PHASED, RefBlock, StackVec,
+    VariantRecord, VariantStorage,
 };
 use anyhow::{Result, bail};
 
@@ -1199,15 +1199,16 @@ fn consume_gt_colon(rem: &mut &[u8]) -> ([GenotypeAllele; 2], bool) {
 
 #[inline]
 fn parse_alt_alleles(mut alt_col: &[u8]) -> (CompactSlice<AlleleBytes, 1>, bool) {
-    let mut alt_alleles: CompactSlice<AlleleBytes, 1> = CompactSlice::new();
     if alt_col.len() == 5
         && alt_col[1..5] == *b",<*>"
         && alt_col[0] != b','
         && alt_col[0] != b'.'
     {
+        let mut alt_alleles: CompactSlice<AlleleBytes, 1> = CompactSlice::new();
         alt_alleles.push(AlleleBytes::from_bytes(&alt_col[..1]));
         return (alt_alleles, true);
     }
+    let mut alt_alleles: CompactVec<AlleleBytes, 1> = CompactVec::new();
     let mut saw_symbolic_non_ref = false;
     while let Some(alt) = next_delim_field(&mut alt_col, b',') {
         if alt == b"<*>" || alt == b"<NON_REF>" {
@@ -1219,7 +1220,7 @@ fn parse_alt_alleles(mut alt_col: &[u8]) -> (CompactSlice<AlleleBytes, 1>, bool)
         }
         alt_alleles.push(AlleleBytes::from_bytes(alt));
     }
-    (alt_alleles, saw_symbolic_non_ref)
+    (alt_alleles.into_compact(), saw_symbolic_non_ref)
 }
 
 #[cold]
@@ -1381,7 +1382,12 @@ fn parse_variant_record(
         && (&format_col[16..] == b"PL" || &format_col[16..] == b"PS:PL")
     {
         let a0 = &alt_col[..alt_col.len() - 4];
-        if !a0.is_empty() && a0 != b"." && find_byte(a0, b',').is_none() {
+        if !a0.is_empty()
+            && a0 != b"."
+            && a0 != b"<*>"
+            && a0 != b"<NON_REF>"
+            && find_byte(a0, b',').is_none()
+        {
             let has_ps = format_col.len() == 21;
             let mut rem = sample_col;
             let (gt, phased) = consume_gt_colon(&mut rem);
@@ -2573,5 +2579,52 @@ mod tests {
         assert_eq!(rb_end.start, 110);
         assert_eq!(rb_end.end, 120);
         assert_eq!((rb_end.pl_00, rb_end.pl_01, rb_end.pl_11), (0, 30, 300));
+    }
+
+    #[test]
+    fn test_rejects_symbolic_only_biallelic_fast_path_and_parses_many_alts() {
+        let symbolic_cases: &[&[u8]] = &[
+            b"100\t.\tA\t<*>,<*>\t50\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:30:15,15:0.5:550,0,520,550,580,990",
+            b"100\t.\tA\t<NON_REF>,<*>\t50\tPASS\t.\tGT:GQ:DP:AD:VAF:PS:PL\t0|1:48:30:15,15:0.5:100:550,0,520,550,580,990",
+        ];
+        for body in symbolic_cases {
+            let err_line = parse_gvcf_line_after_chrom_with_options(b"chr1", body, false)
+                .unwrap_err();
+            assert!(
+                err_line.to_string().contains("has no concrete ALT alleles"),
+                "unexpected line error for {}: {err_line}",
+                String::from_utf8_lossy(body)
+            );
+            let mut with_nl = body.to_vec();
+            with_nl.push(b'\n');
+            let err_stream =
+                parse_record_after_chrom_eol(&with_nl, &mut SampleParserState::default())
+                    .unwrap_err();
+            assert!(
+                err_stream.to_string().contains("has no concrete ALT alleles"),
+                "unexpected stream error for {}: {err_stream}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        let multi_line = b"200\t.\tA\tC,G,T,AC,AG,AT,<*>\t60\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/2:50:40:0,20,20,0,0,0,0,0:0.5,0.5,0,0,0,0:990,500,500,500,0,500\n";
+        let StreamRecord::Variant(v_multi, _) =
+            parse_record_after_chrom_eol(multi_line, &mut SampleParserState::default()).unwrap()
+        else {
+            panic!("expected Variant");
+        };
+        assert_eq!(v_multi.alt_count(), 6);
+        let alts: Vec<&[u8]> = v_multi.iter_alts().collect();
+        assert_eq!(
+            alts,
+            vec![
+                b"C".as_slice(),
+                b"G".as_slice(),
+                b"T".as_slice(),
+                b"AC".as_slice(),
+                b"AG".as_slice(),
+                b"AT".as_slice(),
+            ]
+        );
     }
 }

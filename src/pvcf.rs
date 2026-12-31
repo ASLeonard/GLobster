@@ -2109,13 +2109,14 @@ fn bcf_record_buf_to_merged(
         .map(|p| usize::from(p) as u32)
         .ok_or_else(|| anyhow!("BCF record missing POS"))?;
     let ref_allele = AlleleBytes::from_slice(rec_buf.reference_bases().as_bytes());
-    let mut alt_alleles: CompactSlice<AlleleBytes, 2> = CompactSlice::new();
+    let mut alt_alleles_b: CompactVec<AlleleBytes, 2> = CompactVec::new();
     for alt in rec_buf.alternate_bases().as_ref() {
         let alt_str = alt
             .as_deref()
             .ok_or_else(|| anyhow!("BCF record contains missing ALT allele"))?;
-        alt_alleles.push(AlleleBytes::from_slice(alt_str.as_bytes()));
+        alt_alleles_b.push(AlleleBytes::from_slice(alt_str.as_bytes()));
     }
+    let alt_alleles = alt_alleles_b.into_compact();
     let k = alt_alleles.len();
     let qual = rec_buf.quality_score().unwrap_or(0.0);
 
