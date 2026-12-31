@@ -33,6 +33,7 @@ use crate::index::{
     TargetInterval, TargetRegions, load_cohort_metadata_full, overlaps_sorted_intervals,
     plan_macro_regions_with_targets, plan_sample_stream_spans, read_sample_intervals,
     read_sample_macro_region, read_sample_sub_region_with_options,
+    samples_are_monotonically_ordered,
 };
 use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, PloidyConfig};
 use crate::pvcf::{
@@ -61,13 +62,13 @@ pub const TABIX_MAX_CONTIG_LEN: u32 = 1 << 29;
 pub enum IoMode {
     /// Automatically sort `--regions`/`-r`/`-R` into cohort VCF order and stream all
     /// whole-genome and targeted passes through `RingPrefetcher` when input gVCFs have
-    /// monotonically ordered contigs; warns and falls back to `.tbi`/`.csi` indexed reads when
-    /// gVCFs are non-monotonic.
+    /// monotonically ordered contigs (scoped to targeted contigs when `--regions`/`-r`/`-R` is
+    /// set); warns and falls back to `.tbi`/`.csi` indexed reads when non-monotonic.
     #[default]
     Auto,
     /// Prefer asynchronous ring streaming for whole-genome and `--regions`/`-r`/`-R` passes
-    /// (warns and falls back to indexed when gVCFs have non-monotonic contig orders or ring
-    /// read-ahead is disabled).
+    /// (warns and falls back to indexed when gVCFs have non-monotonic contig orders — scoped to
+    /// targeted contigs when `--regions`/`-r`/`-R` is set — or ring read-ahead is disabled).
     Stream,
     /// Force per-batch `.tbi`/`.csi` indexed reads.
     Indexed,
@@ -1845,10 +1846,27 @@ fn format_ingest_diagnostics(stats: &BatchIngestStats) -> String {
 }
 
 #[inline]
-fn warn_non_monotonic_gvcfs() {
+fn warn_non_monotonic_gvcfs(has_targets: bool) {
+    let scope = if has_targets {
+        "target contigs"
+    } else {
+        "contig order"
+    };
     eprintln!(
-        "[globster] Warning: input gVCFs have non-monotonic contig order; falling back to indexed mode (slower random I/O)."
+        "[globster] Warning: input gVCFs have non-monotonic {scope}; falling back to indexed mode (slower random I/O)."
     );
+}
+
+fn build_stream_contig_ranks<'a>(
+    contigs: &'a [ContigInfo],
+    targets: Option<&TargetRegions>,
+) -> HashMap<&'a [u8], usize> {
+    contigs
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| targets.is_none_or(|t| t.contains_contig(&c.name)))
+        .map(|(i, c)| (c.name.as_bytes(), i))
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2798,7 +2816,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let (cohort, mut use_stream, mut stream_fallback_reason) = if wants_stream {
         let meta =
             load_cohort_metadata_full(&config.input_gvcfs, keep_indexes, capture_raw_headers)?;
-        if meta.is_monotonically_ordered() {
+        if meta.is_monotonically_ordered_for_targets(config.target_regions.as_ref()) {
             if !keep_indexes {
                 trim_allocator_memory_startup();
             }
@@ -2809,7 +2827,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
             } else {
                 load_cohort_metadata_full(&config.input_gvcfs, true, capture_raw_headers)?
             };
-            warn_non_monotonic_gvcfs();
+            warn_non_monotonic_gvcfs(config.target_regions.is_some());
             (full_meta, false, None)
         }
     } else {
@@ -3064,12 +3082,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     }
 
     let split_large_regions = num_samples < num_threads * 4;
-    let contig_ranks: HashMap<&[u8], usize> = cohort
-        .contigs
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.name.as_bytes(), i))
-        .collect();
+    let contig_ranks = build_stream_contig_ranks(&cohort.contigs, config.target_regions.as_ref());
 
     let last_writer_timing = WriterTimingAtomics::default();
     let last_writer_timing_ref = &last_writer_timing;
@@ -3780,29 +3793,6 @@ fn reconcile_pvcf_provenance(
     out
 }
 
-fn samples_are_monotonically_ordered(samples: &[SampleDataset], contigs: &[ContigInfo]) -> bool {
-    let rank: HashMap<&str, usize> = contigs
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.name.as_str(), i))
-        .collect();
-    for sample in samples {
-        let mut prev: Option<usize> = None;
-        for name in sample.index.active_contig_names() {
-            let Some(&r) = rank.get(name.as_str()) else {
-                return false;
-            };
-            if let Some(p) = prev
-                && r <= p
-            {
-                return false;
-            }
-            prev = Some(r);
-        }
-    }
-    true
-}
-
 fn run_store_merge_pipeline(
     config: &MergeConfig,
     store_dir: &std::path::Path,
@@ -4082,10 +4072,11 @@ fn run_store_merge_pipeline(
         && config.io_config.mode != IoMode::Indexed
         && config.io_config.read_ahead_blocks != Some(0)
     {
-        if samples_are_monotonically_ordered(&new_samples, &contigs) {
+        if samples_are_monotonically_ordered(&new_samples, &contigs, config.target_regions.as_ref())
+        {
             true
         } else {
-            warn_non_monotonic_gvcfs();
+            warn_non_monotonic_gvcfs(config.target_regions.is_some());
             false
         }
     } else {
@@ -4138,11 +4129,7 @@ fn run_store_merge_pipeline(
     });
     let new_sample_names: Vec<String> = new_samples.iter().map(|s| s.sample_name.clone()).collect();
     let new_sample_coverage = SampleCoverageTracker::new(num_new);
-    let contig_ranks: HashMap<&[u8], usize> = contigs
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.name.as_bytes(), i))
-        .collect();
+    let contig_ranks = build_stream_contig_ranks(&contigs, config.target_regions.as_ref());
 
     if config.verbose {
         eprintln!(
@@ -5240,10 +5227,11 @@ fn run_pvcf_update_pipeline(
         && config.io_config.mode != IoMode::Indexed
         && config.io_config.read_ahead_blocks != Some(0)
     {
-        if samples_are_monotonically_ordered(&new_samples, &contigs) {
+        if samples_are_monotonically_ordered(&new_samples, &contigs, config.target_regions.as_ref())
+        {
             true
         } else {
-            warn_non_monotonic_gvcfs();
+            warn_non_monotonic_gvcfs(config.target_regions.is_some());
             false
         }
     } else {
@@ -5279,11 +5267,7 @@ fn run_pvcf_update_pipeline(
             .collect()
     });
     let new_sample_coverage = SampleCoverageTracker::new(new_samples.len());
-    let new_contig_ranks: HashMap<&[u8], usize> = contigs
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.name.as_bytes(), i))
-        .collect();
+    let new_contig_ranks = build_stream_contig_ranks(&contigs, config.target_regions.as_ref());
     let new_all_indices: Vec<usize> = (0..new_samples.len()).collect();
 
     let mut total_variant_sites = 0usize;
@@ -8951,6 +8935,7 @@ chr1\t20500\t.\tA\tG,<*>\t65.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:52:34:17,17,0:0
 chr1\t20501\t.\tC\t<*>\t0\t.\tEND=32766\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
 chr1\t32767\t.\tACGTA\tA,<*>\t72.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0:0.5,0:720,0,680,750,710,990
 chr1\t32772\t.\tG\t<*>\t0\t.\tEND=65536\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+//BGZF_FLUSH
 {}chr2\t10000\t.\tC\tT,<*>\t58.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:48:32:16,16,0:0.5,0:580,0,540,610,570,990
 chr2\t10001\t.\tA\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
 chr3\t1\t.\tN\t<*>\t0\t.\tEND=9999\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,60,600
@@ -9030,10 +9015,34 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
             planned_spans[0]
         );
 
+        let bb_targets = parse_t("chr1:1-10000,chr1:32769-40000,chr3:1-30000")?;
+        let bb_regions = plan_macro_regions_with_targets(
+            &meta.active_contigs(),
+            65_536,
+            16_384,
+            Some(&bb_targets),
+        );
+        let bb_spans = plan_sample_stream_spans(&meta.samples, &bb_regions, 4096)?;
+        assert!(
+            bb_spans[0].len() >= 2,
+            "expected multi-span jump for block_boundary_coalesce, got {:?}",
+            bb_spans[0]
+        );
+        let (_, bb_first_end_upos): (u64, u16) = bb_spans[0][0].end_vpos.into();
+        assert_eq!(
+            bb_first_end_upos, 0,
+            "expected flushed end_upos == 0 on first coalesced span, got {:?}",
+            bb_spans[0][0]
+        );
+
         for (label, spec) in [
             ("chr2", "chr2"),
             ("reordered_gap", "chr3:1-30000,chr1:20000-40000"),
             ("reordered_intra", "chr1:32769-40000,chr1:1-10000"),
+            (
+                "block_boundary_coalesce",
+                "chr1:1-10000,chr1:32769-40000,chr3:1-30000",
+            ),
         ] {
             let targets = parse_t(spec)?;
             let idx_out = dir.path().join(format!("{label}_idx.vcf.gz"));
@@ -9056,7 +9065,15 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
                 io_config: st_io,
                 ..MergeConfig::default()
             })?;
-            assert_eq!(read_vcf(&st_out)?, read_vcf(&idx_out)?, "case={label}");
+            let st_bytes = read_vcf(&st_out)?;
+            assert_eq!(st_bytes, read_vcf(&idx_out)?, "case={label}");
+            if label == "block_boundary_coalesce" {
+                let st_text = std::str::from_utf8(&st_bytes)?;
+                assert!(
+                    st_text.contains("chr3\t10000\t"),
+                    "expected chr3:10000 in block_boundary_coalesce output"
+                );
+            }
             assert!(st_stats.total_pread_calls > 0, "case={label}");
         }
 
@@ -9091,6 +9108,121 @@ chr3\t1\t.\tN\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
                 })?;
             }
             assert_eq!(read_vcf(&st_out)?, read_vcf(&idx_out)?, "pipeline={label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_target_scoped_monotonicity_streams_despite_shuffled_untargeted_decoys() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (s1, s2) = (dir.path().join("S1.g.vcf.gz"), dir.path().join("S2.g.vcf.gz"));
+        write_indexed_gvcf_from_str(
+            &s1,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=32768>
+##contig=<ID=chr2,length=32768>
+##contig=<ID=chrDecoyA,length=16384>
+##contig=<ID=chrDecoyB,length=16384>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=4999\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr1\t5000\t.\tG\tA,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:32:16,16,0:0.5,0:600,0,560,630,590,990
+chr1\t5001\t.\tT\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr2\t1\t.\tN\t<*>\t0\t.\tEND=9999\tGT:DP:GQ:MIN_DP:PL\t0/0:32:50:28:0,60,600
+chr2\t10000\t.\tC\tT,<*>\t62.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0:0.5,0:620,0,580,650,610,990
+chr2\t10001\t.\tA\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:28:45:24:0,45,450
+chrDecoyA\t1\t.\tN\t<*>\t0\t.\tEND=16384\tGT:DP:GQ:MIN_DP:PL\t0/0:20:40:15:0,40,400
+chrDecoyB\t1\t.\tN\t<*>\t0\t.\tEND=16384\tGT:DP:GQ:MIN_DP:PL\t0/0:20:40:15:0,40,400
+",
+        )?;
+        write_indexed_gvcf_from_str(
+            &s2,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=32768>
+##contig=<ID=chr2,length=32768>
+##contig=<ID=chrDecoyA,length=16384>
+##contig=<ID=chrDecoyB,length=16384>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2
+chrDecoyB\t1\t.\tN\t<*>\t0\t.\tEND=16384\tGT:DP:GQ:MIN_DP:PL\t0/0:20:40:15:0,40,400
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chrDecoyA\t1\t.\tN\t<*>\t0\t.\tEND=16384\tGT:DP:GQ:MIN_DP:PL\t0/0:20:40:15:0,40,400
+chr2\t1\t.\tN\t<*>\t0\t.\tEND=9999\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr2\t10000\t.\tC\tT,<*>\t70.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:55:35:0,35,0:1,0:700,105,0,700,105,700
+chr2\t10001\t.\tA\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+",
+        )?;
+
+        let all = vec![s1, s2];
+        let meta = load_cohort_metadata_full(&all, true, false)?;
+        let parse_t = |spec: &str| -> Result<TargetRegions> {
+            let mut t = TargetRegions::new();
+            t.add_region_str(spec)?;
+            Ok(t)
+        };
+        let t_chr2 = parse_t("chr2")?;
+        let t_chr12 = parse_t("chr1,chr2")?;
+
+        assert!(!meta.is_monotonically_ordered());
+        assert!(meta.is_monotonically_ordered_for_targets(Some(&t_chr2)));
+        assert!(meta.is_monotonically_ordered_for_targets(Some(&t_chr12)));
+
+        let mut reversed_contigs = meta.contigs.clone();
+        reversed_contigs.swap(0, 1);
+        assert!(!samples_are_monotonically_ordered(
+            &meta.samples,
+            &reversed_contigs,
+            Some(&t_chr12)
+        ));
+
+        let idx_io = IoConfig {
+            mode: IoMode::Indexed,
+            read_buffer_kb: Some(4),
+            read_ahead_blocks: Some(0),
+            ..IoConfig::default()
+        };
+        let st_io = IoConfig {
+            mode: IoMode::Stream,
+            read_buffer_kb: Some(4),
+            read_ahead_blocks: Some(2),
+            ..IoConfig::default()
+        };
+        let read_vcf = |p: &Path| -> Result<Vec<u8>> {
+            let mut r = bgzf::io::Reader::new(File::open(p)?);
+            let mut out = Vec::new();
+            r.read_to_end(&mut out)?;
+            Ok(out)
+        };
+
+        for (label, targets) in [("chr2", &t_chr2), ("chr1_chr2", &t_chr12)] {
+            let idx_out = dir.path().join(format!("{label}_idx.vcf.gz"));
+            let st_out = dir.path().join(format!("{label}_st.vcf.gz"));
+            run_merge_pipeline(&MergeConfig {
+                input_gvcfs: all.clone(),
+                output_vcf: idx_out.clone(),
+                target_regions: Some(targets.clone()),
+                macro_region_size: 32_768,
+                window_size: 16_384,
+                io_config: idx_io,
+                ..MergeConfig::default()
+            })?;
+            let st_stats = run_merge_pipeline(&MergeConfig {
+                input_gvcfs: all.clone(),
+                output_vcf: st_out.clone(),
+                target_regions: Some(targets.clone()),
+                macro_region_size: 32_768,
+                window_size: 16_384,
+                io_config: st_io,
+                ..MergeConfig::default()
+            })?;
+            let st_bytes = read_vcf(&st_out)?;
+            assert_eq!(st_bytes, read_vcf(&idx_out)?, "case={label}");
+            let st_text = std::str::from_utf8(&st_bytes)?;
+            assert!(
+                st_text.contains("chr2\t10000\t"),
+                "expected chr2:10000 in case={label} output"
+            );
+            assert!(st_stats.total_pread_calls > 0, "case={label}");
         }
         Ok(())
     }

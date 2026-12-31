@@ -406,28 +406,48 @@ impl CohortMetadata {
     /// Returns true if every sample's active contigs appear in strictly increasing
     /// cohort contig order (`self.contigs`), enabling single-pass sequential streaming.
     pub fn is_monotonically_ordered(&self) -> bool {
-        let rank: HashMap<&str, usize> = self
-            .contigs
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.name.as_str(), i))
-            .collect();
-        for sample in &self.samples {
-            let mut prev: Option<usize> = None;
-            for name in sample.index.active_contig_names() {
-                let Some(&r) = rank.get(name.as_str()) else {
-                    return false;
-                };
-                if let Some(p) = prev
-                    && r <= p
-                {
-                    return false;
-                }
-                prev = Some(r);
-            }
-        }
-        true
+        self.is_monotonically_ordered_for_targets(None)
     }
+
+    /// Returns true if every sample's active contigs (scoped to `targets` when provided) appear
+    /// in strictly increasing cohort contig order (`self.contigs`), enabling single-pass
+    /// sequential streaming.
+    pub fn is_monotonically_ordered_for_targets(&self, targets: Option<&TargetRegions>) -> bool {
+        samples_are_monotonically_ordered(&self.samples, &self.contigs, targets)
+    }
+}
+
+/// Returns true if every sample's active contigs (scoped to `targets` when provided) appear in
+/// strictly increasing cohort contig order (`contigs`), enabling single-pass sequential streaming.
+pub fn samples_are_monotonically_ordered(
+    samples: &[SampleDataset],
+    contigs: &[ContigInfo],
+    targets: Option<&TargetRegions>,
+) -> bool {
+    let rank: HashMap<&str, usize> = contigs
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| targets.is_none_or(|t| t.contains_contig(&c.name)))
+        .map(|(i, c)| (c.name.as_str(), i))
+        .collect();
+    for sample in samples {
+        let mut prev: Option<usize> = None;
+        for name in sample.index.active_contig_names() {
+            if targets.is_some_and(|t| !t.contains_contig(&name)) {
+                continue;
+            }
+            let Some(&r) = rank.get(name.as_str()) else {
+                return false;
+            };
+            if let Some(p) = prev
+                && r <= p
+            {
+                return false;
+            }
+            prev = Some(r);
+        }
+    }
+    true
 }
 
 /// A 1-based closed genomic interval `[start, end]` on a single contig.
@@ -1940,13 +1960,26 @@ enum PendingRecord {
 const CONSUMER_CV_STRIPES: usize = 64;
 const MIN_EWMA_BATCH_BYTES: usize = 16 * 1024;
 
-/// Per-sample BGZF stream span `[start_vpos, end_vpos)` and conservative compressed end offset
-/// `end_offset` for forward-only `RingPrefetcher` target streaming.
+/// Per-sample BGZF stream span `[start_vpos, end_vpos)` for forward-only `RingPrefetcher`
+/// target streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SampleStreamBounds {
     pub start_vpos: VirtualPosition,
     pub end_vpos: VirtualPosition,
-    pub end_offset: u64,
+}
+
+impl SampleStreamBounds {
+    /// Returns the conservative compressed byte offset upper bound derived directly from
+    /// `self.end_vpos`, ensuring `end_vpos` and its byte ceiling can never drift apart.
+    #[inline]
+    pub fn conservative_end_offset(self) -> u64 {
+        let (end_cpos, end_upos): (u64, u16) = self.end_vpos.into();
+        if end_upos == 0 {
+            end_cpos
+        } else {
+            end_cpos.saturating_add(FAST_BGZF_MAX_ISIZE as u64)
+        }
+    }
 }
 
 /// Plans sorted, disjoint, forward-only BGZF spans per sample across `macro_regions` (which are
@@ -1986,16 +2019,9 @@ pub fn plan_sample_stream_spans(
                     if chunk.start() >= chunk.end() {
                         continue;
                     }
-                    let (end_cpos, end_upos): (u64, u16) = chunk.end().into();
-                    let end_offset = if end_upos == 0 {
-                        end_cpos
-                    } else {
-                        end_cpos.saturating_add(FAST_BGZF_MAX_ISIZE as u64)
-                    };
                     spans.push(SampleStreamBounds {
                         start_vpos: chunk.start(),
                         end_vpos: chunk.end(),
-                        end_offset,
                     });
                 }
             }
@@ -2009,9 +2035,14 @@ pub fn plan_sample_stream_spans(
                     let next = spans[read_idx];
                     let (next_sc, _): (u64, u16) = next.start_vpos.into();
                     let cur = &mut spans[write_idx];
-                    if next_sc <= cur.end_offset.saturating_add(coalesce_gap_bytes) {
-                        cur.end_vpos = cur.end_vpos.max(next.end_vpos);
-                        cur.end_offset = cur.end_offset.max(next.end_offset);
+                    if next_sc
+                        <= cur
+                            .conservative_end_offset()
+                            .saturating_add(coalesce_gap_bytes)
+                    {
+                        if next.end_vpos > cur.end_vpos {
+                            cur.end_vpos = next.end_vpos;
+                        }
                     } else {
                         write_idx += 1;
                         spans[write_idx] = next;
@@ -2248,7 +2279,7 @@ impl RingPrefetcher {
                             (Some(sp), 0u64, 0u64, true)
                         } else {
                             let (sc, _): (u64, u16) = sp[0].start_vpos.into();
-                            let end_off = sp[0].end_offset;
+                            let end_off = sp[0].conservative_end_offset();
                             (Some(sp), sc, end_off, sc >= end_off)
                         }
                     }
@@ -2464,7 +2495,7 @@ impl RingPrefetcher {
                                 if let Some(next_b) = spans.get(slot.cur_span_idx) {
                                     let (sc, _): (u64, u16) = next_b.start_vpos.into();
                                     slot.next_offset = sc;
-                                    slot.cur_span_end = next_b.end_offset;
+                                    slot.cur_span_end = next_b.conservative_end_offset();
                                     slot.last_dropped_offset = sc;
                                     false
                                 } else {
@@ -2595,7 +2626,7 @@ impl RingPrefetcher {
                             if let Some(next_b) = spans.get(slot.cur_span_idx) {
                                 let (sc, _): (u64, u16) = next_b.start_vpos.into();
                                 slot.next_offset = sc;
-                                slot.cur_span_end = next_b.end_offset;
+                                slot.cur_span_end = next_b.conservative_end_offset();
                                 slot.last_dropped_offset = sc;
                             } else {
                                 slot.eof = true;
@@ -4045,22 +4076,30 @@ pub(crate) fn write_indexed_gvcf_from_str(vcf_gz_path: &Path, vcf_text: &str) ->
         Ok(())
     };
 
-    for raw_line in vcf_text.lines() {
+    let mut lines = vcf_text.lines().peekable();
+    while let Some(raw_line) = lines.next() {
         let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
+        if line.is_empty() || line == "//BGZF_FLUSH" {
             continue;
         }
         if block_buf.len() + line.len() + 1 > 32 * 1024 {
             flush_block(&mut file, &mut block_buf, &mut cpos)?;
         }
+        let start_cpos = cpos;
         let start_upos = block_buf.len() as u16;
         block_buf.extend_from_slice(line.as_bytes());
         block_buf.push(b'\n');
-        let end_upos = block_buf.len() as u16;
+        let mut end_vpos = VirtualPosition::try_from((cpos, block_buf.len() as u16))?;
+        if lines
+            .peek()
+            .is_some_and(|next| next.trim_end_matches('\r') == "//BGZF_FLUSH")
+        {
+            flush_block(&mut file, &mut block_buf, &mut cpos)?;
+            end_vpos = VirtualPosition::try_from((cpos, 0))?;
+        }
 
         if !line.starts_with('#') {
-            let start_vpos = VirtualPosition::try_from((cpos, start_upos))?;
-            let end_vpos = VirtualPosition::try_from((cpos, end_upos))?;
+            let start_vpos = VirtualPosition::try_from((start_cpos, start_upos))?;
             let fields: Vec<&str> = line.split('\t').collect();
             if fields.len() >= 8 {
                 let chrom = fields[0];
