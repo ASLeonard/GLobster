@@ -9,8 +9,8 @@
 | `-o`, `--output <PATH>` | Output path (`.vcf.gz`/`.bgz` or `.bcf`; `--compression-level 0` writes uncompressed BGZF) | *Required* (unless `--write-gvcfs`) |
 | `--pvcf`, `--pVCF <PATH>` | Existing indexed population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`) for incremental `N+M` updates | — |
 | `--allow-vcf` | Allow non-gVCF single-sample VCF inputs missing `<*>` / `<NON_REF>` symbolic alleles (non-carrier sites without reference blocks become `./.` and inflate `AF`) | Off (rejects non-gVCF records) |
-| `-r`, `--regions <REGIONS>` | Comma-separated target regions (`chr1`, `chr1:1000-2000`, `chr1:1000`, `chr1:1000-`) | All non-empty contigs |
-| `-R`, `--regions-file <FILE>` | 0-based half-open BED file or region list file | — |
+| `-r`, `--regions <REGIONS>` | Comma-separated target regions (`chr1`, `chr1:1000-2000`, `chr1:1000`, `chr1:1000-`). Sorted internally into cohort VCF order and streamed via `RingPrefetcher` (coalescing gaps `<= --read-buffer-kb` and jumping cleanly across larger gaps). | All non-empty contigs |
+| `-R`, `--regions-file <FILE>` | 0-based half-open BED file or region list file (sorted internally into cohort VCF order and streamed via `RingPrefetcher` when input gVCFs are monotonic) | — |
 | `--csi` | Write a `.csi` index instead of `.tbi` for `.vcf.gz` output | `.tbi` (auto-promotes `.csi` if any contig `> 512 Mb`) |
 | `--no-index` | Disable on-the-fly `.tbi`/`.csi` index generation | Enabled |
 
@@ -68,7 +68,7 @@
 
 | Flag | Description | Default |
 | :--- | :--- | :--- |
-| `--io-mode <MODE>` | Input strategy: `auto` (sequential whole-genome stream if monotonic, else indexed), `stream`, or `indexed` | `auto` |
+| `--io-mode <MODE>` | Input strategy: `auto` (ring stream in VCF order for whole-genome and `-r`/`-R` regions when gVCFs are monotonic; warns and falls back to `indexed` if non-monotonic), `stream`, or `indexed` | `auto` |
 | `--read-buffer-kb <KIB>` | Per-sample sequential read block size in KiB | `4096` in stream mode (unless `--memory-budget` scales down); `64` in indexed mode |
 | `--adaptive-io` | Opt in to adaptive streaming I/O concurrency (scales ring readers up to `2 * min(threads, samples)` when wall-clock throughput improves; steps down on sustained congestion) | Off (fixed `min(threads, samples)` readers) |
 | `--no-adaptive-io` | Explicitly pin ring readers to `min(threads, samples)` (default behavior; kept for compatibility) | Default |
