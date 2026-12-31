@@ -879,3 +879,192 @@ fn test_fasta_norm_cli_haploid_and_unphased_hom_collisions() -> Result<()> {
     assert_eq!(chrm[10].split(':').next().unwrap(), "1");
     Ok(())
 }
+
+#[test]
+fn test_fasta_norm_pichuan_review_cli_regressions() -> Result<()> {
+    let dir = tempdir()?;
+
+    // 1. Partial-contig `--fasta -r chr1:101-120` preserves upstream spanning deletion 95..=105.
+    let seq1 = build_ref(256, &[]);
+    let fa1 = dir.path().join("ref1.fa");
+    write_fasta_and_fai(&fa1, &[("chr1", &seq1)])?;
+    let del_ref = std::str::from_utf8(&seq1[94..105])?;
+    let del_alt = std::str::from_utf8(&seq1[94..95])?;
+    let ref_103 = std::str::from_utf8(&seq1[102..103])?;
+    let alt_103 = if seq1[102] == b'A' { "C" } else { "A" };
+    let s0_1 = write_sample(
+        dir.path(),
+        "S0_1",
+        256,
+        &[
+            ref_line(1, "C", 94),
+            format!("chr1\t95\t.\t{del_ref}\t{del_alt},<*>\t40\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:40:30:0,30,0:1.0,0:200,50,0,300,250,900\n"),
+            ref_line(106, "C", 256),
+        ],
+    )?;
+    let s1_1 = write_sample(
+        dir.path(),
+        "S1_1",
+        256,
+        &[
+            ref_line(1, "C", 102),
+            het_line(103, ref_103, alt_103),
+            ref_line(104, "C", 256),
+        ],
+    )?;
+    let store1 = dir.path().join("store1.glst");
+    run_globster(&[
+        "--window-size", "100",
+        "--macro-region-size", "1000",
+        "--write-store", store1.to_str().unwrap(),
+        s0_1.to_str().unwrap(), s1_1.to_str().unwrap(),
+        "-o", dir.path().join("raw1.bcf").to_str().unwrap(),
+    ]);
+    for (name, extra_args) in [
+        ("r1_stream.vcf.gz", vec!["--io-mode", "stream", s0_1.to_str().unwrap(), s1_1.to_str().unwrap()]),
+        ("r1_indexed.vcf.gz", vec!["--io-mode", "indexed", s0_1.to_str().unwrap(), s1_1.to_str().unwrap()]),
+        ("r1_store.vcf.gz", vec!["--store", store1.to_str().unwrap()]),
+    ] {
+        let out = dir.path().join(name);
+        let mut args = vec![
+            "--fasta", fa1.to_str().unwrap(),
+            "--window-size", "100",
+            "--macro-region-size", "1000",
+            "-r", "chr1:101-120",
+            "-o", out.to_str().unwrap(),
+        ];
+        args.extend(extra_args);
+        run_globster(&args);
+        let txt = read_bgzf_to_string(&out)?;
+        let lines = data_lines(&txt);
+        assert_eq!(lines.len(), 1, "{name} got:\n{txt}");
+        let cols: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(cols[1], "103");
+        assert_eq!(cols[9].split(':').next().unwrap(), "2/2", "{name} line: {}", lines[0]);
+    }
+
+    // 2. Same-pos collision before downstream spanning copy matches across macro-region sizes.
+    let mut poly30 = vec![b'A'];
+    poly30.extend(std::iter::repeat_n(b'T', 30)); // 50=A, 51..=80=T
+    let seq2 = build_ref(128, &[(50, &poly30)]);
+    let fa2 = dir.path().join("ref2.fa");
+    write_fasta_and_fai(&fa2, &[("chr1", &seq2)])?;
+    let del_long_ref = std::str::from_utf8(&seq2[49..80])?;
+    let s0_2 = write_sample(
+        dir.path(),
+        "S0_2",
+        128,
+        &[
+            ref_line(1, "C", 49),
+            format!("chr1\t50\t.\t{del_long_ref}\tA,<*>\t40\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:40:30:0,30,0:1.0,0:200,50,0,300,250,900\n"),
+            het_line(55, "TTTTT", "T"),
+            ref_line(81, "C", 128),
+        ],
+    )?;
+    let s1_2 = write_sample(
+        dir.path(),
+        "S1_2",
+        128,
+        &[
+            ref_line(1, "C", 67),
+            het_line(68, "T", "C"),
+            ref_line(69, "T", 128),
+        ],
+    )?;
+    let out_m64 = dir.path().join("m64.vcf.gz");
+    let out_m128 = dir.path().join("m128.vcf.gz");
+    for (out, macro_sz) in [(&out_m64, "64"), (&out_m128, "128")] {
+        run_globster(&[
+            "--fasta", fa2.to_str().unwrap(),
+            "--window-size", "64",
+            "--macro-region-size", macro_sz,
+            s0_2.to_str().unwrap(), s1_2.to_str().unwrap(),
+            "-o", out.to_str().unwrap(),
+        ]);
+    }
+    let m64_txt = read_bgzf_to_string(&out_m64)?;
+    let m128_txt = read_bgzf_to_string(&out_m128)?;
+    let m64_lines = data_lines(&m64_txt);
+    assert_eq!(m64_lines, data_lines(&m128_txt));
+    let line68 = m64_lines
+        .iter()
+        .find(|l| l.split('\t').nth(1) == Some("68"))
+        .expect("expected site at 68");
+    let c68: Vec<&str> = line68.split('\t').collect();
+    assert_eq!(c68[9].split(':').next().unwrap(), "0/2", "line68: {line68}");
+
+    // 3. Per-chromosome `--fasta chr2_only.fa -r chr2` succeeds on multi-contig gVCF and .glst.
+    let seq_chr2 = build_ref(128, &[(20, b"ATTTTT")]);
+    let fa_chr2 = dir.path().join("chr2_only.fa");
+    write_fasta_and_fai(&fa_chr2, &[("chr2", &seq_chr2)])?;
+    let s_mc = dir.path().join("S_mc.g.vcf.gz");
+    write_indexed_gvcf_from_str(
+        &s_mc,
+        &make_multi_contig_gvcf(
+            "S_mc",
+            &[("chr1", 128), ("chr2", 128)],
+            &[
+                "chr1\t1\t.\tC\t<*>\t0\t.\tEND=128\tGT:GQ:MIN_DP:PL\t0/0:40:30:0,60,600\n".into(),
+                "chr2\t1\t.\tC\t<*>\t0\t.\tEND=20\tGT:GQ:MIN_DP:PL\t0/0:40:30:0,60,600\n".into(),
+                "chr2\t21\t.\tTTTTT\tT,<*>\t30\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:30:30:15,15,0:0.5,0:40,0,50,200,210,900\n".into(),
+                "chr2\t26\t.\tT\t<*>\t0\t.\tEND=128\tGT:GQ:MIN_DP:PL\t0/0:40:30:0,60,600\n".into(),
+            ],
+        ),
+    )?;
+    let store_mc = dir.path().join("store_mc.glst");
+    run_globster(&[
+        "--write-store", store_mc.to_str().unwrap(),
+        s_mc.to_str().unwrap(),
+        "-o", dir.path().join("mc_raw.bcf").to_str().unwrap(),
+    ]);
+    for (name, extra_args) in [
+        ("chr2_direct.vcf.gz", vec![s_mc.to_str().unwrap()]),
+        ("chr2_store.vcf.gz", vec!["--store", store_mc.to_str().unwrap()]),
+    ] {
+        let out = dir.path().join(name);
+        let mut args = vec![
+            "--fasta", fa_chr2.to_str().unwrap(),
+            "-r", "chr2",
+            "-o", out.to_str().unwrap(),
+        ];
+        args.extend(extra_args);
+        run_globster(&args);
+        let txt = read_bgzf_to_string(&out)?;
+        let lines = data_lines(&txt);
+        assert_eq!(lines.len(), 1, "{name} got:\n{txt}");
+        let cols: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!((cols[0], cols[1], cols[3], cols[4]), ("chr2", "20", "ATTTT", "A"));
+    }
+
+    // 4. Overlapping divergent 1/2 split emits AD=0,15,15 (no deletion-read double count) at pos 23.
+    let s4 = write_sample(
+        dir.path(),
+        "S4",
+        128,
+        &[
+            ref_line(1, "C", 20),
+            "chr1\t21\t.\tTTTTT\tT,TTCTT,<*>\t30\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/2:30:30:0,15,15,0:0.5,0.5,0:100,60,80,50,0,70,200,190,180,900\n".into(),
+            ref_line(26, "C", 128),
+        ],
+    )?;
+    let fa4 = dir.path().join("ref4.fa");
+    write_fasta_and_fai(&fa4, &[("chr1", &seq_chr2)])?;
+    let out_ov4 = dir.path().join("ov_split4.vcf.gz");
+    run_globster(&[
+        "--fasta", fa4.to_str().unwrap(),
+        s4.to_str().unwrap(),
+        "-o", out_ov4.to_str().unwrap(),
+    ]);
+    let ov_txt = read_bgzf_to_string(&out_ov4)?;
+    let ov_lines = data_lines(&ov_txt);
+    assert_eq!(ov_lines.len(), 2, "got:\n{ov_txt}");
+    let c23: Vec<&str> = ov_lines[1].split('\t').collect();
+    assert_eq!((c23[1], c23[3], c23[4]), ("23", "T", "C,*"));
+    let fmt_keys: Vec<&str> = c23[8].split(':').collect();
+    let fmt_vals: Vec<&str> = c23[9].split(':').collect();
+    let gt_idx = fmt_keys.iter().position(|&k| k == "GT").expect("missing GT");
+    let ad_idx = fmt_keys.iter().position(|&k| k == "AD").expect("missing AD");
+    assert_eq!(fmt_vals[gt_idx], "1/2");
+    assert_eq!(fmt_vals[ad_idx], "0,15,15", "unexpected AD in {}", ov_lines[1]);
+    Ok(())
+}

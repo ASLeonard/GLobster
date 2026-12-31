@@ -1019,6 +1019,7 @@ struct WindowSlot {
     win_end: u32,
     win_targets: Option<Vec<TargetInterval>>,
     overlaps_targets: bool,
+    overlaps_fetch: bool,
 }
 
 struct IngestTask<'a> {
@@ -1234,6 +1235,7 @@ fn build_batch_slots_and_tasks<'a>(
 
         for win_id in start_win..=end_win {
             let (win_start, win_end) = region.window_bounds(win_id);
+            let overlaps_fetch = region.window_overlaps_targets(win_id);
             let (overlaps_targets, win_targets) =
                 resolve_window_emit_targets(emit_targets, &region.contig_name, win_start, win_end);
             slots.push(WindowSlot {
@@ -1244,6 +1246,7 @@ fn build_batch_slots_and_tasks<'a>(
                 win_end,
                 win_targets,
                 overlaps_targets,
+                overlaps_fetch,
             });
         }
 
@@ -1922,6 +1925,7 @@ fn build_batch_slots_and_region_plans<'a>(
 
         for win_id in start_win..=end_win {
             let (win_start, win_end) = region.window_bounds(win_id);
+            let overlaps_fetch = region.window_overlaps_targets(win_id);
             let (overlaps_targets, win_targets) =
                 resolve_window_emit_targets(emit_targets, &region.contig_name, win_start, win_end);
             slots.push(WindowSlot {
@@ -1932,6 +1936,7 @@ fn build_batch_slots_and_region_plans<'a>(
                 win_end,
                 win_targets,
                 overlaps_targets,
+                overlaps_fetch,
             });
         }
 
@@ -2814,11 +2819,15 @@ fn pop_held_window_slot(
     first_is_cont: bool,
     pending_right_migrations: Vec<(usize, crate::schema::VariantRecord)>,
 ) -> Option<HeldWindowSlot> {
+    if !slots.last().is_some_and(|s| s.overlaps_fetch) {
+        return None;
+    }
     let mut tail_slot = slots.pop()?;
     let tail_has_vars = slot_has_variants.pop()?;
     let tail_bufs = table.pop()?;
     let tail_is_cont = if let Some(prev) = slots.last() {
-        prev.contig_id == tail_slot.contig_id
+        prev.overlaps_fetch
+            && prev.contig_id == tail_slot.contig_id
             && u64::from(prev.win_end) + 1 == u64::from(tail_slot.win_start)
     } else {
         first_is_cont
@@ -2833,6 +2842,16 @@ fn pop_held_window_slot(
         is_emitted_contig_continuation: tail_is_cont,
         pending_right_migrations,
     })
+}
+
+#[inline]
+fn update_last_emitted_fetched_contig(
+    last_emitted: &mut Option<(u16, u32)>,
+    emitted_slots: &[WindowSlot],
+) {
+    if let Some(last_fetched) = emitted_slots.iter().rfind(|s| s.overlaps_fetch) {
+        *last_emitted = Some((last_fetched.contig_id, last_fetched.win_end));
+    }
 }
 
 fn build_fasta_fetch_targets(
@@ -2865,6 +2884,7 @@ fn normalize_batch_table(
     fasta: &crate::export::IndexedFasta,
     first_is_cont: bool,
     has_prepended_held: bool,
+    prior_emitted_on_contig: Option<(u16, u32)>,
     inbound_from_prev_batch: Vec<(usize, crate::schema::VariantRecord)>,
 ) -> Result<(usize, Vec<(usize, crate::schema::VariantRecord)>)> {
     let specs: Vec<NormWindowSpec<'_>> = slots
@@ -2878,6 +2898,11 @@ fn normalize_batch_table(
             ploidy_ctx: Some(&ploidy_contexts[s.batch_contig_idx]),
             is_emitted_contig_continuation: i == 0 && first_is_cont,
             already_normalized: i == 0 && has_prepended_held,
+            is_fetched: s.overlaps_fetch,
+            prior_contig_floor: match prior_emitted_on_contig {
+                Some((prev_cid, prev_end)) if prev_cid == s.contig_id => prev_end.saturating_add(1),
+                _ => 1,
+            },
         })
         .collect();
     normalize_window_table_in_place(
@@ -3278,7 +3303,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
     let fasta: Option<crate::export::IndexedFasta> = config
         .fasta_path
         .as_deref()
-        .map(|p| open_and_validate_fasta(p, &active_contigs))
+        .map(|p| open_and_validate_fasta(p, &active_contigs, config.target_regions.as_ref()))
         .transpose()?;
     if fasta.is_some() {
         emit_fasta_config_notes(
@@ -3538,6 +3563,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
         let store_plan_ref = store_contig_plan.as_ref();
         let fasta_ref = fasta.as_ref();
         let mut carry_slot: Option<HeldWindowSlot> = None;
+        let mut last_emitted_on_contig: Option<(u16, u32)> = None;
         let mut process_in_memory_batch = |ingested: IngestedBatch,
                                            ingest_wait_secs: f64,
                                            batch_writer: &mut BatchWriter<'_, '_>,
@@ -3616,7 +3642,8 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                     let mut inbound_right = Vec::new();
                     if let Some(held) = carry_slot.take() {
                         let contiguous = slots.first().is_some_and(|first| {
-                            held.slot.contig_id == first.contig_id
+                            first.overlaps_fetch
+                                && held.slot.contig_id == first.contig_id
                                 && u64::from(held.slot.win_end) + 1 == u64::from(first.win_start)
                         });
                         if contiguous {
@@ -3628,22 +3655,26 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                                 &mut table,
                             );
                             has_prepended_held = true;
-                        } else if !flush_held_window_slot(
-                            held,
-                            batch_writer,
-                            config.window_size,
-                            config.target_regions.as_ref(),
-                            &config.filter_config,
-                            &aggregator,
-                            output_format,
-                            config.io_config.compression_level,
-                            boundary_warnings_ref,
-                            &mut acc.next_seq_id,
-                            &mut acc.total_variant_sites,
-                            &mut acc.completed_windows,
-                            &mut acc.genotype_encode_secs,
-                        )? {
-                            return Ok(false);
+                        } else {
+                            let flushed_contig_end = (held.slot.contig_id, held.slot.win_end);
+                            if !flush_held_window_slot(
+                                held,
+                                batch_writer,
+                                config.window_size,
+                                config.target_regions.as_ref(),
+                                &config.filter_config,
+                                &aggregator,
+                                output_format,
+                                config.io_config.compression_level,
+                                boundary_warnings_ref,
+                                &mut acc.next_seq_id,
+                                &mut acc.total_variant_sites,
+                                &mut acc.completed_windows,
+                                &mut acc.genotype_encode_secs,
+                            )? {
+                                return Ok(false);
+                            }
+                            last_emitted_on_contig = Some(flushed_contig_end);
                         }
                     }
 
@@ -3655,6 +3686,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                         fa,
                         first_is_cont,
                         has_prepended_held,
+                        last_emitted_on_contig,
                         inbound_right,
                     )?;
                     acc.fasta_clamped_records += clamped;
@@ -3669,6 +3701,7 @@ pub fn run_merge_pipeline(config: &MergeConfig) -> Result<MergeStats> {
                     if slots.is_empty() {
                         return Ok(true);
                     }
+                    update_last_emitted_fetched_contig(&mut last_emitted_on_contig, &slots);
 
                     let (per_slot_res, new_seq_id, geno_secs, unify_max_ms) =
                         genotype_and_encode_batch_slots(
@@ -4148,7 +4181,7 @@ fn run_store_merge_pipeline(
     let fasta: Option<crate::export::IndexedFasta> = config
         .fasta_path
         .as_deref()
-        .map(|p| open_and_validate_fasta(p, &active_contigs))
+        .map(|p| open_and_validate_fasta(p, &active_contigs, config.target_regions.as_ref()))
         .transpose()?;
     if fasta.is_some() {
         emit_fasta_config_notes(
@@ -4806,6 +4839,7 @@ fn run_store_merge_pipeline(
         let store_plan_ref = active_store_plan.as_ref();
         let fasta_ref = fasta.as_ref();
         let mut carry_slot: Option<HeldWindowSlot> = None;
+        let mut last_emitted_on_contig: Option<(u16, u32)> = None;
         let mut mem_log = MemLogCache::new();
         let mut verbose_gate = VerboseLogGate::new();
         let mut loop_res: Result<()> = Ok(());
@@ -4867,7 +4901,8 @@ fn run_store_merge_pipeline(
                         let mut inbound_right = Vec::new();
                         if let Some(held) = carry_slot.take() {
                             let contiguous = slots.first().is_some_and(|first| {
-                                held.slot.contig_id == first.contig_id
+                                first.overlaps_fetch
+                                    && held.slot.contig_id == first.contig_id
                                     && u64::from(held.slot.win_end) + 1
                                         == u64::from(first.win_start)
                             });
@@ -4880,22 +4915,26 @@ fn run_store_merge_pipeline(
                                     &mut table,
                                 );
                                 has_prepended_held = true;
-                            } else if !flush_held_window_slot(
-                                held,
-                                &mut batch_writer,
-                                window_size,
-                                config.target_regions.as_ref(),
-                                &config.filter_config,
-                                &aggregator,
-                                output_format,
-                                config.io_config.compression_level,
-                                boundary_warnings_ref,
-                                &mut next_seq_id,
-                                &mut total_variant_sites,
-                                &mut completed_windows,
-                                &mut genotype_encode_secs,
-                            )? {
-                                return Ok(false);
+                            } else {
+                                let flushed_contig_end = (held.slot.contig_id, held.slot.win_end);
+                                if !flush_held_window_slot(
+                                    held,
+                                    &mut batch_writer,
+                                    window_size,
+                                    config.target_regions.as_ref(),
+                                    &config.filter_config,
+                                    &aggregator,
+                                    output_format,
+                                    config.io_config.compression_level,
+                                    boundary_warnings_ref,
+                                    &mut next_seq_id,
+                                    &mut total_variant_sites,
+                                    &mut completed_windows,
+                                    &mut genotype_encode_secs,
+                                )? {
+                                    return Ok(false);
+                                }
+                                last_emitted_on_contig = Some(flushed_contig_end);
                             }
                         }
 
@@ -4907,6 +4946,7 @@ fn run_store_merge_pipeline(
                             fa,
                             first_is_cont,
                             has_prepended_held,
+                            last_emitted_on_contig,
                             inbound_right,
                         )?;
                         fasta_clamped_records += clamped;
@@ -4921,6 +4961,7 @@ fn run_store_merge_pipeline(
                         if slots.is_empty() {
                             return Ok(true);
                         }
+                        update_last_emitted_fetched_contig(&mut last_emitted_on_contig, &slots);
 
                         let (per_slot_res, new_seq_id, geno_secs, unify_max_ms) =
                             genotype_and_encode_batch_slots(

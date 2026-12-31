@@ -5,10 +5,10 @@ use anyhow::{Result, bail};
 use rayon::prelude::*;
 
 use crate::export::IndexedFasta;
-use crate::index::ContigInfo;
+use crate::index::{ContigInfo, TargetRegions};
 use crate::pl::{
-    aggregate_ref_blocks, diploid_pl_count, diploid_pl_index, haploid_pl_count, normalize_allele,
-    variant_to_ref_block,
+    aggregate_ref_blocks, allele_deletes_pos, diploid_pl_count, diploid_pl_index, haploid_pl_count,
+    normalize_allele, variant_to_ref_block,
 };
 use crate::ploidy::{ContigPloidyContext, EffectivePloidy};
 use crate::schema::{
@@ -20,13 +20,18 @@ use crate::unifier::is_local_allele_called;
 /// Minimum fallback FASTA read chunk size (in bp) when `--window-size` is tiny in synthetic tests.
 const MIN_FASTA_FALLBACK_CHUNK_BP: u32 = 4_096;
 
-/// Opens an indexed FASTA file and validates every active contig exists with matching length.
+/// Opens an indexed FASTA file and validates every active contig (scoped to `target_regions`
+/// when provided) exists with matching length.
 pub fn open_and_validate_fasta(
     fasta_path: &Path,
     active_contigs: &[ContigInfo],
+    target_regions: Option<&TargetRegions>,
 ) -> Result<IndexedFasta> {
     let fasta = IndexedFasta::open(fasta_path)?;
     for contig in active_contigs {
+        if target_regions.is_some_and(|tr| !tr.contains_contig(&contig.name)) {
+            continue;
+        }
         let Some(fa_len) = fasta.contig_length(&contig.name) else {
             bail!(
                 "contig '{}' is missing from FASTA {}",
@@ -102,7 +107,7 @@ impl<'a> ContigFastaView<'a> {
         if pos_1based >= self.seq_start_1based {
             let off = (pos_1based - self.seq_start_1based) as usize;
             if off < self.seq.len() {
-                return Ok(self.seq[off]);
+                return Ok(self.seq[off].to_ascii_uppercase());
             }
         }
         if let Some((fb_start, fb_seq)) = fallback_buf.as_ref()
@@ -110,7 +115,7 @@ impl<'a> ContigFastaView<'a> {
         {
             let off = (pos_1based - *fb_start) as usize;
             if off < fb_seq.len() {
-                return Ok(fb_seq[off]);
+                return Ok(fb_seq[off].to_ascii_uppercase());
             }
         }
         let Some(fa) = self.fasta_fallback else {
@@ -297,6 +302,12 @@ fn left_align_and_trim_alleles_inner<A: AsRef<[u8]>>(
     if has_mismatch {
         return Ok(None);
     }
+    if alt_alleles
+        .iter()
+        .all(|a| a.as_ref().eq_ignore_ascii_case(ref_allele))
+    {
+        return Ok(None);
+    }
 
     let mut cur_pos = pos;
     let mut prepended = 0usize;
@@ -427,7 +438,7 @@ fn left_align_and_trim_alleles_inner<A: AsRef<[u8]>>(
 #[inline]
 fn subtract_min_pl(pl: &mut [u16]) {
     let min_pl = pl.iter().copied().min().unwrap_or(0);
-    if min_pl > 0 && min_pl != u16::MAX {
+    if min_pl > 0 {
         for p in pl {
             *p -= min_pl;
         }
@@ -490,6 +501,8 @@ fn subset_variant_record_alts(raw_var: &VariantRecord, keep_mask: &[bool]) -> Va
             old_to_new.push(next_new);
             kept_old_indices.push(j + 1);
             next_new += 1;
+        } else if raw_var.alt_bytes(j).eq_ignore_ascii_case(raw_var.ref_bytes()) {
+            old_to_new.push(0);
         } else {
             old_to_new.push(u16::MAX);
         }
@@ -575,10 +588,11 @@ fn subset_variant_record_alts(raw_var: &VariantRecord, keep_mask: &[bool]) -> Va
 }
 
 /// Builds a biallelic `[REF, ALT_k, <*>]` diploid `VariantRecord` from a compound-het multiallelic
-/// record by folding non-`k` concrete `ALT` read depths into `AD[0]` and min-marginalizing `PL`
-/// over all non-`k` concrete alleles into `REF`.
+/// record by folding non-`k` non-deleting concrete `ALT` read depths into `AD[0]` and
+/// min-marginalizing `PL` over all non-`k` concrete alleles into `REF`.
 fn build_split_biallelic_record(
     raw_var: &VariantRecord,
+    indiv_results: &[Option<NormalizedAlleles>],
     alt_idx: usize,
     new_pos: u32,
     new_ref: AlleleBytes,
@@ -594,7 +608,23 @@ fn build_split_biallelic_record(
     let mut ad: StackVec<u16, 3> = StackVec::new();
     if raw_ad.len() > m {
         let folded_ref_ad = (0..m)
-            .filter(|&j| j != alt_idx)
+            .filter(|&j| {
+                if j == alt_idx {
+                    return false;
+                }
+                let sibling_deletes_new_pos = match &indiv_results[j] {
+                    Some((pj, rj, aj)) => {
+                        allele_deletes_pos(*pj, rj.as_slice(), aj[0].as_slice(), new_pos)
+                    }
+                    None => allele_deletes_pos(
+                        raw_var.pos,
+                        raw_var.ref_bytes(),
+                        raw_var.alt_bytes(j),
+                        new_pos,
+                    ),
+                };
+                !sibling_deletes_new_pos
+            })
             .fold(u32::from(raw_ad[0]), |acc, j| {
                 acc.saturating_add(u32::from(raw_ad[j + 1]))
             })
@@ -637,11 +667,7 @@ fn build_split_biallelic_record(
         }
         let min_pl = marg.into_iter().min().unwrap_or(0);
         for p in marg {
-            pl.push(if p == u16::MAX {
-                0
-            } else {
-                p.saturating_sub(min_pl)
-            });
+            pl.push(p.saturating_sub(min_pl));
         }
     }
 
@@ -710,7 +736,9 @@ fn normalize_variant_record_inner(
     }
     let mut called_indices: StackVec<usize, 4> = StackVec::new();
     for j in 0..m {
-        if is_local_allele_called(raw_var, j + 1, eff_ploidy) {
+        if !raw_alts[j].eq_ignore_ascii_case(raw_var.ref_bytes())
+            && is_local_allele_called(raw_var, j + 1, eff_ploidy)
+        {
             called_indices.push(j);
         }
     }
@@ -833,16 +861,16 @@ fn normalize_variant_record_inner(
         *flag = true;
     }
 
-    let mut build_one = |idx: usize, gt: [GenotypeAllele; 2]| {
-        let (np, nr, na) = match indiv_results[idx].take() {
-            Some((p, r, alts)) => (p, r, alts.into_iter().next().unwrap()),
+    let build_one = |idx: usize, gt: [GenotypeAllele; 2]| {
+        let (np, nr, na) = match &indiv_results[idx] {
+            Some((p, r, alts)) => (*p, r.clone(), alts[0].clone()),
             None => (
                 raw_var.pos,
                 AlleleBytes::from_bytes(raw_var.ref_bytes()),
                 AlleleBytes::from_bytes(raw_alts[idx]),
             ),
         };
-        build_split_biallelic_record(raw_var, idx, np, nr, na, gt)
+        build_split_biallelic_record(raw_var, &indiv_results, idx, np, nr, na, gt)
     };
     Ok(NormOutcome::Split(Box::new([
         build_one(alt0_idx, gt0),
@@ -1116,6 +1144,15 @@ fn merge_two_called_same_pos(
         a.filter
     };
 
+    let is_in_gt = |k1: u16| -> bool {
+        gt[0].index() == Some(k1 as usize) || gt[1].index() == Some(k1 as usize)
+    };
+    let is_absorbed = |k1: u16| -> bool {
+        !cis_composed.is_empty()
+            && (a_called.contains(&k1) || b_called.contains(&k1))
+            && !is_in_gt(k1)
+    };
+
     let pair = [(a, a_map.as_slice()), (b, b_map.as_slice())];
     let a_ad = a.ad();
     let b_ad = b.ad();
@@ -1135,8 +1172,26 @@ fn merge_two_called_same_pos(
         }
         for &(c, x, y) in &cis_composed {
             if c >= 1 && (c as usize) <= m_new && (x as usize) <= m_new && (y as usize) <= m_new {
-                ad[c as usize] = ad[c as usize].max(ad[x as usize].min(ad[y as usize]));
+                let comp_ad = ad[x as usize].min(ad[y as usize]);
+                ad[c as usize] = ad[c as usize].max(comp_ad);
+                if x != c && is_in_gt(x) {
+                    ad[x as usize] = ad[x as usize].saturating_sub(comp_ad);
+                }
+                if y != c && y != x && is_in_gt(y) {
+                    ad[y as usize] = ad[y as usize].saturating_sub(comp_ad);
+                }
             }
+        }
+        let merged_dp = u32::from(a.dp.min(b.dp));
+        if merged_dp > 0 {
+            let mut kept_alt_sum = u32::from(ad[m_new + 1]);
+            for k in 0..m_new {
+                let k1 = (k + 1) as u16;
+                if !is_absorbed(k1) {
+                    kept_alt_sum = kept_alt_sum.saturating_add(u32::from(ad[k + 1]));
+                }
+            }
+            ad[0] = ad[0].min(merged_dp.saturating_sub(kept_alt_sum) as u16);
         }
     }
     let a_vaf = a.vaf();
@@ -1206,9 +1261,7 @@ fn merge_two_called_same_pos(
         let mut dropped_any = false;
         for k in 0..m_new {
             let k1 = (k + 1) as u16;
-            let absorbed = (a_called.contains(&k1) || b_called.contains(&k1))
-                && gt[0].index() != Some(k1 as usize)
-                && gt[1].index() != Some(k1 as usize);
+            let absorbed = is_absorbed(k1);
             if absorbed {
                 dropped_any = true;
             }
@@ -1472,6 +1525,12 @@ pub struct NormWindowSpec<'a> {
     pub is_emitted_contig_continuation: bool,
     /// True when this slot was already normalized in an earlier batch (held back across a batch seam).
     pub already_normalized: bool,
+    /// True when this window overlapped active fetch target intervals (`true` for all windows
+    /// when no `-r`/`-R` filter is active). Unfetched placeholder slots are skipped and break runs.
+    pub is_fetched: bool,
+    /// Minimum 1-based coordinate floor from any earlier already-emitted/fetched window on this
+    /// same contig before an unfetched `-r`/`-R` gap (`1` when none).
+    pub prior_contig_floor: u32,
 }
 
 struct CrossWindowMigration {
@@ -1507,12 +1566,31 @@ pub fn normalize_window_table_in_place(
     let mut total_clamped = 0usize;
     let mut pending_prev_batch = inbound_from_prev_batch;
     let mut outbound_to_next_batch: Vec<(usize, VariantRecord)> = Vec::new();
+    let mut prev_run_end_on_contig: Option<(u16, u32)> = None;
     let mut run_start = 0usize;
     while run_start < num_slots {
+        while run_start < num_slots && !specs[run_start].is_fetched {
+            if run_start == 0 {
+                pending_prev_batch.clear();
+            }
+            if slot_has_variants[run_start] {
+                slot_has_variants[run_start] = false;
+            }
+            for buf in &mut table[run_start] {
+                if !buf.is_empty() {
+                    buf.clear();
+                }
+            }
+            run_start += 1;
+        }
+        if run_start >= num_slots {
+            break;
+        }
         let cid = specs[run_start].contig_id;
         let cname = specs[run_start].contig_name;
         let mut run_end = run_start + 1;
         while run_end < num_slots
+            && specs[run_end].is_fetched
             && specs[run_end].contig_id == cid
             && u64::from(specs[run_end - 1].win_end) + 1 == u64::from(specs[run_end].win_start)
         {
@@ -1539,10 +1617,18 @@ pub fn normalize_window_table_in_place(
                 && run_specs[rel + 1..].iter().any(|dst| !dst.already_normalized)
         });
         if unnorm_active_span.is_some() || has_held_with_downstream || has_inbound_prev {
+            let same_batch_floor = match prev_run_end_on_contig {
+                Some((prev_cid, prev_end)) if prev_cid == cid => prev_end.saturating_add(1),
+                _ => 1,
+            };
             let min_pos_floor = if specs[run_start].is_emitted_contig_continuation {
                 specs[run_start].win_start
             } else {
-                1
+                specs[run_start]
+                    .prior_contig_floor
+                    .max(same_batch_floor)
+                    .min(specs[run_start].win_start)
+                    .max(1)
             };
             let pad_bp = run_specs
                 .iter()
@@ -1563,7 +1649,7 @@ pub fn normalize_window_table_in_place(
                     let left_anchor = run_specs[first_rel]
                         .win_start
                         .min(specs[run_start].win_start);
-                    left_anchor.saturating_sub(pad_bp).max(1)
+                    left_anchor.saturating_sub(pad_bp).max(min_pos_floor.max(1))
                 };
                 let fetch_end = run_specs[last_rel]
                     .win_end
@@ -1669,21 +1755,24 @@ pub fn normalize_window_table_in_place(
                                     && raw_v.end_pos() >= win_start
                                     && raw_v.pos <= win_end
                                 {
-                                    if has_next_slot
-                                        && (raw_v.pos >= win_start || is_run_start)
-                                        && raw_v.end_pos() > win_end
-                                    {
-                                        migrations.push(CrossWindowMigration {
-                                            sample_idx,
-                                            record: raw_v.clone(),
-                                        });
-                                    }
                                     continue;
                                 }
                                 first_change = Some((vi, outcome));
                                 break;
                             }
                             if first_change.is_none() {
+                                if has_next_slot {
+                                    for raw_v in &buf.variants {
+                                        if (raw_v.pos >= win_start || is_run_start)
+                                            && raw_v.end_pos() > win_end
+                                        {
+                                            migrations.push(CrossWindowMigration {
+                                                sample_idx,
+                                                record: raw_v.clone(),
+                                            });
+                                        }
+                                    }
+                                }
                                 continue;
                             }
                         }
@@ -1692,7 +1781,6 @@ pub fn normalize_window_table_in_place(
                         let mut kept: Vec<VariantRecord> = Vec::with_capacity(old_variants.len());
                         let mut bridge_blocks: Vec<RefBlock> = Vec::new();
                         let mut old_iter = old_variants.into_iter();
-                        // Records in `0..vi` already recorded any downstream migrations above.
                         let mut pending = first_change.map(|(vi, outcome)| {
                             kept.extend(old_iter.by_ref().take(vi));
                             outcome
@@ -1704,30 +1792,20 @@ pub fn normalize_window_table_in_place(
                             if rec.pos < win_start {
                                 if raw_was_upstream {
                                     if rec.end_pos() >= win_start {
-                                        if has_next_slot && rec.end_pos() > win_end {
-                                            migrations.push(CrossWindowMigration {
-                                                sample_idx,
-                                                record: rec.clone(),
-                                            });
-                                        }
                                         kept.push(rec);
                                     }
                                 } else {
                                     if rec.end_pos() >= win_start {
                                         kept.push(rec.clone());
                                     }
-                                    migrations.push(CrossWindowMigration {
-                                        sample_idx,
-                                        record: rec,
-                                    });
+                                    if !is_run_start {
+                                        migrations.push(CrossWindowMigration {
+                                            sample_idx,
+                                            record: rec,
+                                        });
+                                    }
                                 }
                             } else if rec.pos <= win_end {
-                                if has_next_slot && rec.end_pos() > win_end {
-                                    migrations.push(CrossWindowMigration {
-                                        sample_idx,
-                                        record: rec.clone(),
-                                    });
-                                }
                                 kept.push(rec);
                             } else {
                                 // Left-trimming can advance `new_pos` past `win_end`, including past
@@ -1791,6 +1869,16 @@ pub fn normalize_window_table_in_place(
                             win_start,
                             win_end,
                         );
+                        if has_next_slot {
+                            for v in &kept {
+                                if (v.pos >= win_start || is_run_start) && v.end_pos() > win_end {
+                                    migrations.push(CrossWindowMigration {
+                                        sample_idx,
+                                        record: v.clone(),
+                                    });
+                                }
+                            }
+                        }
                         buf.variants = kept;
                     }
 
@@ -1949,6 +2037,7 @@ pub fn normalize_window_table_in_place(
             total_clamped += clamped_records.into_inner();
         }
 
+        prev_run_end_on_contig = Some((cid, run_specs[run_len - 1].win_end));
         run_start = run_end;
     }
 
@@ -2153,6 +2242,7 @@ mod tests {
                 name: "chr1".into(),
                 length: Some(seq.len() as u32),
             }],
+            None,
         )
     }
 
@@ -2179,6 +2269,8 @@ mod tests {
             ploidy_ctx: None,
             is_emitted_contig_continuation: false,
             already_normalized: false,
+            is_fetched: true,
+            prior_contig_floor: 1,
         }];
         let mut table = vec![vec![s0, s1]];
         normalize_window_table_in_place(&specs, &mut [true], &mut table, &fasta, Vec::new())?;
@@ -2316,7 +2408,8 @@ mod tests {
             assert!((ab - 0.5).abs() < 1e-6, "expected AB=0.5 at pos {}, got {ab}", rec.site.pos);
         }
 
-        // 3-ALT compound het (1/3 with uncalled ALT_2) folds both non-target concrete ALTs into AD[0].
+        // 3-ALT compound het (1/3 with uncalled ALT_2="TTTA", which normalizes to 24: TT->A and
+        // deletes pos=25): fold ALT_2 into AD[0] at pos=20, but exclude it at pos=25.
         let tri = make_var_ad_vaf(
             21,
             "TTTTT",
@@ -2333,7 +2426,27 @@ mod tests {
             panic!("expected Split outcome for divergent 1/3");
         };
         assert_eq!(tri_pair[0].ad(), &[16, 14, 0]);
-        assert_eq!(tri_pair[1].ad(), &[17, 13, 0]);
+        assert_eq!(tri_pair[1].ad(), &[16, 13, 0]);
+
+        // Companion check with non-deleting uncalled ALT_2="TTTAT" (24: T->A, SNP at 24):
+        // fold both non-target concrete ALTs into AD[0] at both pos=20 and pos=25.
+        let tri_non_del = make_var_ad_vaf(
+            21,
+            "TTTTT",
+            &["T", "TTTAT", "TTTTC"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(3)],
+            false,
+            &[2, 14, 1, 13, 0],
+            &[14.0 / 30.0, 1.0 / 30.0, 13.0 / 30.0, 0.0],
+            &[],
+        );
+        let NormOutcome::Split(tri_non_del_pair) =
+            normalize_variant_record(&tri_non_del, EffectivePloidy::Diploid, &view, 1)?
+        else {
+            panic!("expected Split outcome for non-deleting divergent 1/3");
+        };
+        assert_eq!(tri_non_del_pair[0].ad(), &[16, 14, 0]);
+        assert_eq!(tri_non_del_pair[1].ad(), &[17, 13, 0]);
 
         // Saturating u16::MAX overflow protection.
         let sat = make_var_ad_vaf(
@@ -2409,6 +2522,8 @@ mod tests {
                 ploidy_ctx: None,
                 is_emitted_contig_continuation: false,
                 already_normalized: true,
+            is_fetched: true,
+            prior_contig_floor: 1,
             },
             NormWindowSpec {
                 contig_id: 0,
@@ -2418,6 +2533,8 @@ mod tests {
                 ploidy_ctx: None,
                 is_emitted_contig_continuation: false,
                 already_normalized: false,
+            is_fetched: true,
+            prior_contig_floor: 1,
             },
         ];
         let mut table = vec![vec![s0_w0, s1_w0], vec![s0_w1, s1_w1]];
@@ -2484,6 +2601,8 @@ mod tests {
                 ploidy_ctx: None,
                 is_emitted_contig_continuation: false,
                 already_normalized: false,
+            is_fetched: true,
+            prior_contig_floor: 1,
             },
             NormWindowSpec {
                 contig_id: 0,
@@ -2493,6 +2612,8 @@ mod tests {
                 ploidy_ctx: None,
                 is_emitted_contig_continuation: false,
                 already_normalized: false,
+            is_fetched: true,
+            prior_contig_floor: 1,
             },
         ];
         let mut table = vec![vec![s0_w0, s1_w0], vec![s0_w1, s1_w1]];
@@ -2543,6 +2664,8 @@ mod tests {
                 ploidy_ctx: None,
                 is_emitted_contig_continuation: true,
                 already_normalized: true,
+            is_fetched: true,
+            prior_contig_floor: 1,
             },
             NormWindowSpec {
                 contig_id: 0,
@@ -2552,6 +2675,8 @@ mod tests {
                 ploidy_ctx: None,
                 is_emitted_contig_continuation: false,
                 already_normalized: false,
+            is_fetched: true,
+            prior_contig_floor: 1,
             },
         ];
         let mut cont_table = vec![
@@ -2589,6 +2714,8 @@ mod tests {
                 ploidy_ctx: None,
                 is_emitted_contig_continuation: false,
                 already_normalized: true,
+            is_fetched: true,
+            prior_contig_floor: 1,
             },
             NormWindowSpec {
                 contig_id: 0,
@@ -2598,6 +2725,8 @@ mod tests {
                 ploidy_ctx: None,
                 is_emitted_contig_continuation: false,
                 already_normalized: false,
+            is_fetched: true,
+            prior_contig_floor: 1,
             },
         ];
         let mut open_table = vec![
@@ -2856,6 +2985,8 @@ mod tests {
             ploidy_ctx: None,
             is_emitted_contig_continuation: false,
             already_normalized: false,
+            is_fetched: true,
+            prior_contig_floor: 1,
         }];
         let mut b1_table = vec![vec![PackedWindowBuffer {
             ref_blocks: vec![make_ref_block(1, 63)],
@@ -2883,6 +3014,8 @@ mod tests {
             ploidy_ctx: None,
             is_emitted_contig_continuation: true,
             already_normalized: false,
+            is_fetched: true,
+            prior_contig_floor: 1,
         }];
         let mut b2_table = vec![vec![PackedWindowBuffer {
             ref_blocks: vec![make_ref_block(65, 128)],
@@ -2913,6 +3046,8 @@ mod tests {
                 ploidy_ctx: None,
                 is_emitted_contig_continuation: false,
                 already_normalized: false,
+            is_fetched: true,
+            prior_contig_floor: 1,
             },
             NormWindowSpec {
                 contig_id: 0,
@@ -2922,6 +3057,8 @@ mod tests {
                 ploidy_ctx: None,
                 is_emitted_contig_continuation: false,
                 already_normalized: false,
+            is_fetched: true,
+            prior_contig_floor: 1,
             },
         ];
         let mut col_table = vec![
@@ -2961,6 +3098,436 @@ mod tests {
             assert!(v.iter_alts().any(|a| a == b"GTTTTTT"));
             assert!(v.iter_alts().any(|a| a == b"G"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_pichuan_review_and_context_regressions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        // 1. Degenerate REF == ALT (len >= 2) exits immediately without leftward scan or fallback I/O.
+        let mut seq_deg = vec![b'T'; 60_000];
+        seq_deg[49_999] = b'G';
+        let fasta_deg = write_test_fasta(dir.path(), &seq_deg)?;
+        let view_deg = ContigFastaView {
+            contig_name: "chr1",
+            seq: &seq_deg[49_999..],
+            seq_start_1based: 50_000,
+            contig_len: 60_000,
+            fasta_fallback: Some(&fasta_deg),
+            fallback_chunk_bp: MIN_FASTA_FALLBACK_CHUNK_BP,
+            fallback_fetches: std::sync::atomic::AtomicUsize::new(0),
+            fallback_fetched_bp: std::sync::atomic::AtomicU64::new(0),
+        };
+        let mut deg_clamped = false;
+        let deg_out = left_align_and_trim_alleles_inner(
+            &view_deg,
+            50_000,
+            b"GT",
+            &[b"GT".as_slice()],
+            10,
+            Some(&mut deg_clamped),
+        )?;
+        assert!(deg_out.is_none());
+        assert!(!deg_clamped);
+        assert_eq!(view_deg.fallback_fetches.load(Ordering::Relaxed), 0);
+
+        // Mixed multiallelic records containing a degenerate ALT == REF never split into REF == ALT.
+        let seq_ov = build_contig_seq(80, &[(20, b"ATTTTT")]);
+        let view_ov = ContigFastaView::from_slice("chr1", &seq_ov, 1);
+        let mix1 = make_var(
+            21,
+            "TTTTT",
+            &["T", "TTTTT"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            false,
+            &[],
+        );
+        let NormOutcome::Single(m1) =
+            normalize_variant_record(&mix1, EffectivePloidy::Diploid, &view_ov, 1)?
+        else {
+            panic!("expected Single outcome for mixed ALT == REF record");
+        };
+        assert_eq!((m1.pos, m1.ref_bytes(), m1.alt_bytes(0)), (20, b"ATTTT".as_slice(), b"A".as_slice()));
+        let mix2 = make_var(
+            21,
+            "TTTTT",
+            &["T", "TTTTT", "TTTTC"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            false,
+            &[],
+        );
+        let NormOutcome::Single(m2) =
+            normalize_variant_record(&mix2, EffectivePloidy::Diploid, &view_ov, 1)?
+        else {
+            panic!("expected Single outcome for blocked mixed ALT == REF record");
+        };
+        assert_eq!(
+            (m2.pos, m2.ref_bytes(), m2.alt_count(), m2.alt_bytes(0), m2.gt),
+            (
+                20,
+                b"ATTTT".as_slice(),
+                1,
+                b"A".as_slice(),
+                [GenotypeAllele::allele(1), GenotypeAllele::REF]
+            )
+        );
+
+        // 2. Saturated PL = u16::MAX (65535) is preserved on divergent 1/2 splits and spanning projection.
+        let mut all_sat = [u16::MAX, u16::MAX];
+        subtract_min_pl(&mut all_sat);
+        assert_eq!(all_sat, [0, 0]);
+        let sat_pl_var = make_var(
+            21,
+            "TTTTT",
+            &["T", "TTTTC"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            true,
+            &[500, 500, u16::MAX, 500, 0, 500, 900, 900, 900, 900],
+        );
+        let NormOutcome::Split(sat_pair) =
+            normalize_variant_record(&sat_pl_var, EffectivePloidy::Diploid, &view_ov, 1)?
+        else {
+            panic!("expected Split outcome for saturated PL 1/2");
+        };
+        assert_eq!(sat_pair[0].pl(), &[500, 0, u16::MAX, 900, 900, 900]);
+        let span_sat = make_var(
+            20,
+            "ATTTT",
+            &["A", "GTTTT"],
+            HET,
+            false,
+            &[500, 0, u16::MAX, 500, 500, 500, 900, 900, 900, 900],
+        );
+        let mut re_pl = vec![40, 0, 60, 200, 210, 900];
+        crate::pl::reproject_compound_het_spanning_pl(&span_sat, 23, 3, 2, &mut re_pl);
+        assert_eq!(re_pl[diploid_pl_index(2, 2)], i16::MAX as u16);
+
+        // 3. Overlapping divergent 1/2 split skips folding deleting sibling reads into AD[0],
+        //    including when overlap exists only after left-alignment; same-pos merges conserve DP.
+        let ov_split = make_var_ad_vaf(
+            21,
+            "TTTTT",
+            &["T", "TTCTT"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            false,
+            &[0, 15, 15, 0],
+            &[0.5, 0.5, 0.0],
+            &[100, 60, 80, 50, 0, 70, 200, 190, 180, 900],
+        );
+        let NormOutcome::Split(ov_pair) =
+            normalize_variant_record(&ov_split, EffectivePloidy::Diploid, &view_ov, 1)?
+        else {
+            panic!("expected Split outcome for overlapping 1/2");
+        };
+        assert_eq!((ov_pair[0].pos, ov_pair[0].ad()), (20, [15, 15, 0].as_slice()));
+        assert_eq!((ov_pair[1].pos, ov_pair[1].ad()), (23, [0, 15, 0].as_slice()));
+        let ov_buf = PackedWindowBuffer {
+            ref_blocks: vec![make_ref_block(1, 19), make_ref_block(26, 80)],
+            variants: vec![ov_pair[0].clone(), ov_pair[1].clone()],
+            is_pvcf_synthesized: false,
+        };
+        let ov_recs = genotype_window_with_config(
+            &[ov_buf],
+            1,
+            80,
+            None,
+            None,
+            &FilterConfig::default(),
+            &DefaultDeepVariantAggregator,
+        );
+        let site23 = ov_recs.iter().find(|r| r.site.pos == 23).expect("expected site at 23");
+        assert_eq!(site23.sample(0).ad.as_slice(), &[0, 15, 15]);
+
+        let post_ov = make_var_ad_vaf(
+            21,
+            "TTTTT",
+            &["T", "CTTTT"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            false,
+            &[0, 15, 15, 0],
+            &[0.5, 0.5, 0.0],
+            &[100, 60, 80, 50, 0, 70, 200, 190, 180, 900],
+        );
+        let NormOutcome::Split(post_pair) =
+            normalize_variant_record(&post_ov, EffectivePloidy::Diploid, &view_ov, 1)?
+        else {
+            panic!("expected Split outcome for post-alignment overlapping 1/2");
+        };
+        assert_eq!((post_pair[1].pos, post_pair[1].ad()), (21, [0, 15, 0].as_slice()));
+
+        let trans_a = make_var_ad_vaf(
+            20,
+            "A",
+            &["G"],
+            [GenotypeAllele::allele(1), GenotypeAllele::REF],
+            true,
+            &[15, 15, 0],
+            &[0.5, 0.0],
+            STD_PL,
+        );
+        let trans_b = make_var_ad_vaf(
+            20,
+            "ATTTT",
+            &["A"],
+            [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            true,
+            &[15, 15, 0],
+            &[0.5, 0.0],
+            STD_PL,
+        );
+        let mut trans = vec![trans_a, trans_b];
+        reconcile_same_pos_variants(&mut trans, &mut Vec::new(), None, 0, 1, 80);
+        assert_eq!(trans[0].ad(), &[0, 15, 15, 0]);
+
+        let hom_a = make_var_ad_vaf(
+            20,
+            "A",
+            &["G"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+            false,
+            &[0, 30, 0],
+            &[1.0, 0.0],
+            STD_PL,
+        );
+        let het_b = make_var_ad_vaf(
+            20,
+            "ATTTT",
+            &["A"],
+            HET,
+            false,
+            &[15, 15, 0],
+            &[0.5, 0.0],
+            STD_PL,
+        );
+        let mut hom_het = vec![hom_a, het_b];
+        reconcile_same_pos_variants(&mut hom_het, &mut Vec::new(), None, 0, 1, 80);
+        assert_eq!(hom_het[0].ad(), &[0, 15, 15, 0]);
+
+        // 4. Unfetched leading slot breaks run so upstream spanning deletion into Slot 1 is preserved.
+        let uf_dir = tempfile::tempdir()?;
+        let seq_uf = build_contig_seq(220, &[]);
+        let fasta_uf = write_test_fasta(uf_dir.path(), &seq_uf)?;
+        let del_ref_u = std::str::from_utf8(&seq_uf[94..105])?;
+        let del_alt_u = std::str::from_utf8(&seq_uf[94..95])?;
+        let ref_103 = std::str::from_utf8(&seq_uf[102..103])?;
+        let alt_103 = if seq_uf[102] == b'A' { "C" } else { "A" };
+        let uf_specs = [
+            NormWindowSpec {
+                contig_id: 0,
+                contig_name: "chr1",
+                win_start: 1,
+                win_end: 100,
+                ploidy_ctx: None,
+                is_emitted_contig_continuation: false,
+                already_normalized: false,
+                is_fetched: false,
+                prior_contig_floor: 1,
+            },
+            NormWindowSpec {
+                contig_id: 0,
+                contig_name: "chr1",
+                win_start: 101,
+                win_end: 200,
+                ploidy_ctx: None,
+                is_emitted_contig_continuation: false,
+                already_normalized: false,
+                is_fetched: true,
+                prior_contig_floor: 1,
+            },
+        ];
+        let mut uf_table = vec![
+            vec![
+                PackedWindowBuffer {
+                    ref_blocks: vec![make_ref_block(1, 94)],
+                    variants: vec![make_var(
+                        95,
+                        del_ref_u,
+                        &[del_alt_u],
+                        [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+                        false,
+                        STD_PL,
+                    )],
+                    is_pvcf_synthesized: false,
+                },
+                PackedWindowBuffer {
+                    ref_blocks: vec![make_ref_block(1, 100)],
+                    variants: Vec::new(),
+                    is_pvcf_synthesized: false,
+                },
+            ],
+            vec![
+                PackedWindowBuffer {
+                    ref_blocks: vec![make_ref_block(106, 200)],
+                    variants: vec![make_var(
+                        95,
+                        del_ref_u,
+                        &[del_alt_u],
+                        [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+                        false,
+                        STD_PL,
+                    )],
+                    is_pvcf_synthesized: false,
+                },
+                PackedWindowBuffer {
+                    ref_blocks: vec![make_ref_block(101, 102), make_ref_block(104, 200)],
+                    variants: vec![make_var(103, ref_103, &[alt_103], HET, false, STD_PL)],
+                    is_pvcf_synthesized: false,
+                },
+            ],
+        ];
+        let mut uf_has = [true, true];
+        normalize_window_table_in_place(&uf_specs, &mut uf_has, &mut uf_table, &fasta_uf, Vec::new())?;
+        assert!(!uf_has[0]);
+        assert!(uf_table[0][0].is_empty());
+        let uf_recs = genotype_window_with_config(
+            &uf_table[1],
+            101,
+            200,
+            None,
+            None,
+            &FilterConfig::default(),
+            &DefaultDeepVariantAggregator,
+        );
+        let site103 = uf_recs.iter().find(|r| r.site.pos == 103).expect("expected site at 103");
+        assert_eq!(site103.sample(0).gt, [GenotypeAllele::allele(2), GenotypeAllele::allele(2)]);
+
+        // 5a. Post-reconciliation Stage 1 spanning migration propagates merged 1/2 (not stale 1/1).
+        let p3_dir = tempfile::tempdir()?;
+        let mut poly30 = vec![b'A'];
+        poly30.extend(std::iter::repeat_n(b'T', 30)); // 50=A, 51..=80=T
+        let seq30 = build_contig_seq(128, &[(50, &poly30)]);
+        let fasta30 = write_test_fasta(p3_dir.path(), &seq30)?;
+        let del_long_ref = std::str::from_utf8(&seq30[49..80])?;
+        let p3_specs = [
+            NormWindowSpec {
+                contig_id: 0,
+                contig_name: "chr1",
+                win_start: 1,
+                win_end: 64,
+                ploidy_ctx: None,
+                is_emitted_contig_continuation: false,
+                already_normalized: false,
+                is_fetched: true,
+                prior_contig_floor: 1,
+            },
+            NormWindowSpec {
+                contig_id: 0,
+                contig_name: "chr1",
+                win_start: 65,
+                win_end: 128,
+                ploidy_ctx: None,
+                is_emitted_contig_continuation: false,
+                already_normalized: false,
+                is_fetched: true,
+                prior_contig_floor: 1,
+            },
+        ];
+        let mut p3_table = vec![
+            vec![
+                PackedWindowBuffer {
+                    ref_blocks: vec![make_ref_block(1, 49)],
+                    variants: vec![
+                        make_var(
+                            50,
+                            del_long_ref,
+                            &["A"],
+                            [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+                            false,
+                            STD_PL,
+                        ),
+                        make_var(55, "TTTTT", &["T"], HET, false, STD_PL),
+                    ],
+                    is_pvcf_synthesized: false,
+                },
+                PackedWindowBuffer {
+                    ref_blocks: vec![make_ref_block(1, 64)],
+                    variants: Vec::new(),
+                    is_pvcf_synthesized: false,
+                },
+            ],
+            vec![
+                PackedWindowBuffer {
+                    ref_blocks: vec![make_ref_block(81, 128)],
+                    variants: vec![make_var(
+                        50,
+                        del_long_ref,
+                        &["A"],
+                        [GenotypeAllele::allele(1), GenotypeAllele::allele(1)],
+                        false,
+                        STD_PL,
+                    )],
+                    is_pvcf_synthesized: false,
+                },
+                PackedWindowBuffer {
+                    ref_blocks: vec![make_ref_block(65, 67), make_ref_block(69, 128)],
+                    variants: vec![make_var(68, "T", &["C"], HET, false, STD_PL)],
+                    is_pvcf_synthesized: false,
+                },
+            ],
+        ];
+        let mut p3_has = [true, true];
+        normalize_window_table_in_place(&p3_specs, &mut p3_has, &mut p3_table, &fasta30, Vec::new())?;
+        let p3_recs = genotype_window_with_config(
+            &p3_table[1],
+            65,
+            128,
+            None,
+            None,
+            &FilterConfig::default(),
+            &DefaultDeepVariantAggregator,
+        );
+        let site68 = p3_recs.iter().find(|r| r.site.pos == 68).expect("expected site at 68");
+        assert_eq!(site68.sample(0).gt, [GenotypeAllele::REF, GenotypeAllele::allele(2)]);
+
+        // 5b. is_run_start spanning shift left of run start migrates downstream once (no self-collision).
+        let cb_dir = tempfile::tempdir()?;
+        let mut poly_b = vec![b'A'];
+        poly_b.extend(std::iter::repeat_n(b'T', 85)); // 60=A, 61..=145=T
+        let seq_b = build_contig_seq(200, &[(60, &poly_b)]);
+        let fasta_b = write_test_fasta(cb_dir.path(), &seq_b)?;
+        let shift_ref = std::str::from_utf8(&seq_b[65..140])?; // 66..=140 -> shifts to 60..=134
+        let cb_specs = [
+            NormWindowSpec {
+                contig_id: 0,
+                contig_name: "chr1",
+                win_start: 65,
+                win_end: 128,
+                ploidy_ctx: None,
+                is_emitted_contig_continuation: false,
+                already_normalized: false,
+                is_fetched: true,
+                prior_contig_floor: 1,
+            },
+            NormWindowSpec {
+                contig_id: 0,
+                contig_name: "chr1",
+                win_start: 129,
+                win_end: 192,
+                ploidy_ctx: None,
+                is_emitted_contig_continuation: false,
+                already_normalized: false,
+                is_fetched: true,
+                prior_contig_floor: 1,
+            },
+        ];
+        let mut cb_table = vec![
+            vec![PackedWindowBuffer {
+                ref_blocks: vec![make_ref_block(65, 65)],
+                variants: vec![make_var(66, shift_ref, &["T"], HET, false, STD_PL)],
+                is_pvcf_synthesized: false,
+            }],
+            vec![PackedWindowBuffer {
+                ref_blocks: vec![make_ref_block(141, 192)],
+                variants: vec![make_var(66, shift_ref, &["T"], HET, false, STD_PL)],
+                is_pvcf_synthesized: false,
+            }],
+        ];
+        let mut cb_has = [true, true];
+        normalize_window_table_in_place(&cb_specs, &mut cb_has, &mut cb_table, &fasta_b, Vec::new())?;
+        assert_eq!(cb_table[1][0].variants.len(), 1);
+        assert_eq!(cb_table[1][0].variants[0].pos, 60);
+        assert_eq!(cb_table[1][0].variants[0].pl(), STD_PL);
         Ok(())
     }
 }
