@@ -29,10 +29,10 @@ use crate::genotyper::{
 };
 use crate::index::MacroRegion;
 use crate::index::{
-    ContigInfo, IoCounters, RingPrefetcher, RingReaderStats, SampleDataset, SampleStreamState,
-    TargetInterval, TargetRegions, load_cohort_metadata_full, overlaps_sorted_intervals,
-    plan_macro_regions_with_targets, plan_sample_stream_spans, read_sample_intervals,
-    read_sample_macro_region, read_sample_sub_region_with_options,
+    ContigInfo, IoCounters, RingPrefetcher, RingReaderStats, STREAM_SPAN_COALESCE_GAP_BYTES,
+    SampleDataset, SampleStreamState, TargetInterval, TargetRegions, load_cohort_metadata_full,
+    overlaps_sorted_intervals, plan_macro_regions_with_targets, plan_sample_stream_spans,
+    read_sample_intervals, read_sample_macro_region, read_sample_sub_region_with_options,
     samples_are_monotonically_ordered,
 };
 use crate::ploidy::{ContigPloidyContext, ContigPloidyKind, PloidyConfig};
@@ -1881,7 +1881,8 @@ fn spawn_sample_ring(
     trim_startup: bool,
 ) -> Result<RingPrefetcher> {
     let spans = if has_targets {
-        let planned = plan_sample_stream_spans(samples, macro_regions, buf_cap as u64)?;
+        let coalesce_gap = (buf_cap as u64).min(STREAM_SPAN_COALESCE_GAP_BYTES);
+        let planned = plan_sample_stream_spans(samples, macro_regions, coalesce_gap)?;
         for s in samples.iter_mut() {
             s.index.strip_to_metadata_only();
         }
@@ -9224,6 +9225,171 @@ chr2\t10001\t.\tA\t<*>\t0\t.\tEND=32768\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,6
             );
             assert!(st_stats.total_pread_calls > 0, "case={label}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_query_chunks_prunes_post_target_parent_bin_chunks_and_caps_coalesce_gap() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (s1, s2) = (dir.path().join("S1.g.vcf.gz"), dir.path().join("S2.g.vcf.gz"));
+        let make_gvcf = |sample_name: &str, seed: u32, variant_64m: bool| -> String {
+            let mut buf = String::with_capacity(2_200_000);
+            buf.push_str(&format!(
+                "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=70000000>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_name}
+chr1\t1\t.\tN\t<*>\t0\t.\tEND=4999\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr1\t5000\t.\tG\tA,<*>\t60.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:32:16,16,0:0.5,0:600,0,560,630,590,990
+chr1\t5001\t.\tT\t<*>\t0\t.\tEND=16384\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+//BGZF_FLUSH
+"
+            ));
+            let bases = ['A', 'C', 'G', 'T'];
+            // 28,000 padded single-bp ref blocks (> 300 KiB compressed > 256 KiB cap, < 4 MiB buf_cap)
+            // spanning two 16 KiB leaf bins (16385..=32768 and 32769..=44384) > 64 KiB each so they
+            // are not folded into parent bins starting at <= 16384.
+            for pos in 16_385u32..=44_384u32 {
+                let h = pos.wrapping_mul(2_654_435_761).wrapping_add(seed);
+                let b = bases[(h as usize) & 3];
+                let dp = 15 + ((h >> 4) % 45);
+                let gq = 20 + ((h >> 10) % 40);
+                let mdp = 5 + ((h >> 16) % dp.max(1));
+                let pl1 = (h >> 20) % 120;
+                let pl2 = 200 + ((h >> 24) % 700);
+                buf.push_str(&format!(
+                    "chr1\t{pos}\t.\t{b}\t<*>\t0\t.\tEND={pos}\tGT:DP:GQ:MIN_DP:PL\t0/0:{dp}:{gq}:{mdp}:0,{pl1},{pl2}\n"
+                ));
+            }
+            // Boundary-straddling ref blocks crossing 1 MiB, 8 MiB, and 64 MiB (root bin 0) boundaries.
+            buf.push_str(
+                "\
+chr1\t1048570\t.\tA\t<*>\t0\t.\tEND=1048580\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+chr1\t8388600\t.\tC\t<*>\t0\t.\tEND=8388620\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+",
+            );
+            if variant_64m {
+                buf.push_str(
+                    "\
+chr1\t67108860\t.\tACGTACGTAA\tA,<*>\t72.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:50:30:15,15,0:0.5,0:720,0,680,750,710,990
+chr1\t67108870\t.\tG\t<*>\t0\t.\tEND=67108880\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600
+",
+                );
+            } else {
+                buf.push_str(
+                    "chr1\t67108860\t.\tA\t<*>\t0\t.\tEND=67108870\tGT:DP:GQ:MIN_DP:PL\t0/0:30:50:25:0,60,600\n",
+                );
+            }
+            buf
+        };
+        write_indexed_gvcf_from_str(&s1, &make_gvcf("S1", 11, true))?;
+        write_indexed_gvcf_from_str(&s2, &make_gvcf("S2", 97, false))?;
+
+        let all = vec![s1, s2];
+        let meta = load_cohort_metadata_full(&all, true, false)?;
+        let chunks = meta.samples[0].index.query_chunks("chr1", 1, 16_384)?;
+        assert_eq!(
+            chunks.len(),
+            1,
+            "expected post-target parent-bin chunks pruned to 1 chunk, got {:?}",
+            chunks
+        );
+        let (end_cpos, _): (u64, u16) = chunks[0].end().into();
+        assert!(
+            end_cpos < 32 * 1024,
+            "expected pruned chunk end < 32 KiB, got {end_cpos}"
+        );
+
+        let idx_io = IoConfig {
+            mode: IoMode::Indexed,
+            read_buffer_kb: Some(4096),
+            read_ahead_blocks: Some(0),
+            ..IoConfig::default()
+        };
+        let st_io = IoConfig {
+            mode: IoMode::Auto,
+            read_buffer_kb: Some(4096),
+            read_ahead_blocks: Some(1),
+            ..IoConfig::default()
+        };
+        let read_vcf = |p: &Path| -> Result<Vec<u8>> {
+            let mut r = bgzf::io::Reader::new(File::open(p)?);
+            let mut out = Vec::new();
+            r.read_to_end(&mut out)?;
+            Ok(out)
+        };
+        let parse_t = |spec: &str| -> Result<TargetRegions> {
+            let mut t = TargetRegions::new();
+            t.add_region_str(spec)?;
+            Ok(t)
+        };
+
+        // 1. Single-slice query: 1 seek per sample and < 64 KiB read across both samples.
+        let t_single = parse_t("chr1:1-10000")?;
+        let s_idx_out = dir.path().join("single_idx.vcf.gz");
+        let s_st_out = dir.path().join("single_st.vcf.gz");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: all.clone(),
+            output_vcf: s_idx_out.clone(),
+            target_regions: Some(t_single.clone()),
+            macro_region_size: 131_072,
+            window_size: 16_384,
+            io_config: idx_io,
+            ..MergeConfig::default()
+        })?;
+        let s_st_stats = run_merge_pipeline(&MergeConfig {
+            input_gvcfs: all.clone(),
+            output_vcf: s_st_out.clone(),
+            target_regions: Some(t_single),
+            macro_region_size: 131_072,
+            window_size: 16_384,
+            io_config: st_io,
+            ..MergeConfig::default()
+        })?;
+        assert_eq!(read_vcf(&s_st_out)?, read_vcf(&s_idx_out)?);
+        assert_eq!(
+            s_st_stats.total_seeks, 2,
+            "expected 1 seek per sample (no phantom post-target seeks), got {}",
+            s_st_stats.total_seeks
+        );
+        assert!(
+            s_st_stats.total_pread_bytes < 64 * 1024,
+            "expected < 64 KiB total pread_bytes, got {}",
+            s_st_stats.total_pread_bytes
+        );
+
+        // 2. Two-slice query under 4 MiB read buffer: > 256 KiB compressed gap stays disjoint.
+        let t_two = parse_t("chr1:1-10000,chr1:67108860-67108870")?;
+        let m_idx_out = dir.path().join("two_idx.vcf.gz");
+        let m_st_out = dir.path().join("two_st.vcf.gz");
+        run_merge_pipeline(&MergeConfig {
+            input_gvcfs: all.clone(),
+            output_vcf: m_idx_out.clone(),
+            target_regions: Some(t_two.clone()),
+            macro_region_size: 131_072,
+            window_size: 16_384,
+            io_config: idx_io,
+            ..MergeConfig::default()
+        })?;
+        let m_st_stats = run_merge_pipeline(&MergeConfig {
+            input_gvcfs: all,
+            output_vcf: m_st_out.clone(),
+            target_regions: Some(t_two),
+            macro_region_size: 131_072,
+            window_size: 16_384,
+            io_config: st_io,
+            ..MergeConfig::default()
+        })?;
+        let m_st_bytes = read_vcf(&m_st_out)?;
+        assert_eq!(m_st_bytes, read_vcf(&m_idx_out)?);
+        let m_st_text = std::str::from_utf8(&m_st_bytes)?;
+        assert!(m_st_text.contains("chr1\t5000\t"));
+        assert!(m_st_text.contains("chr1\t67108860\t"));
+        assert!(
+            m_st_stats.total_seeks >= 4,
+            "expected >= 4 seeks (2 disjoint spans per sample under 256 KiB coalesce cap), got {}",
+            m_st_stats.total_seeks
+        );
         Ok(())
     }
 }

@@ -246,20 +246,92 @@ impl LoadedIndex {
             return Ok(Vec::new());
         };
 
-        let start_pos = Position::try_from(start_1based.max(1) as usize)
+        let eff_start = start_1based.max(1);
+        let eff_end = end_1based.max(eff_start);
+        let start_pos = Position::try_from(eff_start as usize)
             .map_err(|e| anyhow!("invalid start position {}: {}", start_1based, e))?;
-        let end_pos = Position::try_from(end_1based.max(start_1based.max(1)) as usize)
+        let end_pos = Position::try_from(eff_end as usize)
             .map_err(|e| anyhow!("invalid end position {}: {}", end_1based, e))?;
         let interval = Interval::from(start_pos..=end_pos);
 
-        let mut chunks = match self {
-            LoadedIndex::Tabix(idx) => idx.query(ref_seq_id, interval)?,
-            LoadedIndex::Csi(idx) => idx.query(ref_seq_id, interval)?,
+        let (mut chunks, upper_vpos) = match self {
+            LoadedIndex::Tabix(idx) => (
+                idx.query(ref_seq_id, interval)?,
+                upper_bound_vpos_after(idx, ref_seq_id, eff_end),
+            ),
+            LoadedIndex::Csi(idx) => (
+                idx.query(ref_seq_id, interval)?,
+                upper_bound_vpos_after(idx, ref_seq_id, eff_end),
+            ),
             LoadedIndex::MetadataOnly { .. } => unreachable!(),
         };
 
-        Ok(coalesce_chunks(&mut chunks))
+        let mut coalesced = coalesce_chunks(&mut chunks);
+        if let Some(upper) = upper_vpos {
+            coalesced.retain_mut(|c| {
+                if c.start() >= upper {
+                    return false;
+                }
+                if c.end() > upper {
+                    *c = Chunk::new(c.start(), upper);
+                }
+                true
+            });
+        }
+        Ok(coalesced)
     }
+}
+
+#[inline]
+fn bin_start_1based(bin_id: usize, min_shift: u8, depth: u8) -> Option<u64> {
+    let mut offset = 0usize;
+    for level in 0..=u32::from(depth) {
+        let count = 1usize.checked_shl(3 * level)?;
+        let next_offset = offset.checked_add(count)?;
+        if bin_id < next_offset {
+            let k = (bin_id - offset) as u64;
+            let shift = u32::from(min_shift) + 3 * (u32::from(depth) - level);
+            if shift >= 64 {
+                return if k == 0 { Some(1) } else { None };
+            }
+            return k.checked_shl(shift)?.checked_add(1);
+        }
+        offset = next_offset;
+    }
+    None
+}
+
+/// Finds the earliest BGZF virtual position of any record placed in a bin whose 1-based
+/// genomic start coordinate is strictly greater than `effective_end_1based`. Because VCF/BCF
+/// records within a contig are coordinate-sorted by `POS` and child-bin folding in `.tbi`/`.csi`
+/// preserves each ancestor bin's genomic interval, no record overlapping `[.., effective_end_1based]`
+/// on `ref_seq_id` can start at or after this virtual position.
+fn upper_bound_vpos_after<I: csi::binning_index::index::reference_sequence::Index>(
+    idx: &csi::binning_index::Index<I>,
+    ref_seq_id: usize,
+    effective_end_1based: u32,
+) -> Option<VirtualPosition> {
+    let rs = idx.reference_sequences().get(ref_seq_id)?;
+    let min_shift = idx.min_shift();
+    let depth = idx.depth();
+    let end_1b = u64::from(effective_end_1based);
+    let mut min_after: Option<VirtualPosition> = None;
+    for (&bin_id, bin) in rs.bins() {
+        let Some(bin_start) = bin_start_1based(bin_id, min_shift, depth) else {
+            continue;
+        };
+        if bin_start <= end_1b {
+            continue;
+        }
+        for chunk in bin.chunks() {
+            let s = chunk.start();
+            min_after = Some(match min_after {
+                Some(cur) if cur <= s => cur,
+                _ => s,
+            });
+        }
+    }
+    min_after
 }
 
 /// Coalesces overlapping or contiguous BGZF virtual-offset chunks so we seek minimally
@@ -1959,6 +2031,12 @@ enum PendingRecord {
 
 const CONSUMER_CV_STRIPES: usize = 64;
 const MIN_EWMA_BATCH_BYTES: usize = 16 * 1024;
+
+/// Maximum compressed byte gap bridged when coalescing adjacent `.tbi`/`.csi` target spans
+/// for sequential `RingPrefetcher` streaming (`256 KiB` avoids multi-megabyte BGZF read and
+/// inflate amplification across parent-bin or inter-slice gaps while still coalescing nearby
+/// intervals).
+pub const STREAM_SPAN_COALESCE_GAP_BYTES: u64 = 256 * 1024;
 
 /// Per-sample BGZF stream span `[start_vpos, end_vpos)` for forward-only `RingPrefetcher`
 /// target streaming.
