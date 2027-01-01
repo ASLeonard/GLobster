@@ -794,6 +794,40 @@ impl TargetRegions {
             .collect()
     }
 
+    /// Returns a copy of `self` with every interval's 3' `end` extended by `right_pad_bp`
+    /// (clamped to the contig's length from `contig_lengths` when `iv.end < contig_len`)
+    /// and re-coalesced per contig.
+    pub fn padded_right(
+        &self,
+        right_pad_bp: u32,
+        contig_lengths: &HashMap<&str, u32>,
+    ) -> Self {
+        if right_pad_bp == 0 || self.by_contig.is_empty() {
+            return self.clone();
+        }
+        let mut by_contig = HashMap::with_capacity(self.by_contig.len());
+        for (contig, ivs) in &self.by_contig {
+            let contig_len = contig_lengths
+                .get(contig.as_str())
+                .copied()
+                .unwrap_or(u32::MAX);
+            let mut padded: Vec<TargetInterval> = ivs
+                .iter()
+                .map(|iv| {
+                    let end = if iv.end >= contig_len {
+                        iv.end
+                    } else {
+                        iv.end.saturating_add(right_pad_bp).min(contig_len)
+                    };
+                    TargetInterval::new(iv.start, end)
+                })
+                .collect();
+            Self::coalesce_in_place(&mut padded);
+            by_contig.insert(contig.clone(), padded);
+        }
+        Self { by_contig }
+    }
+
     pub(crate) fn coalesce_in_place(intervals: &mut Vec<TargetInterval>) {
         if intervals.len() <= 1 {
             return;
@@ -812,6 +846,30 @@ impl TargetRegions {
             }
         }
         intervals.truncate(write_idx + 1);
+    }
+}
+
+/// Resolves the unpadded emission target intervals overlapping `[win_start, win_end]` on
+/// `contig_name`. Returns `(true, None)` when no target filter is active, `(false, None)` when
+/// a target filter is active and `[win_start, win_end]` overlaps no target interval, or
+/// `(true, Some(clipped))` when one or more target intervals overlap `[win_start, win_end]`.
+#[inline]
+pub fn resolve_window_emit_targets(
+    emit_targets: Option<&TargetRegions>,
+    contig_name: &str,
+    win_start: u32,
+    win_end: u32,
+) -> (bool, Option<Vec<TargetInterval>>) {
+    match emit_targets {
+        None => (true, None),
+        Some(tr) => {
+            let clipped = tr.clipped_intervals(contig_name, win_start, win_end);
+            if clipped.is_empty() {
+                (false, None)
+            } else {
+                (true, Some(clipped))
+            }
+        }
     }
 }
 
@@ -860,8 +918,10 @@ pub struct MacroRegion {
     pub start: u32,
     pub end: u32,
     pub window_size: u32,
-    /// Optional sorted, coalesced 1-based closed target intervals clipped to `[self.start, self.end]`.
-    /// When `None`, the entire `[self.start, self.end]` macro-region is targeted.
+    /// Optional sorted, coalesced 1-based closed **fetch** intervals clipped to `[self.start, self.end]`.
+    /// Under `--fasta`, these include 3' lookahead padding for ingest/normalization; post-ingest
+    /// site emission always resolves against unpadded target regions via [`resolve_window_emit_targets`].
+    /// When `None`, the entire `[self.start, self.end]` macro-region is fetched.
     pub target_intervals: Option<Vec<TargetInterval>>,
 }
 
@@ -883,7 +943,8 @@ impl MacroRegion {
         (win_start, win_end)
     }
 
-    /// Returns true if `window_id` overlaps at least one target interval (or if no target filter is active).
+    /// Returns true if `window_id` overlaps at least one **fetch** interval in `self.target_intervals`
+    /// (or if no target filter is active). For emission filtering, use [`resolve_window_emit_targets`].
     #[inline]
     pub fn window_overlaps_targets(&self, window_id: u32) -> bool {
         let Some(targets) = &self.target_intervals else {
@@ -893,7 +954,8 @@ impl MacroRegion {
         overlaps_sorted_intervals(targets, win_start, win_end)
     }
 
-    /// Returns the target intervals clipped to `window_id`'s bounds, or `None` if no target filter is active.
+    /// Returns `self.target_intervals` (**fetch** intervals) clipped to `window_id`'s bounds, or
+    /// `None` if no target filter is active. For emission filtering, use [`resolve_window_emit_targets`].
     pub fn window_target_intervals(&self, window_id: u32) -> Option<Vec<TargetInterval>> {
         let targets = self.target_intervals.as_ref()?;
         let (win_start, win_end) = self.window_bounds(window_id);
@@ -5038,6 +5100,71 @@ chr2\t500\t.\tT\tC,<*>\t80.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
         assert!(
             expand_target_intervals_to_windows(&[TargetInterval::new(0, 0)], 0, 0, 500).is_empty()
         );
+    }
+
+    #[test]
+    fn test_target_regions_padded_right() -> Result<()> {
+        let mut targets = TargetRegions::new();
+        targets.add_region_str("chr1:10-50,chr1:70-90,chr1:180-220,chr2:1-100,chr3:1-50,chr4:500-520")?;
+        let mut contig_lengths = HashMap::new();
+        contig_lengths.insert("chr1", 200u32);
+        contig_lengths.insert("chr2", 100u32);
+        contig_lengths.insert("chr3", 100u32);
+        contig_lengths.insert("chr4", 200u32);
+
+        let padded = targets.padded_right(25, &contig_lengths);
+        // chr1: 10..=50 -> 10..=75 coalesces with 70..=90 -> 70..=115 => 10..=115;
+        // 180..=220 already has end >= contig_len (200) so it stays unchanged.
+        assert_eq!(
+            padded.contig_intervals("chr1"),
+            Some(
+                [
+                    TargetInterval::new(10, 115),
+                    TargetInterval::new(180, 220),
+                ]
+                .as_slice()
+            )
+        );
+        // Whole-contig 1..=len stays unchanged.
+        assert_eq!(
+            padded.contig_intervals("chr2"),
+            Some([TargetInterval::new(1, 100)].as_slice())
+        );
+        // Partial interval extends right and clamps at contig_len.
+        assert_eq!(
+            padded.contig_intervals("chr3"),
+            Some([TargetInterval::new(1, 75)].as_slice())
+        );
+        // Interval starting past contig_len is preserved unchanged.
+        assert_eq!(
+            padded.contig_intervals("chr4"),
+            Some([TargetInterval::new(500, 520)].as_slice())
+        );
+        // Zero pad is a no-op clone; whole-contig u32::MAX remains unchanged.
+        assert_eq!(targets.padded_right(0, &contig_lengths), targets);
+        let mut unbounded = TargetRegions::new();
+        unbounded.add_region_str("chr1")?;
+        assert_eq!(
+            unbounded.padded_right(500, &contig_lengths).contig_intervals("chr1"),
+            Some([TargetInterval::new(1, u32::MAX)].as_slice())
+        );
+
+        assert_eq!(resolve_window_emit_targets(None, "chr1", 1, 100), (true, None));
+        assert_eq!(
+            resolve_window_emit_targets(Some(&targets), "chr1", 120, 150),
+            (false, None)
+        );
+        assert_eq!(
+            resolve_window_emit_targets(Some(&targets), "chr1", 40, 80),
+            (
+                true,
+                Some(vec![
+                    TargetInterval::new(40, 50),
+                    TargetInterval::new(70, 80),
+                ])
+            )
+        );
+        Ok(())
     }
 
     #[test]

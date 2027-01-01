@@ -245,8 +245,8 @@ pub fn aggregate_ref_blocks(
     }
 
     let mut expected_pos = span_start;
-    let mut agg_dp = u16::MAX;
-    let mut min_dp = u16::MAX;
+    let mut agg_dp: Option<u16> = None;
+    let mut min_dp: Option<u16> = None;
     let mut min_gq = u8::MAX;
     let mut max_pl_00: u16 = 0;
     let mut min_pl_01 = u16::MAX;
@@ -310,8 +310,8 @@ pub fn aggregate_ref_blocks(
             agg_ps = None;
         }
 
-        agg_dp = agg_dp.min(b.dp);
-        min_dp = min_dp.min(b.min_dp);
+        agg_dp = Some(agg_dp.map_or(b.dp, |d| d.min(b.dp)));
+        min_dp = Some(min_dp.map_or(b.min_dp, |d| d.min(b.min_dp)));
         min_gq = min_gq.min(b.gq);
         max_pl_00 = max_pl_00.max(b.pl_00);
         min_pl_01 = min_pl_01.min(b.pl_01);
@@ -340,8 +340,8 @@ pub fn aggregate_ref_blocks(
         Some(RefBlock::new_with_pl00(
             span_start,
             span_end,
-            if agg_dp == u16::MAX { 0 } else { agg_dp },
-            if min_dp == u16::MAX { 0 } else { min_dp },
+            agg_dp.unwrap_or(0),
+            min_dp.unwrap_or(0),
             0,
             0,
             0,
@@ -352,8 +352,8 @@ pub fn aggregate_ref_blocks(
         ))
     } else {
         let raw_00 = max_pl_00;
-        let raw_01 = if min_pl_01 == u16::MAX { 0 } else { min_pl_01 };
-        let raw_11 = if min_pl_11 == u16::MAX { 0 } else { min_pl_11 };
+        let raw_01 = min_pl_01;
+        let raw_11 = min_pl_11;
         let min_pl = raw_00.min(raw_01).min(raw_11);
         let pl_00 = raw_00 - min_pl;
         let pl_01 = raw_01 - min_pl;
@@ -369,8 +369,8 @@ pub fn aggregate_ref_blocks(
         Some(RefBlock::new_with_pl00(
             span_start,
             span_end,
-            agg_dp,
-            min_dp,
+            agg_dp.unwrap_or(0),
+            min_dp.unwrap_or(0),
             pl_00,
             pl_01,
             pl_11,
@@ -417,9 +417,6 @@ pub fn variant_to_ref_block(v: &VariantRecord) -> RefBlock {
         let mut min_01 = u16::MAX;
         for a in 0..=m_s {
             min_01 = min_01.min(v.pl()[diploid_pl_index(a, non_ref_idx)]);
-        }
-        if min_01 == u16::MAX {
-            min_01 = u16::from(v.gq);
         }
         let p11 = v.pl()[diploid_pl_index(non_ref_idx, non_ref_idx)];
         (min_01, p11)
@@ -673,7 +670,7 @@ fn project_pl_from_mapping(
                 min_pl = min_pl.min(p);
                 out_pl.push(p);
             }
-            if min_pl > 0 && min_pl < u16::MAX {
+            if total_cohort_alleles > 0 && min_pl > 0 {
                 for p in out_pl.iter_mut() {
                     *p = p.saturating_sub(min_pl);
                 }
@@ -1000,13 +997,14 @@ pub fn project_spanning_variant_pl_with_ploidy(
         } else if span_var.pl().len() >= expected_diploid_sample_pl {
             for k in 0..total_cohort_alleles {
                 let locals_k = cohort_local_sets(k);
-                let mut best = u16::MAX;
+                let mut best: Option<u16> = None;
                 for &a in locals_k {
                     for &b in locals_k {
-                        best = best.min(span_var.pl()[diploid_pl_index(a, b)]);
+                        let val = span_var.pl()[diploid_pl_index(a, b)];
+                        best = Some(best.map_or(val, |cur| cur.min(val)));
                     }
                 }
-                out_pl.push(if best == u16::MAX { 0 } else { best });
+                out_pl.push(best.unwrap_or(0));
             }
             normalize_pl(out_pl);
         } else {
@@ -1027,13 +1025,14 @@ pub fn project_spanning_variant_pl_with_ploidy(
                 let locals_k = cohort_local_sets(k);
                 for j in 0..=k {
                     let locals_j = cohort_local_sets(j);
-                    let mut best = u16::MAX;
+                    let mut best: Option<u16> = None;
                     for &a in locals_j {
                         for &b in locals_k {
-                            best = best.min(span_var.pl()[diploid_pl_index(a, b)]);
+                            let val = span_var.pl()[diploid_pl_index(a, b)];
+                            best = Some(best.map_or(val, |cur| cur.min(val)));
                         }
                     }
-                    out_pl.push(if best == u16::MAX { 0 } else { best });
+                    out_pl.push(best.unwrap_or(0));
                 }
             }
             normalize_pl(out_pl);
@@ -1110,38 +1109,39 @@ pub fn reproject_compound_het_spanning_pl(
     let (pl_span_0, pl_span_1, pl_span_2) = if span_var.pl().len() >= expected_diploid
         && span_var.pl().iter().any(|&p| p > 0)
     {
-        let mut p0 = u16::MAX;
-        let mut p1 = u16::MAX;
-        let mut p2 = u16::MAX;
+        let mut p0: Option<u16> = None;
+        let mut p1: Option<u16> = None;
+        let mut p2: Option<u16> = None;
         for b in 0..=m_s {
             for a in 0..=b {
                 let copies = usize::from(is_deleting[a]) + usize::from(is_deleting[b]);
                 let val = span_var.pl()[diploid_pl_index(a, b)];
-                match copies {
-                    0 => p0 = p0.min(val),
-                    1 => p1 = p1.min(val),
-                    _ => p2 = p2.min(val),
-                }
+                let slot = match copies {
+                    0 => &mut p0,
+                    1 => &mut p1,
+                    _ => &mut p2,
+                };
+                *slot = Some(slot.map_or(val, |cur| cur.min(val)));
             }
         }
-        let p0 = if p0 == u16::MAX { 0 } else { p0 };
-        let p1 = if p1 == u16::MAX { 0 } else { p1 };
-        let p2 = if p2 == u16::MAX { 0 } else { p2 };
+        let p0 = p0.unwrap_or(0);
+        let p1 = p1.unwrap_or(0);
+        let p2 = p2.unwrap_or(0);
         let min_s = p0.min(p1).min(p2);
         (p0 - min_s, p1 - min_s, p2 - min_s)
     } else if span_var.pl().len() == expected_haploid && span_var.pl().iter().any(|&p| p > 0) {
-        let mut min_non_del = u16::MAX;
-        let mut min_del = u16::MAX;
+        let mut min_non_del: Option<u16> = None;
+        let mut min_del: Option<u16> = None;
         for a in 0..=m_s {
             let val = span_var.pl()[a];
             if is_deleting[a] {
-                min_del = min_del.min(val);
+                min_del = Some(min_del.map_or(val, |cur| cur.min(val)));
             } else {
-                min_non_del = min_non_del.min(val);
+                min_non_del = Some(min_non_del.map_or(val, |cur| cur.min(val)));
             }
         }
-        let p0 = if min_non_del == u16::MAX { 0 } else { min_non_del };
-        let p2 = if min_del == u16::MAX { 0 } else { min_del };
+        let p0 = min_non_del.unwrap_or(0);
+        let p2 = min_del.unwrap_or(0);
         let p1 = p0.min(p2);
         let min_s = p0.min(p1).min(p2);
         (p0 - min_s, p1 - min_s, p2 - min_s)

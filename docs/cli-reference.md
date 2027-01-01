@@ -7,7 +7,7 @@
 | `[GVCF]...` | Positional paths to indexed single-sample DeepVariant `.g.vcf.gz` files (must have `.tbi` or `.csi`) | — |
 | `-L`, `--file-list <FILE>` | Text file with one `.g.vcf.gz` path per line (`#` comments allowed; recommended for 1,000+ samples) | — |
 | `-o`, `--output <PATH>` | Output path (`.vcf.gz`/`.bgz` or `.bcf`; `--compression-level 0` writes uncompressed BGZF) | *Required* (unless `--write-gvcfs`) |
-| `--pvcf`, `--pVCF <PATH>` | Existing indexed population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`) for incremental `N+M` updates | — |
+| `--pvcf`, `--pVCF <PATH>` | Existing indexed raw (non-`--fasta`) population VCF/BCF (`.vcf.gz`, `.bgz`, or `.bcf`) for incremental `N+M` updates (incompatible with `--fasta` and `##GLobster_fasta_norm=true` base pVCFs; use `--store` + `--write-store` + `--fasta` instead) | — |
 | `--allow-vcf` | Allow non-gVCF single-sample VCF inputs missing `<*>` / `<NON_REF>` symbolic alleles (non-carrier sites without reference blocks become `./.` and inflate `AF`) | Off (rejects non-gVCF records) |
 | `-r`, `--regions <REGIONS>` | Comma-separated target regions (`chr1`, `chr1:1000-2000`, `chr1:1000`, `chr1:1000-`). Sorted internally into cohort VCF order and streamed via `RingPrefetcher` (coalescing gaps `<= --read-buffer-kb` and jumping cleanly across larger gaps). | All non-empty contigs |
 | `-R`, `--regions-file <FILE>` | 0-based half-open BED file or region list file (sorted internally into cohort VCF order and streamed via `RingPrefetcher` when input gVCFs are monotonic) | — |
@@ -25,7 +25,7 @@
 | `--store-no-raw-headers` | Omit verbatim raw VCF header templates from `.glst` store headers | Off |
 | `--store-external-index` | Write the `.glst` master tile directory to a separate `<store>.glidx` sidecar file instead of embedding at EOF | Off |
 | `--write-gvcfs`, `--write-gVCFs <DIR>` | Export per-sample `.g.vcf.gz` (+ `.tbi`/`.csi`) files from `--store` into `<DIR>` | — |
-| `--fasta <FILE>` | Indexed reference FASTA (`.fa`/`.fasta` with `.fai`, or BGZF `.fa.gz` with `.fai` + `.gzi`) for `--write-gvcfs` (strongly recommended; required for identical round-trips and GATK / `bcftools norm`) | Optional (`REF=N` fallback on `<*>` blocks) |
+| `--fasta <FILE>` | Indexed reference FASTA (`.fa`/`.fasta` with `.fai`, or BGZF `.fa.gz` with `.fai` + `.gzi`). **Strongly recommended** for cohort merging (`-o`, `--store`, `--write-store`) to left-align indels and tandem repeats in memory before site clustering (`.glst` stores always archive raw input records; incompatible with `--pVCF`), and for `--write-gvcfs` (exact `REF` bases on `<*>` blocks) | Optional (prints a `stderr` note in non-`--pVCF` merge modes; `REF=N` fallback in `--write-gvcfs`) |
 | `--samples <SAMPLES>` | Comma-separated sample names to export with `--write-gvcfs` | All samples in `--store` |
 | `--samples-file <FILE>` | Text file with one sample name per line (`#` comments allowed) for `--write-gvcfs` | — |
 
