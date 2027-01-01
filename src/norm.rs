@@ -7,8 +7,8 @@ use rayon::prelude::*;
 use crate::export::IndexedFasta;
 use crate::index::{ContigInfo, TargetRegions};
 use crate::pl::{
-    aggregate_ref_blocks, allele_deletes_pos, diploid_pl_count, diploid_pl_index, haploid_pl_count,
-    normalize_allele, variant_to_ref_block,
+    aggregate_ref_blocks, diploid_pl_count, diploid_pl_index, haploid_pl_count, normalize_allele,
+    variant_to_ref_block,
 };
 use crate::ploidy::{ContigPloidyContext, EffectivePloidy};
 use crate::schema::{
@@ -495,6 +495,7 @@ fn subset_variant_record_alts(raw_var: &VariantRecord, keep_mask: &[bool]) -> Va
     kept_old_indices.push(0);
 
     let mut next_new = 1u16;
+    let mut dropped_ref_alt = false;
     for (j, &keep) in keep_mask.iter().enumerate() {
         if keep {
             new_alts_b.push(AlleleBytes::from_bytes(raw_var.alt_bytes(j)));
@@ -503,6 +504,7 @@ fn subset_variant_record_alts(raw_var: &VariantRecord, keep_mask: &[bool]) -> Va
             next_new += 1;
         } else if raw_var.alt_bytes(j).eq_ignore_ascii_case(raw_var.ref_bytes()) {
             old_to_new.push(0);
+            dropped_ref_alt = true;
         } else {
             old_to_new.push(u16::MAX);
         }
@@ -524,7 +526,13 @@ fn subset_variant_record_alts(raw_var: &VariantRecord, keep_mask: &[bool]) -> Va
     let raw_ad = raw_var.ad();
     let mut ad_buf: StackVec<u16, 10> = StackVec::new();
     if raw_ad.len() > m {
-        ad_buf.push(raw_ad[0]);
+        let mut ref_ad = u32::from(raw_ad[0]);
+        for (j, &keep) in keep_mask.iter().enumerate() {
+            if !keep && old_to_new[j + 1] == 0 {
+                ref_ad = ref_ad.saturating_add(u32::from(raw_ad[j + 1]));
+            }
+        }
+        ad_buf.push(ref_ad.min(u32::from(u16::MAX)) as u16);
         for (j, &keep) in keep_mask.iter().enumerate() {
             if keep {
                 ad_buf.push(raw_ad[j + 1]);
@@ -551,7 +559,38 @@ fn subset_variant_record_alts(raw_var: &VariantRecord, keep_mask: &[bool]) -> Va
     let raw_pl = raw_var.pl();
     let mut pl_buf: StackVec<u16, 28> = StackVec::new();
     let old_total = raw_var.total_gvcf_alleles();
-    if raw_var.is_haploid() {
+    if dropped_ref_alt {
+        let new_total = (next_new + 1) as usize;
+        if raw_var.is_haploid() {
+            if raw_pl.len() >= haploid_pl_count(old_total) {
+                pl_buf.resize(new_total, u16::MAX);
+                for oa in 0..old_total {
+                    let na = old_to_new[oa];
+                    if na != u16::MAX {
+                        let dst = na as usize;
+                        pl_buf[dst] = pl_buf[dst].min(raw_pl[oa]);
+                    }
+                }
+                subtract_min_pl(pl_buf.as_mut_slice());
+            }
+        } else if raw_pl.len() >= diploid_pl_count(old_total) {
+            pl_buf.resize(diploid_pl_count(new_total), u16::MAX);
+            for ob in 0..old_total {
+                let nb = old_to_new[ob];
+                if nb == u16::MAX {
+                    continue;
+                }
+                for oa in 0..=ob {
+                    let na = old_to_new[oa];
+                    if na != u16::MAX {
+                        let dst = diploid_pl_index(na as usize, nb as usize);
+                        pl_buf[dst] = pl_buf[dst].min(raw_pl[diploid_pl_index(oa, ob)]);
+                    }
+                }
+            }
+            subtract_min_pl(pl_buf.as_mut_slice());
+        }
+    } else if raw_var.is_haploid() {
         if raw_pl.len() >= haploid_pl_count(old_total) {
             for &oi in kept_old_indices.as_slice() {
                 pl_buf.push(raw_pl[oi]);
@@ -587,9 +626,47 @@ fn subset_variant_record_alts(raw_var: &VariantRecord, keep_mask: &[bool]) -> Va
     )
 }
 
+fn sibling_supports_split_ref(
+    target_pos: u32,
+    target_ref: &[u8],
+    target_alt: &[u8],
+    sib_pos: u32,
+    sib_ref: &[u8],
+    sib_alt: &[u8],
+) -> bool {
+    if is_symbolic_or_breakend(sib_alt) {
+        return false;
+    }
+    if sib_ref.eq_ignore_ascii_case(sib_alt) {
+        return true;
+    }
+    if sib_pos == target_pos {
+        return false;
+    }
+    let (t_lcp, t_end_off, _) = edit_span(target_ref, target_alt);
+    let (s_lcp, s_end_off, _) = edit_span(sib_ref, sib_alt);
+    let t_start = target_pos + t_lcp as u32;
+    let t_end = target_pos + t_end_off as u32;
+    let s_start = sib_pos + s_lcp as u32;
+    let s_end = sib_pos + s_end_off as u32;
+    if s_start <= target_pos && target_pos < s_end {
+        return false;
+    }
+    if t_start == t_end && s_start == s_end {
+        return t_start != s_start;
+    }
+    let target_is_indel = target_ref.len() != target_alt.len();
+    let sib_is_indel = sib_ref.len() != sib_alt.len();
+    if target_is_indel && !sib_is_indel {
+        true
+    } else {
+        s_end <= t_start || t_end <= s_start
+    }
+}
+
 /// Builds a biallelic `[REF, ALT_k, <*>]` diploid `VariantRecord` from a compound-het multiallelic
-/// record by folding non-`k` non-deleting concrete `ALT` read depths into `AD[0]` and
-/// min-marginalizing `PL` over all non-`k` concrete alleles into `REF`.
+/// record by folding non-`k` concrete `ALT` read depths that support `REF` at the split target
+/// into `AD[0]` and min-marginalizing `PL` over all non-`k` concrete alleles into `REF`.
 fn build_split_biallelic_record(
     raw_var: &VariantRecord,
     indiv_results: &[Option<NormalizedAlleles>],
@@ -612,18 +689,18 @@ fn build_split_biallelic_record(
                 if j == alt_idx {
                     return false;
                 }
-                let sibling_deletes_new_pos = match &indiv_results[j] {
-                    Some((pj, rj, aj)) => {
-                        allele_deletes_pos(*pj, rj.as_slice(), aj[0].as_slice(), new_pos)
-                    }
-                    None => allele_deletes_pos(
-                        raw_var.pos,
-                        raw_var.ref_bytes(),
-                        raw_var.alt_bytes(j),
-                        new_pos,
-                    ),
+                let (sib_pos, sib_ref, sib_alt) = match &indiv_results[j] {
+                    Some((pj, rj, aj)) => (*pj, rj.as_slice(), aj[0].as_slice()),
+                    None => (raw_var.pos, raw_var.ref_bytes(), raw_var.alt_bytes(j)),
                 };
-                !sibling_deletes_new_pos
+                sibling_supports_split_ref(
+                    new_pos,
+                    new_ref.as_slice(),
+                    new_alt.as_slice(),
+                    sib_pos,
+                    sib_ref,
+                    sib_alt,
+                )
             })
             .fold(u32::from(raw_ad[0]), |acc, j| {
                 acc.saturating_add(u32::from(raw_ad[j + 1]))
@@ -730,15 +807,42 @@ fn normalize_variant_record_inner(
         ));
     }
 
+    let mut non_ref_mask: StackVec<bool, 4> = StackVec::with_capacity(m);
+    let mut has_ref_alt = false;
+    let mut has_non_ref_alt = false;
+    for alt in raw_var.iter_alts() {
+        let is_non_ref = !alt.eq_ignore_ascii_case(raw_var.ref_bytes());
+        non_ref_mask.push(is_non_ref);
+        if is_non_ref {
+            has_non_ref_alt = true;
+        } else {
+            has_ref_alt = true;
+        }
+    }
+    if !has_non_ref_alt {
+        return Ok(NormOutcome::Unchanged);
+    }
+    if has_ref_alt {
+        let cleaned = subset_variant_record_alts(raw_var, &non_ref_mask);
+        return Ok(match normalize_variant_record_inner(
+            &cleaned,
+            eff_ploidy,
+            fasta_view,
+            min_pos_floor,
+            floor_clamped,
+        )? {
+            NormOutcome::Unchanged => NormOutcome::Single(cleaned),
+            other => other,
+        });
+    }
+
     let mut raw_alts: StackVec<&[u8], 4> = StackVec::with_capacity(m);
     for alt in raw_var.iter_alts() {
         raw_alts.push(alt);
     }
     let mut called_indices: StackVec<usize, 4> = StackVec::new();
     for j in 0..m {
-        if !raw_alts[j].eq_ignore_ascii_case(raw_var.ref_bytes())
-            && is_local_allele_called(raw_var, j + 1, eff_ploidy)
-        {
+        if is_local_allele_called(raw_var, j + 1, eff_ploidy) {
             called_indices.push(j);
         }
     }
@@ -899,14 +1003,17 @@ fn right_pad_allele(orig_ref_len: usize, allele: &[u8], common_ref: &[u8]) -> Al
 fn edit_span<'a>(ref_b: &[u8], alt_b: &'a [u8]) -> (usize, usize, &'a [u8]) {
     let min_len = ref_b.len().min(alt_b.len());
     let mut lcp = 0usize;
-    while lcp < min_len && ref_b[lcp] == alt_b[lcp] {
+    while lcp < min_len && ref_b[lcp].eq_ignore_ascii_case(&alt_b[lcp]) {
         lcp += 1;
     }
     let rem_ref = &ref_b[lcp..];
     let rem_alt = &alt_b[lcp..];
     let rem_min = rem_ref.len().min(rem_alt.len());
     let mut lcs = 0usize;
-    while lcs < rem_min && rem_ref[rem_ref.len() - 1 - lcs] == rem_alt[rem_alt.len() - 1 - lcs] {
+    while lcs < rem_min
+        && rem_ref[rem_ref.len() - 1 - lcs]
+            .eq_ignore_ascii_case(&rem_alt[rem_alt.len() - 1 - lcs])
+    {
         lcs += 1;
     }
     (lcp, ref_b.len() - lcs, &rem_alt[..rem_alt.len() - lcs])
@@ -2408,8 +2515,9 @@ mod tests {
             assert!((ab - 0.5).abs() < 1e-6, "expected AB=0.5 at pos {}, got {ab}", rec.site.pos);
         }
 
-        // 3-ALT compound het (1/3 with uncalled ALT_2="TTTA", which normalizes to 24: TT->A and
-        // deletes pos=25): fold ALT_2 into AD[0] at pos=20, but exclude it at pos=25.
+        // 3-ALT compound het (1/3 with uncalled ALT_2="TTTA", which normalizes to 24: TT->A):
+        // it is an overlapping indel against 20: ATTTT->A and deletes pos=25, so exclude it from
+        // AD[0] at both split targets.
         let tri = make_var_ad_vaf(
             21,
             "TTTTT",
@@ -2425,7 +2533,7 @@ mod tests {
         else {
             panic!("expected Split outcome for divergent 1/3");
         };
-        assert_eq!(tri_pair[0].ad(), &[16, 14, 0]);
+        assert_eq!(tri_pair[0].ad(), &[15, 14, 0]);
         assert_eq!(tri_pair[1].ad(), &[16, 13, 0]);
 
         // Companion check with non-deleting uncalled ALT_2="TTTAT" (24: T->A, SNP at 24):
@@ -2447,6 +2555,63 @@ mod tests {
         };
         assert_eq!(tri_non_del_pair[0].ad(), &[16, 14, 0]);
         assert_eq!(tri_non_del_pair[1].ad(), &[17, 13, 0]);
+
+        // Same-pos uncalled SNP (ALT_2="TTTTA" -> 25: T->A): folds at 20, excluded at 25.
+        let same_pos_snp = make_var_ad_vaf(
+            21,
+            "TTTTT",
+            &["T", "TTTTA", "TTTTC"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(3)],
+            false,
+            &[2, 14, 5, 13, 0],
+            &[14.0 / 34.0, 5.0 / 34.0, 13.0 / 34.0, 0.0],
+            &[],
+        );
+        let NormOutcome::Split(same_pos_snp_pair) =
+            normalize_variant_record(&same_pos_snp, EffectivePloidy::Diploid, &view, 1)?
+        else {
+            panic!("expected Split outcome for same-pos uncalled SNP");
+        };
+        assert_eq!(same_pos_snp_pair[0].ad(), &[20, 14, 0]);
+        assert_eq!(same_pos_snp_pair[1].ad(), &[16, 13, 0]);
+
+        // Same-pos uncalled stutter deletion (ALT_2="TT" -> 20: ATTT->A): excluded at 20, folds at 25.
+        let stutter_del = make_var_ad_vaf(
+            21,
+            "TTTTT",
+            &["T", "TT", "TTTTC"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(3)],
+            false,
+            &[2, 14, 5, 13, 0],
+            &[14.0 / 34.0, 5.0 / 34.0, 13.0 / 34.0, 0.0],
+            &[],
+        );
+        let NormOutcome::Split(stutter_del_pair) =
+            normalize_variant_record(&stutter_del, EffectivePloidy::Diploid, &view, 1)?
+        else {
+            panic!("expected Split outcome for same-pos uncalled stutter deletion");
+        };
+        assert_eq!(stutter_del_pair[0].ad(), &[15, 14, 0]);
+        assert_eq!(stutter_del_pair[1].ad(), &[21, 13, 0]);
+
+        // Upstream MNV covering pos=25 (ALT_2="TTTAA" -> 24: TT->AA): folds at 20, excluded at 25.
+        let upstream_mnv = make_var_ad_vaf(
+            21,
+            "TTTTT",
+            &["T", "TTTAA", "TTTTC"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(3)],
+            false,
+            &[2, 14, 5, 13, 0],
+            &[14.0 / 34.0, 5.0 / 34.0, 13.0 / 34.0, 0.0],
+            &[],
+        );
+        let NormOutcome::Split(upstream_mnv_pair) =
+            normalize_variant_record(&upstream_mnv, EffectivePloidy::Diploid, &view, 1)?
+        else {
+            panic!("expected Split outcome for upstream MNV covering pos=25");
+        };
+        assert_eq!(upstream_mnv_pair[0].ad(), &[20, 14, 0]);
+        assert_eq!(upstream_mnv_pair[1].ad(), &[16, 13, 0]);
 
         // Saturating u16::MAX overflow protection.
         let sat = make_var_ad_vaf(
@@ -3132,30 +3297,69 @@ mod tests {
         assert!(!deg_clamped);
         assert_eq!(view_deg.fallback_fetches.load(Ordering::Relaxed), 0);
 
-        // Mixed multiallelic records containing a degenerate ALT == REF never split into REF == ALT.
+        // Mixed multiallelic records containing a degenerate ALT == REF never split into REF == ALT
+        // and fold dropped ALT == REF read depth / PL into REF upfront.
         let seq_ov = build_contig_seq(80, &[(20, b"ATTTTT")]);
         let view_ov = ContigFastaView::from_slice("chr1", &seq_ov, 1);
-        let mix1 = make_var(
+        let mix1 = make_var_ad_vaf(
             21,
             "TTTTT",
             &["T", "TTTTT"],
             [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
             false,
-            &[],
+            &[0, 15, 15, 0],
+            &[0.5, 0.5, 0.0],
+            &[100, 60, 80, 50, 0, 70, 200, 190, 180, 900],
         );
         let NormOutcome::Single(m1) =
             normalize_variant_record(&mix1, EffectivePloidy::Diploid, &view_ov, 1)?
         else {
             panic!("expected Single outcome for mixed ALT == REF record");
         };
-        assert_eq!((m1.pos, m1.ref_bytes(), m1.alt_bytes(0)), (20, b"ATTTT".as_slice(), b"A".as_slice()));
-        let mix2 = make_var(
+        assert_eq!(
+            (m1.pos, m1.ref_bytes(), m1.alt_count(), m1.alt_bytes(0), m1.gt),
+            (
+                20,
+                b"ATTTT".as_slice(),
+                1,
+                b"A".as_slice(),
+                [GenotypeAllele::allele(1), GenotypeAllele::REF]
+            )
+        );
+        assert_eq!(m1.ad(), &[15, 15, 0]);
+        assert_eq!(m1.pl(), &[50, 0, 80, 180, 190, 900]);
+        let mix1_buf = PackedWindowBuffer {
+            ref_blocks: vec![make_ref_block(1, 19), make_ref_block(25, 80)],
+            variants: vec![m1],
+            is_pvcf_synthesized: false,
+        };
+        let mix1_recs = genotype_window_with_config(
+            &[mix1_buf],
+            1,
+            80,
+            None,
+            None,
+            &FilterConfig::default(),
+            &DefaultDeepVariantAggregator,
+        );
+        assert_eq!(mix1_recs.len(), 1);
+        assert_eq!(
+            mix1_recs[0].sample(0).gt,
+            [GenotypeAllele::REF, GenotypeAllele::allele(1)]
+        );
+        assert_eq!(mix1_recs[0].sample(0).ad.as_slice(), &[15, 15]);
+
+        let mut mix2_pl = vec![100u16; diploid_pl_count(5)];
+        mix2_pl[diploid_pl_index(1, 2)] = 0;
+        let mix2 = make_var_ad_vaf(
             21,
             "TTTTT",
             &["T", "TTTTT", "TTTTC"],
             [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
             false,
-            &[],
+            &[0, 15, 15, 0, 0],
+            &[0.5, 0.5, 0.0, 0.0],
+            &mix2_pl,
         );
         let NormOutcome::Single(m2) =
             normalize_variant_record(&mix2, EffectivePloidy::Diploid, &view_ov, 1)?
@@ -3172,6 +3376,35 @@ mod tests {
                 [GenotypeAllele::allele(1), GenotypeAllele::REF]
             )
         );
+        assert_eq!(m2.ad(), &[15, 15, 0]);
+        assert_eq!(m2.pl()[diploid_pl_index(0, 1)], 0);
+
+        let mix3 = make_var_ad_vaf(
+            20,
+            "A",
+            &["C", "A"],
+            [GenotypeAllele::allele(1), GenotypeAllele::allele(2)],
+            false,
+            &[0, 15, 15, 0],
+            &[0.5, 0.5, 0.0],
+            &[],
+        );
+        let NormOutcome::Single(m3) =
+            normalize_variant_record(&mix3, EffectivePloidy::Diploid, &view_ov, 1)?
+        else {
+            panic!("expected Single outcome for non-shifting ALT == REF record");
+        };
+        assert_eq!(
+            (m3.pos, m3.ref_bytes(), m3.alt_count(), m3.alt_bytes(0), m3.gt),
+            (
+                20,
+                b"A".as_slice(),
+                1,
+                b"C".as_slice(),
+                [GenotypeAllele::allele(1), GenotypeAllele::REF]
+            )
+        );
+        assert_eq!(m3.ad(), &[15, 15, 0]);
 
         // 2. Saturated PL = u16::MAX (65535) is preserved on divergent 1/2 splits and spanning projection.
         let mut all_sat = [u16::MAX, u16::MAX];
