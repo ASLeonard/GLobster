@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -334,24 +335,48 @@ fn decode_gt_allele(v: u64) -> Result<GenotypeAllele> {
 // sirocco DEFLATE compression / decompression helpers
 // ---------------------------------------------------------------------------
 
+thread_local! {
+    static STORE_DEFLATE_ENCODER: RefCell<Option<sirocco::deflate::Encoder>> =
+        const { RefCell::new(None) };
+    static STORE_INFLATE_DECODER: RefCell<Box<sirocco::inflate::Decoder>> =
+        RefCell::new(Box::new(sirocco::inflate::Decoder::new(
+            sirocco::Format::Deflate,
+        )));
+}
+
 fn compress_payload(data: &[u8], codec: StoreCodec, level: u8) -> Result<Vec<u8>> {
     if data.is_empty() || codec == StoreCodec::Raw {
         return Ok(data.to_vec());
     }
     let lvl = sirocco::deflate::Level::new(level.clamp(1, 9));
-    let mut encoder = sirocco::deflate::Encoder::new(sirocco::Format::Deflate, lvl);
     let bound = sirocco::deflate::compress_bound(sirocco::Format::Deflate, data.len()).max(64);
     let mut out = vec![0u8; bound];
-    let progress = encoder.compress(data, &mut out, sirocco::deflate::Flush::Finish);
-    if !progress.done || progress.full {
-        bail!(
-            "sirocco store deflate failed (done={}, full={}, raw_len={})",
-            progress.done,
-            progress.full,
-            data.len()
-        );
-    }
-    let written = progress.output.len();
+    let written = STORE_DEFLATE_ENCODER.with(|cell| -> Result<usize> {
+        let mut slot = cell.borrow_mut();
+        let mut enc = match slot.take() {
+            Some(existing) if existing.level() == lvl => existing,
+            Some(existing) => sirocco::deflate::Encoder::with_tables(
+                sirocco::Format::Deflate,
+                lvl,
+                existing.into_tables(),
+            ),
+            None => sirocco::deflate::Encoder::new(sirocco::Format::Deflate, lvl),
+        };
+        let progress = enc.compress(data, &mut out, sirocco::deflate::Flush::Finish);
+        let done = progress.done;
+        let full = progress.full;
+        let len = progress.output.len();
+        if !done || full {
+            enc.reset();
+            *slot = Some(enc);
+            bail!(
+                "sirocco store deflate failed (done={done}, full={full}, raw_len={})",
+                data.len()
+            );
+        }
+        *slot = Some(enc);
+        Ok(len)
+    })?;
     out.truncate(written);
     Ok(out)
 }
@@ -370,20 +395,27 @@ fn decompress_payload(data: &[u8], raw_len: usize, codec: StoreCodec) -> Result<
         return Ok(data.to_vec());
     }
     let mut out = vec![0u8; raw_len];
-    let mut dec = sirocco::inflate::Decoder::new(sirocco::Format::Deflate);
-    let progress = dec
-        .decompress(data, &mut out, true)
-        .map_err(|e| anyhow!("sirocco store inflate failed: {e}"))?;
-    if !progress.done || progress.consumed != data.len() || progress.output.len() != raw_len {
-        bail!(
-            "sirocco store inflate mismatch (done={}, consumed={}/{}, output={}/{})",
-            progress.done,
-            progress.consumed,
-            data.len(),
-            progress.output.len(),
-            raw_len
-        );
-    }
+    STORE_INFLATE_DECODER.with(|cell| -> Result<()> {
+        let mut dec = cell.borrow_mut();
+        let progress = match dec.decompress(data, &mut out, true) {
+            Ok(p) => p,
+            Err(e) => {
+                dec.reset();
+                bail!("sirocco store inflate failed: {e}");
+            }
+        };
+        if !progress.done || progress.consumed != data.len() || progress.output.len() != raw_len {
+            let done = progress.done;
+            let consumed = progress.consumed;
+            let produced = progress.output.len();
+            dec.reset();
+            bail!(
+                "sirocco store inflate mismatch (done={done}, consumed={consumed}/{}, output={produced}/{raw_len})",
+                data.len()
+            );
+        }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -4161,5 +4193,29 @@ mod tests {
         assert_eq!(iv_tiles.len(), 1);
         assert!(iv_tiles[0].1[0].is_empty());
         assert_eq!(iv_tiles[0].1[1], b2);
+    }
+
+    #[test]
+    fn test_store_payload_thread_local_codec_level_switch_and_error_recovery() {
+        let payload: Vec<u8> = (0..16_384u32)
+            .flat_map(|i| (i.wrapping_mul(2654435761) & 0xFF).to_le_bytes())
+            .collect();
+
+        for level in [1u8, 2, 6, 9, 1] {
+            let compressed = compress_payload(&payload, StoreCodec::Deflate, level).unwrap();
+            let decoded =
+                decompress_payload(&compressed, payload.len(), StoreCodec::Deflate).unwrap();
+            assert_eq!(decoded, payload, "level {level} round-trip mismatch");
+        }
+
+        // Feed truncated/corrupt bytes and verify decoder resets cleanly for subsequent tiles.
+        let valid = compress_payload(&payload, StoreCodec::Deflate, 2).unwrap();
+        let truncated = &valid[..valid.len() / 2];
+        assert!(decompress_payload(truncated, payload.len(), StoreCodec::Deflate).is_err());
+        assert!(
+            decompress_payload(&[0xFF, 0xFF, 0xFF], payload.len(), StoreCodec::Deflate).is_err()
+        );
+        let recovered = decompress_payload(&valid, payload.len(), StoreCodec::Deflate).unwrap();
+        assert_eq!(recovered, payload);
     }
 }

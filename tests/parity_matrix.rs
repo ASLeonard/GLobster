@@ -16,7 +16,6 @@
 
 mod common;
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, Read};
@@ -84,25 +83,6 @@ fn alt_base(ref_base: u8, step: usize) -> u8 {
     BASES[(idx + 1 + (step % 3)) % 4]
 }
 
-/// Sanitizes VCFv4.5 header lines (`Number=LR/LA/LG`) so `noodles::vcf` (v4.4 parser) can parse them.
-fn sanitize_vcf45_header_line(line: &str) -> Cow<'_, str> {
-    if line == "##fileformat=VCFv4.5" {
-        Cow::Borrowed("##fileformat=VCFv4.4")
-    } else if line.starts_with("##FORMAT=<")
-        && (line.contains(",Number=LR,")
-            || line.contains(",Number=LA,")
-            || line.contains(",Number=LG,"))
-    {
-        Cow::Owned(
-            line.replace(",Number=LR,", ",Number=.,")
-                .replace(",Number=LA,", ",Number=.,")
-                .replace(",Number=LG,", ",Number=.,"),
-        )
-    } else {
-        Cow::Borrowed(line)
-    }
-}
-
 /// Decodes a `.vcf.gz` or `.bcf` file into `(raw_header_lines, canonical_record_lines)`.
 ///
 /// Both `.vcf.gz` and `.bcf` are parsed into `noodles::vcf::variant::RecordBuf` and rendered
@@ -126,8 +106,7 @@ fn read_canonical_records(path: &Path) -> Result<(Vec<String>, Vec<String>)> {
             let is_chrom = trimmed.starts_with("#CHROM\t");
             if !trimmed.is_empty() {
                 raw_headers.push(trimmed.to_string());
-                let sanitized = sanitize_vcf45_header_line(trimmed);
-                parser.parse_partial(sanitized.as_bytes())?;
+                parser.parse_partial(trimmed.as_bytes())?;
             }
             line_buf.clear();
             if is_chrom {
@@ -161,8 +140,7 @@ fn read_canonical_records(path: &Path) -> Result<(Vec<String>, Vec<String>)> {
                 continue;
             }
             raw_headers.push(trimmed.to_string());
-            let sanitized = sanitize_vcf45_header_line(trimmed);
-            let entry = parser.parse_partial(sanitized.as_bytes())?;
+            let entry = parser.parse_partial(trimmed.as_bytes())?;
             string_maps.insert_entry(&entry)?;
         }
         let mut header = parser.finish()?;
@@ -194,8 +172,8 @@ fn read_canonical_records(path: &Path) -> Result<(Vec<String>, Vec<String>)> {
 
 /// Normalizes `noodles-vcf`'s display of single-allele BCF missing GT (`/.`) to standard `.`.
 ///
-/// `bcftools view` renders BCF `[0x00]` as `.`, while `noodles-vcf 0.97` renders a 1-element
-/// unphased missing genotype as `/.`.
+/// `noodles-bcf 0.97+` infers `.` for `VCF < 4.4`, while `VCFv4.5` (`--local-alleles`,
+/// `file_format >= 4.4`) still renders a 1-element unphased missing genotype `[0x00]` as `/.`.
 fn normalize_gt_display(gt: &str) -> &str {
     if gt == "/." { "." } else { gt }
 }

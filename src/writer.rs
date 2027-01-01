@@ -98,6 +98,29 @@ pub fn shift_virtual_position(
         .context("BGZF virtual position overflow (> 256 TiB)")
 }
 
+const DEFAULT_CSI_MIN_SHIFT: u8 = 14;
+const DEFAULT_CSI_DEPTH: u8 = 5;
+const CSI_DEPTH_5_MAX_CONTIG_LEN: u32 = 1 << 29;
+
+fn build_csi_indexer_for_contigs(
+    contigs: &[ContigInfo],
+) -> csi::binning_index::Indexer<BinnedIndex> {
+    let fits_default_depth = !contigs.is_empty()
+        && contigs
+            .iter()
+            .all(|c| c.length.is_some_and(|len| len <= CSI_DEPTH_5_MAX_CONTIG_LEN));
+    if fits_default_depth {
+        csi::binning_index::Indexer::new(DEFAULT_CSI_MIN_SHIFT, DEFAULT_CSI_DEPTH)
+            .unwrap_or_default()
+    } else {
+        // (14, 6) covers positions up to 2^32 (4,294,967,296 > u32::MAX) on 64-bit targets;
+        // fall back to (13, 6) (2^31) on 32-bit targets.
+        csi::binning_index::Indexer::new(DEFAULT_CSI_MIN_SHIFT, 6)
+            .or_else(|| csi::binning_index::Indexer::new(13, 6))
+            .unwrap_or_default()
+    }
+}
+
 enum OnTheFlyIndexer {
     Tbi {
         path: PathBuf,
@@ -141,7 +164,7 @@ impl OnTheFlyIndexer {
                     path: PathBuf::from(os),
                     header: IndexHeaderBuilder::vcf().build(),
                     reference_sequence_names,
-                    indexer: csi::binning_index::Indexer::<BinnedIndex>::default(),
+                    indexer: build_csi_indexer_for_contigs(contigs),
                     last_contig: None,
                 })
             }
@@ -2083,6 +2106,7 @@ fn compress_bgzf_block_into(
         sirocco::deflate::Flush::Finish,
     );
     if !progress.done || progress.full {
+        encoder.reset();
         bail!(
             "sirocco deflate failed (done={}, full={})",
             progress.done,
@@ -2313,7 +2337,15 @@ impl DirectBgzfEncoder {
     fn ensure_level(&mut self, compression_level: u8) -> Result<()> {
         if self.level != compression_level {
             let lvl = bgzf_compression_level(compression_level)?;
-            self.encoder = sirocco::deflate::Encoder::new(sirocco::Format::Deflate, lvl);
+            let prev = std::mem::replace(
+                &mut self.encoder,
+                sirocco::deflate::Encoder::with_tables(sirocco::Format::Deflate, lvl, Box::new([])),
+            );
+            self.encoder = sirocco::deflate::Encoder::with_tables(
+                sirocco::Format::Deflate,
+                lvl,
+                prev.into_tables(),
+            );
             self.level = compression_level;
         }
         Ok(())
@@ -4605,41 +4637,54 @@ mod tests {
             writer.finish()?;
         }
 
-        use std::io::BufRead as _;
-
-        let mut v_buf = std::io::BufReader::new(bgzf::io::Reader::new(File::open(&vcf_path)?));
-        let mut v_parser = vcf::header::Parser::default();
         let mut raw_vcf_hdr = String::new();
-        let mut line_buf = String::new();
-        while v_buf.read_line(&mut line_buf)? > 0 {
-            raw_vcf_hdr.push_str(&line_buf);
-            let trimmed = line_buf.trim_end_matches(&['\r', '\n'][..]);
-            let sanitized = crate::pvcf::sanitize_vcf45_local_number_line(trimmed);
-            let is_chrom = trimmed.starts_with("#CHROM\t");
-            v_parser.parse_partial(sanitized.as_bytes())?;
-            line_buf.clear();
-            if is_chrom {
-                break;
+        {
+            let mut v_buf = std::io::BufReader::new(bgzf::io::Reader::new(File::open(&vcf_path)?));
+            let mut line_buf = String::new();
+            while v_buf.read_line(&mut line_buf)? > 0 {
+                raw_vcf_hdr.push_str(&line_buf);
+                let is_chrom = line_buf.starts_with("#CHROM\t");
+                line_buf.clear();
+                if is_chrom {
+                    break;
+                }
             }
         }
-        let v_hdr = v_parser.finish()?;
         assert!(raw_vcf_hdr.starts_with("##fileformat=VCFv4.5\n"));
         assert!(raw_vcf_hdr.contains("ID=LAD,Number=LR,"));
-        let mut v_reader = vcf::io::Reader::new(v_buf);
+        let mut v_reader = vcf::io::Reader::new(bgzf::io::Reader::new(File::open(&vcf_path)?));
+        let v_hdr = v_reader.read_header()?;
         let v_recs: Vec<RecordBuf> = v_reader
             .record_bufs(&v_hdr)
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let mut b_reader = bcf::io::Reader::new(File::open(&bcf_path)?);
-        let (b_hdr, raw_bcf_hdr) = crate::pvcf::read_bcf_header_vcf45_compat(&mut b_reader)?;
-        assert!(raw_bcf_hdr.starts_with("##fileformat=VCFv4.5\n"));
-        assert!(raw_bcf_hdr.contains("ID=LAD,Number=LR,"));
-        assert!(raw_bcf_hdr.contains("ID=LVAF,Number=LA,"));
-        assert!(raw_bcf_hdr.contains("ID=LPL,Number=LG,"));
-        let mut b_recs = Vec::new();
-        for res in b_reader.records() {
-            b_recs.push(RecordBuf::try_from_variant_record(&b_hdr, &res?)?);
+        let b_hdr = b_reader.read_header()?;
+        for (label, hdr) in [("vcf.gz", &v_hdr), ("bcf", &b_hdr)] {
+            assert_eq!(
+                hdr.file_format(),
+                vcf::header::FileFormat::new(4, 5),
+                "{label} file format"
+            );
+            assert_eq!(
+                hdr.formats().get("LAD").unwrap().number(),
+                vcf::header::record::value::map::format::Number::LocalReferenceAlternateBases,
+                "{label} LAD Number"
+            );
+            assert_eq!(
+                hdr.formats().get("LVAF").unwrap().number(),
+                vcf::header::record::value::map::format::Number::LocalAlternateBases,
+                "{label} LVAF Number"
+            );
+            assert_eq!(
+                hdr.formats().get("LPL").unwrap().number(),
+                vcf::header::record::value::map::format::Number::LocalSamples,
+                "{label} LPL Number"
+            );
         }
+        let b_recs: Vec<RecordBuf> = b_reader
+            .record_bufs(&b_hdr)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let int_vec = |rb: &RecordBuf, s_idx: usize, key: &str| -> Vec<Option<i32>> {
             let sample = rb.samples().values().nth(s_idx).unwrap();
@@ -4710,7 +4755,6 @@ mod tests {
             Array as SampleArray, Value as SampleValue,
         };
         use crate::schema::CompactSlice;
-        use std::io::BufRead as _;
 
         let dir = tempdir()?;
         let contigs = vec![ContigInfo {
@@ -4857,31 +4901,17 @@ mod tests {
             writer.finish()?;
         }
 
-        let mut v_buf = std::io::BufReader::new(bgzf::io::Reader::new(File::open(&vcf_path)?));
-        let mut v_parser = vcf::header::Parser::default();
-        let mut line_buf = String::new();
-        while v_buf.read_line(&mut line_buf)? > 0 {
-            let trimmed = line_buf.trim_end_matches(&['\r', '\n'][..]);
-            let sanitized = crate::pvcf::sanitize_vcf45_local_number_line(trimmed);
-            let is_chrom = trimmed.starts_with("#CHROM\t");
-            v_parser.parse_partial(sanitized.as_bytes())?;
-            line_buf.clear();
-            if is_chrom {
-                break;
-            }
-        }
-        let v_hdr = v_parser.finish()?;
-        let mut v_reader = vcf::io::Reader::new(v_buf);
+        let mut v_reader = vcf::io::Reader::new(bgzf::io::Reader::new(File::open(&vcf_path)?));
+        let v_hdr = v_reader.read_header()?;
         let v_recs: Vec<RecordBuf> = v_reader
             .record_bufs(&v_hdr)
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let mut b_reader = bcf::io::Reader::new(File::open(&bcf_path)?);
-        let (b_hdr, _) = crate::pvcf::read_bcf_header_vcf45_compat(&mut b_reader)?;
-        let mut b_recs = Vec::new();
-        for res in b_reader.records() {
-            b_recs.push(RecordBuf::try_from_variant_record(&b_hdr, &res?)?);
-        }
+        let b_hdr = b_reader.read_header()?;
+        let b_recs: Vec<RecordBuf> = b_reader
+            .record_bufs(&b_hdr)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let int_vec = |rb: &RecordBuf, s_idx: usize, key: &str| -> Vec<Option<i32>> {
             let sample = rb.samples().values().nth(s_idx).unwrap();
@@ -4948,5 +4978,328 @@ mod tests {
         assert_eq!(p2.evict_range, Some((8 * MIB, 56 * MIB)));
         assert_eq!(p2.sweep_range, Some((0, 16 * MIB)));
         assert_eq!(p2.next_sweep_offset, 16 * MIB);
+    }
+
+    #[test]
+    fn test_on_the_fly_csi_supports_contigs_above_512mb() -> Result<()> {
+        use noodles::bcf;
+        use noodles::csi::BinningIndex as _;
+
+        let make_rec = |pos: u32| MergedSiteRecord {
+            site: UnifiedSite {
+                pos,
+                ref_allele: compact_slice![b'C'],
+                alt_alleles: compact_slice![compact_slice![b'T']],
+                uncalled_alts: compact_slice![],
+                qual: 40.0,
+            },
+            samples: SampleColumns::from_calls(
+                1,
+                vec![SampleGenotypeCall {
+                    gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+                    phased: false,
+                    ft: Some(FilterStatus::Pass),
+                    gq: Some(30),
+                    dp: Some(20),
+                    min_dp: None,
+                    laa: vec![],
+                    ad: vec![10, 10],
+                    vaf: vec![0.5],
+                    pl: vec![30, 0, 40],
+                    ps: None,
+                    rnc: [NoCallReason::None; 2],
+                }],
+            ),
+            info_dp: 20,
+            rich_info: RichInfoFields::default(),
+            filter: SiteFilter::PASS,
+            info_ns: 1,
+            info_an: 2,
+            info_ac: compact_slice![1],
+            info_af: compact_slice![0.5],
+            info_aq: CompactSlice::new(),
+        };
+
+        let dir = tempdir()?;
+        let samples = vec!["S1".to_string()];
+        let dict = BcfStringMap::default();
+        let recs = vec![make_rec(1_000), make_rec(700_000_000)];
+
+        // 1. Contigs <= 512 MiB keep default CSI (min_shift=14, depth=5)
+        let small_path = dir.path().join("small.vcf.gz");
+        let small_contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr1".to_string(),
+            length: Some(250_000_000),
+        }];
+        let mut small_writer = CohortVcfWriter::create_with_metadata(
+            &small_path,
+            &small_contigs,
+            &samples,
+            OutputIndexFormat::Csi,
+            DEFAULT_BGZF_COMPRESSION_LEVEL,
+            &HeaderMetadata::default(),
+        )?;
+        let small_chunk = encode_indexed_window_records_for_format_with_options(
+            0,
+            "chr1",
+            &[make_rec(1_000)],
+            OutputFormat::VcfBgzf,
+            DEFAULT_BGZF_COMPRESSION_LEVEL,
+            dict,
+            VariantIdMode::None,
+            0,
+        )?;
+        small_writer.write_encoded_window("chr1", &small_chunk)?;
+        let small_idx_path = small_writer.finish_with_index()?.expect("expected .csi");
+        let small_idx = csi::fs::read(&small_idx_path)?;
+        assert_eq!(small_idx.min_shift(), 14);
+        assert_eq!(small_idx.depth(), 5);
+
+        // 2. Contig > 2^29 bp (830,829,764 bp) succeeds with depth=6 for both .vcf.gz and .bcf
+        let large_contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr3B".to_string(),
+            length: Some(830_829_764),
+        }];
+        for (file_name, fmt, req_idx) in [
+            ("large.vcf.gz", OutputFormat::VcfBgzf, OutputIndexFormat::Csi),
+            ("large.bcf", OutputFormat::Bcf, OutputIndexFormat::Tbi),
+        ] {
+            let out_path = dir.path().join(file_name);
+            let mut writer = CohortVcfWriter::create_with_metadata(
+                &out_path,
+                &large_contigs,
+                &samples,
+                req_idx,
+                DEFAULT_BGZF_COMPRESSION_LEVEL,
+                &HeaderMetadata::default(),
+            )?;
+            let chunk = encode_indexed_window_records_for_format_with_options(
+                0,
+                "chr3B",
+                &recs,
+                fmt,
+                DEFAULT_BGZF_COMPRESSION_LEVEL,
+                dict,
+                VariantIdMode::None,
+                0,
+            )?;
+            writer.write_encoded_window("chr3B", &chunk)?;
+            let idx_path = writer.finish_with_index()?.expect("expected .csi");
+            let idx = csi::fs::read(&idx_path)?;
+            assert_eq!(idx.min_shift(), 14, "{file_name} min_shift");
+            assert_eq!(idx.depth(), 6, "{file_name} depth");
+
+            let loaded_idx = LoadedIndex::load_for_vcf(&out_path)?;
+            let chunks = loaded_idx.query_chunks("chr3B", 699_999_900, 700_000_100)?;
+            assert!(!chunks.is_empty(), "{file_name} query_chunks at 700 Mb");
+            if fmt == OutputFormat::VcfBgzf {
+                let mut seek_reader = bgzf::io::Reader::new(File::open(&out_path)?);
+                seek_reader.seek(chunks[0].start())?;
+                let mut line = String::new();
+                while seek_reader.read_line(&mut line)? > 0 {
+                    if line.starts_with("chr3B\t700000000\t") {
+                        break;
+                    }
+                    line.clear();
+                }
+                assert!(
+                    line.starts_with("chr3B\t700000000\t"),
+                    "expected chr3B:700000000, got: {line}"
+                );
+            } else {
+                let mut reader = bcf::io::Reader::new(File::open(&out_path)?);
+                let header = reader.read_header()?;
+                reader.get_mut().seek(chunks[0].start())?;
+                let mut found = false;
+                for res in reader.record_bufs(&header) {
+                    let rb = res?;
+                    if rb.variant_start().map(usize::from) == Some(700_000_000) {
+                        found = true;
+                        break;
+                    }
+                }
+                assert!(found, "expected BCF record at chr3B:700000000");
+            }
+        }
+
+        // 3. Unknown contig length also chooses depth=6 so positions > 2^29 succeed
+        let unknown_path = dir.path().join("unknown_len.vcf.gz");
+        let unknown_contigs = vec![ContigInfo {
+            id: 0,
+            name: "chr3B".to_string(),
+            length: None,
+        }];
+        let mut unknown_writer = CohortVcfWriter::create_with_metadata(
+            &unknown_path,
+            &unknown_contigs,
+            &samples,
+            OutputIndexFormat::Csi,
+            DEFAULT_BGZF_COMPRESSION_LEVEL,
+            &HeaderMetadata::default(),
+        )?;
+        let unknown_chunk = encode_indexed_window_records_for_format_with_options(
+            0,
+            "chr3B",
+            &[make_rec(700_000_000)],
+            OutputFormat::VcfBgzf,
+            DEFAULT_BGZF_COMPRESSION_LEVEL,
+            dict,
+            VariantIdMode::None,
+            0,
+        )?;
+        unknown_writer.write_encoded_window("chr3B", &unknown_chunk)?;
+        let unknown_idx_path = unknown_writer.finish_with_index()?.expect("expected .csi");
+        let unknown_idx = csi::fs::read(&unknown_idx_path)?;
+        assert_eq!(unknown_idx.min_shift(), 14);
+        assert_eq!(unknown_idx.depth(), 6);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_bcf_vcf42_haploid_and_missing_gt_record_buf_roundtrip() -> Result<()> {
+        use noodles::bcf;
+        use noodles::vcf;
+        use noodles::vcf::variant::io::Write as _;
+
+        let hap_call = |g0: GenotypeAllele, pl: Vec<u16>| SampleGenotypeCall {
+            gt: [g0, GenotypeAllele::NONE],
+            phased: false,
+            ft: Some(FilterStatus::Pass),
+            gq: Some(30),
+            dp: Some(10),
+            min_dp: None,
+            laa: vec![],
+            ad: vec![5, 5],
+            vaf: vec![0.5],
+            pl,
+            ps: None,
+            rnc: [NoCallReason::None; 2],
+        };
+        let dip_call = SampleGenotypeCall {
+            gt: [GenotypeAllele::REF, GenotypeAllele::allele(1)],
+            phased: false,
+            ft: Some(FilterStatus::Pass),
+            gq: Some(40),
+            dp: Some(20),
+            min_dp: None,
+            laa: vec![],
+            ad: vec![10, 10],
+            vaf: vec![0.5],
+            pl: vec![40, 0, 50],
+            ps: None,
+            rnc: [NoCallReason::None; 2],
+        };
+
+        let recs = vec![
+            MergedSiteRecord {
+                site: UnifiedSite {
+                    pos: 10,
+                    ref_allele: compact_slice![b'G'],
+                    alt_alleles: compact_slice![compact_slice![b'T']],
+                    uncalled_alts: compact_slice![],
+                    qual: 40.0,
+                },
+                samples: SampleColumns::from_calls(
+                    1,
+                    vec![
+                        hap_call(GenotypeAllele::REF, vec![0, 30]),
+                        hap_call(GenotypeAllele::allele(1), vec![30, 0]),
+                        hap_call(GenotypeAllele::MISSING, vec![0, 0]),
+                    ],
+                ),
+                info_dp: 30,
+                rich_info: RichInfoFields::default(),
+                filter: SiteFilter::PASS,
+                info_ns: 2,
+                info_an: 2,
+                info_ac: compact_slice![1],
+                info_af: compact_slice![0.5],
+                info_aq: CompactSlice::new(),
+            },
+            MergedSiteRecord {
+                site: UnifiedSite {
+                    pos: 20,
+                    ref_allele: compact_slice![b'A'],
+                    alt_alleles: compact_slice![compact_slice![b'C']],
+                    uncalled_alts: compact_slice![],
+                    qual: 50.0,
+                },
+                samples: SampleColumns::from_calls(
+                    1,
+                    vec![
+                        dip_call,
+                        hap_call(GenotypeAllele::allele(1), vec![30, 0]),
+                        hap_call(GenotypeAllele::MISSING, vec![0, 0]),
+                    ],
+                ),
+                info_dp: 40,
+                rich_info: RichInfoFields::default(),
+                filter: SiteFilter::PASS,
+                info_ns: 2,
+                info_an: 3,
+                info_ac: compact_slice![2],
+                info_af: compact_slice![0.6667],
+                info_aq: CompactSlice::new(),
+            },
+        ];
+
+        let dir = tempdir()?;
+        let bcf_path = dir.path().join("vcf42_haploid.bcf");
+        let contigs = vec![ContigInfo {
+            id: 0,
+            name: "chrY".to_string(),
+            length: Some(100_000),
+        }];
+        let samples = vec!["S0".to_string(), "S1".to_string(), "S2".to_string()];
+        let dict = BcfStringMap::default();
+
+        let mut writer = CohortVcfWriter::create_with_metadata(
+            &bcf_path,
+            &contigs,
+            &samples,
+            OutputIndexFormat::None,
+            DEFAULT_BGZF_COMPRESSION_LEVEL,
+            &HeaderMetadata::default(),
+        )?;
+        let chunk = encode_indexed_window_records_for_format_with_options(
+            0,
+            "chrY",
+            &recs,
+            OutputFormat::Bcf,
+            DEFAULT_BGZF_COMPRESSION_LEVEL,
+            dict,
+            VariantIdMode::None,
+            0,
+        )?;
+        writer.write_encoded_window("chrY", &chunk)?;
+        writer.finish()?;
+
+        let mut reader = bcf::io::Reader::new(File::open(&bcf_path)?);
+        let header = reader.read_header()?;
+        assert_eq!(header.file_format(), vcf::header::FileFormat::new(4, 2));
+
+        let mut rendered = Vec::new();
+        {
+            let mut vcf_writer = vcf::io::Writer::new(&mut rendered);
+            for res in reader.record_bufs(&header) {
+                vcf_writer.write_variant_record(&header, &res?)?;
+            }
+        }
+        let text = String::from_utf8(rendered)?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        fn gts(line: &str) -> Vec<&str> {
+            line.split('\t')
+                .skip(9)
+                .map(|s| s.split(':').next().unwrap())
+                .collect()
+        }
+        assert_eq!(gts(lines[0]), vec!["0", "1", "."]);
+        assert_eq!(gts(lines[1]), vec!["0/1", "1", "."]);
+        Ok(())
     }
 }
