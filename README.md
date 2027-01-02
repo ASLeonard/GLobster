@@ -8,7 +8,7 @@
 
 Fast, clean-room Rust merger for indexed **DeepVariant gVCFs** (`.g.vcf.gz`) into squared-off **VCF v4.2 (default) / VCF v4.5 (`--local-alleles`) / BCF v2.2** cohorts at 1,000+ whole-genome scale.
 
-> **v0.9.0:** See [CHANGELOG.md](CHANGELOG.md) for release notes and recent performance updates.
+> **v0.10.0:** See [CHANGELOG.md](CHANGELOG.md) for release notes and recent performance updates.
 
 ## Highlights
 

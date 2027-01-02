@@ -15,6 +15,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.10.0] - 2027-01-02
+
+### Added
+- **In-Memory `--fasta` Left-Alignment & Pure `.glst` Stores (`src/norm.rs`, `src/lib.rs`, `src/pl.rs`, `src/pvcf.rs`, `src/main.rs`, `tests/fasta_norm.rs`)**:
+  - Added `--fasta <FILE>` (supporting indexed `.fa`/`.fasta` + `.fai` and BGZF `.fa.gz` + `.fai` + `.gzi`, scoped to `-r`/`-R` target contigs) across direct gVCF merges and `--store` re-merging/appending to perform Tan et al. (2015) / `bcftools norm -f` left-alignment and parsimony trimming in memory before site clustering while keeping `.glst` (`--write-store`) archives strictly raw and pure.
+  - Prunes uncalled candidate `ALT` alleles (and degenerate `ALT == REF` alleles) that block multiallelic tandem-repeat left-alignment with exact `AD`/`VAF`/`PL` submatrix remapping (preserving saturated `PL = 65535`), splits divergent compound-het `1/2` records with non-overlapping sibling `ALT` `AD[0]` folding and `PL` min-marginalization, composes disjoint cis-phased / haploid / homozygous same-position collisions, bridges vacated `RefBlock` intervals, pads partial-contig `-r`/`-R` 3' ingest spans, migrates shifted records across Micro-Window and batch seams, stamps `##GLobster_fasta_norm=true`, and rejects `--pVCF` combined with `--fasta` or `##GLobster_fasta_norm=true` base pVCFs.
+- **Whole-Contig `-r` / `-R` Support for `--write-store` (`src/store.rs`, `src/index.rs`, `src/lib.rs`, `src/pvcf.rs`)**:
+  - Enabled creating and appending per-chromosome / whole-contig `.glst` stores directly from whole-genome gVCFs via `--write-store` with whole-contig `-r`/`-R` filters (rejecting partial-contig sub-ranges, validating positive contig lengths and incoming headers on append, and checking per-contig store backing in `--pVCF` mode).
+- **Non-gVCF Input Guard, `--allow-vcf` Override & Zero-`RefBlock` Warnings (`src/parser.rs`, `src/lib.rs`, `src/main.rs`)**:
+  - Added default validation rejecting regular VCF records missing `<*>` / `<NON_REF>` symbolic alleles (with opt-in `--allow-vcf` override) and added end-of-run `stderr` warnings (`InputCoverageWarnings`) when any ingested sample contains variant records with zero `<*>` / `<NON_REF>` reference blocks.
+- **Downstream Usage Guidance (`docs/usage.md`)**:
+  - Documented `bcftools norm -m -any` `VCFv4.5` `FORMAT/LAA` splitting caveats, FASTA-free `bcftools norm -d exact` duplicate-key merging caveats, and `.bcf` vs `.vcf.gz` compression/size trade-offs.
+
+### Changed
+- **Streaming Ring I/O for `--regions` / `-r` / `-R` (`src/index.rs`, `src/lib.rs`, `docs/cli-reference.md`, `docs/memory-and-io.md`)**:
+  - Internally sorts all `-r`/`-R` target regions into cohort VCF contig/coordinate order and streams monotonic gVCFs (scoped to targeted contigs) through `RingPrefetcher` instead of falling back to random-access `indexed` reads, pruning post-target parent-bin chunks via binning-index upper bounds, capping span coalescing gaps at `min(read_block, 256 KiB)`, syncing coalesced span `end_offset` with `end_vpos`, and warning on non-monotonic inputs.
+- **Safe 64-Byte `VariantRecord`, `CompactSlice` & System Allocator (`src/schema.rs`, `src/parser.rs`, `src/pvcf.rs`, `Cargo.toml`)**:
+  - Replaced `smallvec` with a safe single-cache-line 64-byte `VariantRecord` (`VariantStorage` inline vs spilled payload) and `CompactSlice`/`CompactVec`/`StackVec`, dropped `mimalloc` in favor of the system allocator, and trimmed `bytemuck`'s `derive` feature.
+- **Binary-Aligned `131,072` / `33,554,432 bp` Window Defaults & Cache Alignment (`src/lib.rs`, `src/store.rs`, `src/export.rs`, `src/main.rs`, `docs/`)**:
+  - Switched default `--window-size` from `100,000` to `131,072 bp` ($2^{17}$, exact `2 B/bp` `--memory-budget` scaling along `[131_072, 65_536, 32_768, 16_384, 8_192]`) and `--macro-region-size` from `50,000,000` to `33,554,432 bp` ($2^{25}$, 256 windows), tightened ingest/query batch cache alignment, and auto-pinned `--store` reads to the store's native tile size unless a tighter `--memory-budget` forces a smaller window.
+- **Thread-Local `.glst` `sirocco` Codec Reuse & Native VCF v4.5 Header Parsing (`src/store.rs`, `src/writer.rs`, `src/pvcf.rs`, `tests/`)**:
+  - Reused thread-local `sirocco` DEFLATE encoders (with zero-allocation `Encoder::with_tables` level switching) and decoders across `.glst` store tile reads/writes, and removed custom VCF v4.5 `Number=LA/LR/LG` header-sanitization shims in favor of native `noodles 0.122.0` parsing (with BCF v2.2 format-version validation).
+- **Rust `1.101` MSRV & Dependencies (`Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml`, `docs/installation.md`, `src/`)**:
+  - Raised `rust-version` MSRV to `1.101` (`trim-paths = "object"` in `[profile.release]`), adopted `<[u8]>::split_once`/`strip_suffix` idioms and `#[optimize(size)]` on rare cold fallbacks, consolidated `<*>` `PL` proxy padding (`pl::pad_non_ref_pl`), `index::pread_exact`, `index::read_exact_or_eof`, and `posix_fadvise(DONTNEED)` helpers, and updated `noodles` (`0.121.0` → `0.122.0`, dropping `noodles-bgzf`'s transitive `rayon` dependency), `sirocco` (`0.4.2` → `0.4.3`, accelerating whole-genome gVCF merging by ~10–14% and `.glst` store operations by ~5–6%), `anyhow` (`1.0.106`), `ryu` (`1.0.24`), and `libc` (`0.2.192`).
+
+### Fixed
+- **CSI Index Depth Sizing for Contigs `> 512 MiB` (`src/writer.rs`)**:
+  - Sized on-the-fly CSI `(min_shift, depth)` from contig lengths (`(14, 5)` when all contigs have known length `<= 2^29`, stepping to `(14, 6)` covering up to $2^{32}$ bp when any contig exceeds `512 MiB` or omits `length`), fixing `EndExceedsMaxPosition` errors past $2^{29}$ bp across `.bcf`, `.vcf.gz --csi`, and `--write-gvcfs`.
+
+---
+
 ## [0.9.0] - 2026-12-17
 
 ### Added
