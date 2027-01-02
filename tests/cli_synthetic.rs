@@ -56,43 +56,10 @@ chr2\t500\t.\tT\tC,<*>\t90.0\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t1/1:60:40:0,40,0:1,0:
 chr2\t501\t.\tN\t<*>\t0\t.\tEND=50000\tGT:DP:GQ:MIN_DP:PL\t0/0:30:45:25:0,50,500
 ";
 
-fn sanitize_vcf45_local_number_line(line: &str) -> std::borrow::Cow<'_, str> {
-    if line == "##fileformat=VCFv4.5" {
-        std::borrow::Cow::Borrowed("##fileformat=VCFv4.4")
-    } else if line.starts_with("##FORMAT=<")
-        && (line.contains(",Number=LR,")
-            || line.contains(",Number=LA,")
-            || line.contains(",Number=LG,"))
-    {
-        std::borrow::Cow::Owned(
-            line.replace(",Number=LR,", ",Number=.,")
-                .replace(",Number=LA,", ",Number=.,")
-                .replace(",Number=LG,", ",Number=.,"),
-        )
-    } else {
-        std::borrow::Cow::Borrowed(line)
-    }
-}
-
 fn read_vcf_gz_records(path: &Path) -> Result<(vcf::Header, Vec<RecordBuf>)> {
-    use std::io::BufRead as _;
-
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let mut buf_reader = std::io::BufReader::new(bgzf::io::Reader::new(file));
-    let mut parser = vcf::header::Parser::default();
-    let mut line_buf = String::new();
-    while buf_reader.read_line(&mut line_buf)? > 0 {
-        let trimmed = line_buf.trim_end_matches(&['\r', '\n'][..]);
-        let sanitized = sanitize_vcf45_local_number_line(trimmed);
-        let is_chrom = trimmed.starts_with("#CHROM\t");
-        parser.parse_partial(sanitized.as_bytes())?;
-        line_buf.clear();
-        if is_chrom {
-            break;
-        }
-    }
-    let header = parser.finish()?;
-    let mut reader = vcf::io::Reader::new(buf_reader);
+    let mut reader = vcf::io::Reader::new(bgzf::io::Reader::new(file));
+    let header = reader.read_header()?;
     let records = reader
         .record_bufs(&header)
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -100,38 +67,12 @@ fn read_vcf_gz_records(path: &Path) -> Result<(vcf::Header, Vec<RecordBuf>)> {
 }
 
 fn read_bcf_records(path: &Path) -> Result<(vcf::Header, Vec<RecordBuf>)> {
-    use std::io::Read as _;
-
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut reader = bcf::io::Reader::new(file);
-    let mut hr = reader.header_reader();
-    let magic = hr.read_magic_number()?;
-    anyhow::ensure!(magic == *b"BCF", "invalid BCF magic");
-    let _ver = hr.read_format_version()?;
-    let mut raw_hr = hr.raw_vcf_header_reader()?;
-    let mut raw_text = String::new();
-    raw_hr.read_to_string(&mut raw_text)?;
-    raw_hr.discard_to_end()?;
-
-    let mut parser = vcf::header::Parser::default();
-    let mut string_maps = vcf::header::StringMaps::default();
-    for line in raw_text.lines() {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.is_empty() {
-            continue;
-        }
-        let sanitized = sanitize_vcf45_local_number_line(trimmed);
-        let entry = parser.parse_partial(sanitized.as_bytes())?;
-        string_maps.insert_entry(&entry)?;
-    }
-    let mut header = parser.finish()?;
-    *header.string_maps_mut() = string_maps;
-
-    let mut records = Vec::new();
-    for res in reader.records() {
-        let rec = res?;
-        records.push(RecordBuf::try_from_variant_record(&header, &rec)?);
-    }
+    let header = reader.read_header()?;
+    let records = reader
+        .record_bufs(&header)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok((header, records))
 }
 

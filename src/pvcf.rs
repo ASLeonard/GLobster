@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, Read};
@@ -246,7 +245,7 @@ impl BasePvcfDataset {
             }
             OutputFormat::Bcf => {
                 let mut reader = bcf::io::Reader::new(pread);
-                let (header, _) = read_bcf_header_vcf45_compat(&mut reader).with_context(|| {
+                let header = reader.read_header().with_context(|| {
                     format!("failed to read BCF header from --pvcf {}", path.display())
                 })?;
                 Ok(header.sample_names().len())
@@ -462,31 +461,9 @@ fn inspect_pvcf_bgzf_header(
     })
 }
 
-/// Rewrites VCF v4.5 local-allele `Number=LA`/`LR`/`LG` in `##FORMAT` header lines to
-/// `Number=.` solely for in-memory `noodles-vcf 0.97` header parsing (which lacks parser arms
-/// for `LA`/`LR`/`LG` despite defining them internally). Emitted files retain the spec tokens.
-pub(crate) fn sanitize_vcf45_local_number_line(line: &str) -> Cow<'_, str> {
-    if line == "##fileformat=VCFv4.5" {
-        Cow::Borrowed("##fileformat=VCFv4.4")
-    } else if line.starts_with("##FORMAT=<")
-        && (line.contains(",Number=LR,")
-            || line.contains(",Number=LA,")
-            || line.contains(",Number=LG,"))
-    {
-        let replaced = line
-            .replace(",Number=LR,", ",Number=.,")
-            .replace(",Number=LA,", ",Number=.,")
-            .replace(",Number=LG,", ",Number=.,");
-        Cow::Owned(replaced)
-    } else {
-        Cow::Borrowed(line)
-    }
-}
-
-/// Reads a BCF header via `noodles-bcf`'s low-level header reader while sanitizing VCF v4.5
-/// `Number=LA`/`LR`/`LG` lines for `noodles-vcf`, returning both the parsed `vcf::Header` (with
-/// string maps populated) and the unmodified raw header text.
-pub(crate) fn read_bcf_header_vcf45_compat<R: Read>(
+/// Reads a BCF header via `noodles-bcf`'s low-level header reader (validating BCF v2.2),
+/// returning both the parsed `vcf::Header` (with string maps populated) and the raw header text.
+fn read_bcf_header_with_raw_text<R: Read>(
     reader: &mut bcf::io::Reader<R>,
 ) -> Result<(noodles::vcf::Header, String)> {
     let mut hr = reader.header_reader();
@@ -494,7 +471,14 @@ pub(crate) fn read_bcf_header_vcf45_compat<R: Read>(
     if magic != *b"BCF" {
         bail!("invalid BCF magic number");
     }
-    let _ver = hr.read_format_version()?;
+    let ver = hr.read_format_version()?;
+    if ver != (2, 2) {
+        bail!(
+            "unsupported BCF format version {}.{} (expected 2.2)",
+            ver.0,
+            ver.1
+        );
+    }
     let mut raw_hr = hr.raw_vcf_header_reader()?;
     let mut raw_text = String::new();
     raw_hr.read_to_string(&mut raw_text)?;
@@ -507,8 +491,7 @@ pub(crate) fn read_bcf_header_vcf45_compat<R: Read>(
         if trimmed.is_empty() {
             continue;
         }
-        let sanitized = sanitize_vcf45_local_number_line(trimmed);
-        let entry = parser.parse_partial(sanitized.as_bytes())?;
+        let entry = parser.parse_partial(trimmed.as_bytes())?;
         string_maps.insert_entry(&entry)?;
     }
     let mut header = parser.finish()?;
@@ -524,7 +507,7 @@ fn inspect_pvcf_bcf_header(
     let pread = PreadFileReader::from_borrowed_file(file, 64 * 1024)
         .with_context(|| format!("failed to borrow --pvcf {}", path.display()))?;
     let mut reader = bcf::io::Reader::new(pread);
-    let (header, raw_text) = read_bcf_header_vcf45_compat(&mut reader)
+    let (header, raw_text) = read_bcf_header_with_raw_text(&mut reader)
         .with_context(|| format!("failed to read BCF header from --pvcf {}", path.display()))?;
 
     let sample_names: Vec<String> = header.sample_names().iter().cloned().collect();
@@ -4485,7 +4468,7 @@ chr1\t38882334\t.\tN\t<*>\t0\t.\tEND=38882400\tGT:GQ:MIN_DP:MED_DP:PL\t0/0:50:25
             let f = File::open(&bcf_path)?;
             let mut bcf_reader = bcf::io::Reader::new(f);
             let hdr = ds.bcf_header.as_deref().unwrap();
-            let _ = read_bcf_header_vcf45_compat(&mut bcf_reader)?;
+            let _ = bcf_reader.read_header()?;
             let mut raw = bcf::Record::default();
             assert!(bcf_reader.read_record(&mut raw)? > 0);
             let rb = RecordBuf::try_from_variant_record(hdr, &raw)?;
